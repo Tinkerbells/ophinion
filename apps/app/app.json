@@ -1,0 +1,10 @@
+{
+  "expo": {
+    "name": "Ophinion",
+    "slug": "ophinion",
+    "scheme": "ophinion",
+    "userInterfaceStyle": "automatic",
+    "plugins": ["expo-router"],
+    "web": { "bundler": "metro", "output": "single" }
+  }
+}

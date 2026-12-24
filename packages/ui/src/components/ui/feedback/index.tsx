@@ -1,0 +1,135 @@
+/*
+ * Copyright 2025-present Mohamed Boudra.
+ * Modifications Copyright 2026 Ophinion contributors.
+ * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
+ * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
+ */
+
+import { ActivityIndicator, Text as NativeText, View, type TextStyle } from 'react-native';
+
+import { useTheme } from '../../../theme';
+import { typography, type Colors } from '../../../tokens';
+
+function textStyle(
+  size: keyof typeof typography.fontSize,
+  weight: keyof typeof typography.fontWeight,
+): TextStyle {
+  return {
+    fontFamily: typography.fontFamily.sans,
+    fontSize: typography.fontSize[size],
+    lineHeight: typography.lineHeight[size],
+    fontWeight: typography.fontWeight[weight],
+  };
+}
+
+const ALERT_TITLE_STYLE = textStyle('body', 'semibold');
+const ALERT_MESSAGE_STYLE = textStyle('body', 'regular');
+const BADGE_LABEL_STYLE = textStyle('caption', 'medium');
+const LOADING_LABEL_STYLE = textStyle('body', 'regular');
+const EMPTY_TITLE_STYLE: TextStyle = { ...textStyle('bodyLarge', 'semibold'), textAlign: 'center' };
+const EMPTY_MESSAGE_STYLE: TextStyle = {
+  ...textStyle('body', 'regular'),
+  textAlign: 'center',
+  maxWidth: 420,
+};
+
+export interface AlertProps {
+  title: string;
+  message: string;
+}
+
+export function Alert({ title, message }: AlertProps) {
+  const colors = useTheme();
+  return (
+    <View
+      accessibilityRole="alert"
+      className="gap-1 rounded-lg border border-border bg-surface1 p-4"
+    >
+      <NativeText style={[ALERT_TITLE_STYLE, { color: colors.foreground }]}>{title}</NativeText>
+      <NativeText style={[ALERT_MESSAGE_STYLE, { color: colors.foregroundMuted }]}>
+        {message}
+      </NativeText>
+    </View>
+  );
+}
+
+export type StatusBadgeTone = 'success' | 'warning' | 'danger';
+type BadgeTone = StatusBadgeTone | 'neutral';
+
+const BADGE_TONE_CLASSES: Record<BadgeTone, string> = {
+  neutral: 'border-border bg-surface2',
+  success: 'border-statusSuccess bg-surface1',
+  warning: 'border-statusWarning bg-surface1',
+  danger: 'border-statusDanger bg-surface1',
+};
+
+const BADGE_TONE_COLORS: Record<BadgeTone, keyof Colors> = {
+  neutral: 'foregroundMuted',
+  success: 'statusSuccess',
+  warning: 'statusWarning',
+  danger: 'statusDanger',
+};
+
+export interface StatusBadgeProps {
+  label: string;
+  tone?: StatusBadgeTone;
+}
+
+export function StatusBadge({ label, tone }: StatusBadgeProps) {
+  const colors = useTheme();
+  const resolved = tone ?? 'neutral';
+  return (
+    <View
+      className={[
+        'flex-row items-center rounded-sm border px-2 py-1',
+        BADGE_TONE_CLASSES[resolved],
+      ].join(' ')}
+    >
+      <NativeText style={[BADGE_LABEL_STYLE, { color: colors[BADGE_TONE_COLORS[resolved]] }]}>
+        {label}
+      </NativeText>
+    </View>
+  );
+}
+
+export interface LoadingStateProps {
+  label: string;
+}
+
+export function LoadingState({ label }: LoadingStateProps) {
+  const colors = useTheme();
+  return (
+    <View
+      accessible
+      accessibilityRole="progressbar"
+      accessibilityLabel={label}
+      accessibilityState={{ busy: true }}
+      aria-busy
+      accessibilityLiveRegion="polite"
+      className="flex-1 items-center justify-center gap-3 p-6"
+    >
+      <ActivityIndicator size="small" color={colors.accent} />
+      <NativeText style={[LOADING_LABEL_STYLE, { color: colors.foregroundMuted }]}>
+        {label}
+      </NativeText>
+    </View>
+  );
+}
+
+export interface EmptyStateProps {
+  title: string;
+  message: string;
+}
+
+export function EmptyState({ title, message }: EmptyStateProps) {
+  const colors = useTheme();
+  return (
+    <View className="flex-1 items-center justify-center gap-2 p-6">
+      <NativeText style={[EMPTY_TITLE_STYLE, { color: colors.foreground }]}>{title}</NativeText>
+      <NativeText style={[EMPTY_MESSAGE_STYLE, { color: colors.foregroundMuted }]}>
+        {message}
+      </NativeText>
+    </View>
+  );
+}

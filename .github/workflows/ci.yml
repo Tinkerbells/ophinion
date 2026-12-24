@@ -46,3 +46,9 @@ jobs:
 
       - name: Validate OpenSpec
         run: pnpm run openspec:validate
+
+      - name: Install Chromium for UI tests
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Test development and production UI
+        run: pnpm run test:browser

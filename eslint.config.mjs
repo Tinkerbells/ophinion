@@ -3,6 +3,7 @@ import prettier from 'eslint-config-prettier/flat';
 import sonarjs from 'eslint-plugin-sonarjs';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
+import uiRules from './tooling/ui-rules.mjs';
 
 export default tseslint.config(
   {
@@ -13,6 +14,9 @@ export default tseslint.config(
       '**/coverage/**',
       '**/.expo/**',
       '**/web-build/**',
+      '**/test-results/**',
+      '**/playwright-report/**',
+      '**/dist-storylite/**',
       '.agents/**',
       '.claude/**',
     ],
@@ -38,5 +42,7 @@ export default tseslint.config(
       },
     },
   },
+  { files: ['apps/app/*.cjs'], rules: { '@typescript-eslint/no-require-imports': 'off' } },
+  ...uiRules,
   prettier,
 );

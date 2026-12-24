@@ -3,5 +3,29 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Design system: tokens, themes, semantic primitives, layout and density"
+  "description": "Design system: tokens, themes, semantic primitives, layout and density",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tokens": "./src/tokens/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "lucide-react-native": "1.96.0"
+  },
+  "peerDependencies": {
+    "nativewind": "4.2.7",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-native": "0.86.3",
+    "react-native-safe-area-context": "5.7.0",
+    "react-native-svg": "15.15.4",
+    "react-native-web": "0.21.2"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "tailwindcss": "3.4.19"
+  }
 }

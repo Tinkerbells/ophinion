@@ -3,5 +3,48 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Cross-platform Expo + React Native client (web, iOS, Android, desktop wrapper)"
+  "description": "Cross-platform Expo + React Native client (web, iOS, Android, desktop wrapper)",
+  "main": "expo-router/entry",
+  "scripts": {
+    "web": "expo start --web --localhost --max-workers 2",
+    "export:web": "expo export --platform web --max-workers 2",
+    "export:native": "expo export --platform ios --platform android --output-dir dist/native --max-workers 2",
+    "stories": "storylite dev --port 6006",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@expo/metro-runtime": "57.0.19",
+    "@ophinion/ui": "workspace:*",
+    "expo": "57.0.34",
+    "expo-constants": "57.0.25",
+    "expo-linking": "57.0.14",
+    "expo-router": "57.0.32",
+    "expo-system-ui": "57.0.4",
+    "lucide-react-native": "1.96.0",
+    "mobx": "7.1.8",
+    "mobx-react-lite": "5.1.4",
+    "nativewind": "4.2.7",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-native": "0.86.3",
+    "react-native-css-interop": "0.2.7",
+    "react-native-reanimated": "4.5.1",
+    "react-native-safe-area-context": "5.7.0",
+    "react-native-screens": "4.26.0",
+    "react-native-svg": "15.15.4",
+    "react-native-web": "0.21.2",
+    "react-native-worklets": "0.10.1"
+  },
+  "devDependencies": {
+    "@react-native/metro-config": "0.86.3",
+    "@storylite/renderer-react": "1.6.1",
+    "@storylite/storylite": "1.6.1",
+    "@types/react": "19.2.18",
+    "autoprefixer": "10.7.1",
+    "babel-preset-expo": "57.0.16",
+    "postcss": "8.5.35",
+    "tailwindcss": "3.4.19",
+    "vite": "8.0.16",
+    "vite-plugin-rnw": "0.0.13"
+  }
 }

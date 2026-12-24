@@ -2,6 +2,11 @@ node_modules/
 dist/
 build/
 coverage/
+.expo/
+web-build/
+playwright-report/
+test-results/
+dist-storylite/
 pnpm-lock.yaml
 .agents/
 .claude/

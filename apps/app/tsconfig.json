@@ -1,0 +1,5 @@
+{
+  "extends": "../../packages/ui/tsconfig.json",
+  "compilerOptions": { "types": ["nativewind/types", "react", "expo/types"] },
+  "include": ["src", "app", "stories", ".storylite", "*.d.ts"]
+}

@@ -6,6 +6,9 @@ coverage/
 .next/
 .expo/
 web-build/
+playwright-report/
+test-results/
+dist-storylite/
 .DS_Store
 *.log
 .env

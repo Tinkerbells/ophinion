@@ -16,6 +16,9 @@ Adapted locations:
 - `packages/protocol/src/sync/` (descriptors, schemas and tests adapted from `packages/protocol/src/sync/`)
 - `packages/daemon/src/sync/` (versioned collection, memory collection, sync handler and tests adapted from `packages/server/src/server/sync/`)
 - `packages/client/src/sync/` (registry, reducers, persistence, optimistic overlays and tests adapted from `packages/client/src/sync/`)
+- `packages/ui/src/tokens/` and `theme/` (semantic color roles and contrast from `packages/app/src/styles/`)
+- `packages/ui/src/environment/` (sizing and viewport policies from `packages/app/src/components/ui/control-sizing.ts`, `components/ui/control-size.tsx`, `styles/density.ts` and `packages/app/src/shell-layout/`)
+- `packages/ui/src/components/ui/` (control, field and presentation contracts from `packages/app/src/components/ui/`, `packages/app/src/components/adaptive-modal-sheet.tsx`, `packages/app/src/lib/overlay-root.ts` and `packages/app/src/components/ui/floating-panel-portal.tsx`)
 
 Every adapted file carries an Apache-2.0 copyright and modification notice. Paseo's
 third-party components are not copied into this repository. No Paseo names, logos,

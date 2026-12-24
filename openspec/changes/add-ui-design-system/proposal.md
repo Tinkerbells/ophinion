@@ -9,7 +9,7 @@ The Expo app and UI package contain only manifests. The first screen needs to es
 - Give core and future plugin authors one public set of layout, typography, action, field, selection, feedback and dialog primitives. Adapt the relevant Paseo contracts, not its application shell.
 - Provide light, dark and runtime themes, readable contrast and a single policy for compact layouts, pointer density, touch targets, safe areas and keyboard avoidance.
 - Make keyboard navigation, focus restoration and nested dismissal consistent across centered dialogs and bottom sheets.
-- Ship a runnable Expo reference surface for reading preferences. A user can select appearance, adjust the reading sample, preview the result and cancel or apply changes locally. A development-only state gallery exercises the same controls in isolation, including pending and rejected feedback.
+- Ship a runnable Expo reference surface for reading preferences. A user can select appearance, adjust the reading sample, preview the result and cancel or apply changes locally. A StoryLite component catalog outside the production app exercises the same controls in isolation, including pending and rejected feedback.
 - Check the shared rules with lint, contrast tests, interaction tests and a platform verification matrix.
 
 Out of scope: learner records or grading, journal writes, durable preference sync, network calls, LLM or chat features, client plugin loading, a plugin slot API, a separate desktop renderer, desktop packaging and a general-purpose component catalog beyond the controls used here. The reference screen works without a daemon or plugin. It does not claim that a preference has been saved across launches.
