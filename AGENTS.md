@@ -1,5 +1,12 @@
 # Ophinion — agent instructions
 
+## Language
+
+- Everything in the repository MUST be written in English: docs, OpenSpec artifacts, code, comments,
+  test names, commit messages, and any files written by agents.
+- NEVER write Russian or any other non-English text into repo files, including notes, TODOs,
+  temporary files, and UI copy.
+
 ## Direction
 
 - Product direction and scope: `docs/direction.md`. Read it before proposing or implementing anything.
@@ -10,8 +17,7 @@
 
 - This project uses [OpenSpec](https://openspec.dev/) (`openspec/`). Use the `openspec-*` skills for
   explore, propose, apply, sync, update and archive workflows.
-- Entire repository — docs, OpenSpec artifacts, code, comments, commit messages — is written in English.
-- OpenSpec artifacts are written in English; keep structural headings and SHALL/MUST keywords in English.
+- Keep structural headings and SHALL/MUST keywords in English.
 - Specs describe observable behavior, not libraries or internal symbols. Implementation choices belong
   in `design.md` or tasks.
 - `openspec validate --all` must pass before a change is archived.
