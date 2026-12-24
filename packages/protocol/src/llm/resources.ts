@@ -1,0 +1,79 @@
+import { defineSyncCollection } from '../sync/descriptor.js';
+import type { SyncCollectionDescriptor } from '../sync/descriptor.js';
+import type {
+  LlmSyncArgs,
+  PermissionRequest,
+  PermissionSyncMeta,
+  ProviderConfigSnapshot,
+  RoutingConfig,
+  ToolGroupState,
+  ToolGroupsMeta,
+  ToolSourceSnapshot,
+} from './descriptor.js';
+
+export const LLM_SYNC_GLOBAL_SCOPE = 'global';
+export const LLM_ROUTING_ITEM_ID = 'routing';
+
+function llmSyncKey(args: LlmSyncArgs): string {
+  return args.callerId ?? LLM_SYNC_GLOBAL_SCOPE;
+}
+
+export const LlmProvidersResource: SyncCollectionDescriptor<
+  'llm.providers',
+  LlmSyncArgs,
+  ProviderConfigSnapshot
+> = defineSyncCollection<'llm.providers', LlmSyncArgs, ProviderConfigSnapshot>({
+  prefix: 'llm.providers',
+  key: llmSyncKey,
+  itemId: (item) => item.id,
+});
+
+export const LlmToolSourcesResource: SyncCollectionDescriptor<
+  'llm.toolSources',
+  LlmSyncArgs,
+  ToolSourceSnapshot
+> = defineSyncCollection<'llm.toolSources', LlmSyncArgs, ToolSourceSnapshot>({
+  prefix: 'llm.toolSources',
+  key: llmSyncKey,
+  itemId: (item) => item.id,
+});
+
+export const LlmToolGroupsResource: SyncCollectionDescriptor<
+  'llm.toolGroups',
+  LlmSyncArgs,
+  ToolGroupState,
+  ToolGroupsMeta
+> = defineSyncCollection<'llm.toolGroups', LlmSyncArgs, ToolGroupState, ToolGroupsMeta>({
+  prefix: 'llm.toolGroups',
+  key: llmSyncKey,
+  itemId: (item) => item.group,
+});
+
+export const LlmPermissionsResource: SyncCollectionDescriptor<
+  'llm.permissions',
+  LlmSyncArgs,
+  PermissionRequest,
+  PermissionSyncMeta
+> = defineSyncCollection<'llm.permissions', LlmSyncArgs, PermissionRequest, PermissionSyncMeta>({
+  prefix: 'llm.permissions',
+  key: llmSyncKey,
+  itemId: (item) => item.id,
+});
+
+export const LlmRoutingResource: SyncCollectionDescriptor<
+  'llm.routing',
+  LlmSyncArgs,
+  RoutingConfig
+> = defineSyncCollection<'llm.routing', LlmSyncArgs, RoutingConfig>({
+  prefix: 'llm.routing',
+  key: llmSyncKey,
+  itemId: () => LLM_ROUTING_ITEM_ID,
+});
+
+export const llmSyncResources = {
+  providers: LlmProvidersResource,
+  toolSources: LlmToolSourcesResource,
+  toolGroups: LlmToolGroupsResource,
+  permissions: LlmPermissionsResource,
+  routing: LlmRoutingResource,
+} as const;

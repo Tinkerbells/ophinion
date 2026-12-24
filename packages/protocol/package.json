@@ -40,6 +40,26 @@
     "./plugin/schemas": {
       "types": "./dist/plugin/schemas.d.ts",
       "import": "./dist/plugin/schemas.js"
+    },
+    "./llm": {
+      "types": "./dist/llm/index.d.ts",
+      "import": "./dist/llm/index.js"
+    },
+    "./llm/descriptor": {
+      "types": "./dist/llm/descriptor.d.ts",
+      "import": "./dist/llm/descriptor.js"
+    },
+    "./llm/errors": {
+      "types": "./dist/llm/errors.d.ts",
+      "import": "./dist/llm/errors.js"
+    },
+    "./llm/resources": {
+      "types": "./dist/llm/resources.d.ts",
+      "import": "./dist/llm/resources.js"
+    },
+    "./llm/schemas": {
+      "types": "./dist/llm/schemas.d.ts",
+      "import": "./dist/llm/schemas.js"
     }
   },
   "scripts": {

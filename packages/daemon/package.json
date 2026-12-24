@@ -12,6 +12,10 @@
     "./sync": {
       "types": "./dist/sync/index.d.ts",
       "import": "./dist/sync/index.js"
+    },
+    "./llm": {
+      "types": "./dist/llm/index.d.ts",
+      "import": "./dist/llm/index.js"
     }
   },
   "scripts": {
@@ -19,6 +23,9 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
-    "@ophinion/protocol": "workspace:*"
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@ophinion/protocol": "workspace:*",
+    "ajv": "8.20.0",
+    "html-to-text": "10.0.1"
   }
 }
