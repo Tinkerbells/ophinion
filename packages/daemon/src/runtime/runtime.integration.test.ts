@@ -1157,6 +1157,198 @@ describe('runtime routing and lifecycle', () => {
     expect(runtime.delivery.owners()).toEqual([]);
   });
 
+  test('serves learning graph/plan transactions, live updates, rejections and restart replay', async () => {
+    const dataDir = await makeDataDir();
+    const first = await startRuntime({ dataDir });
+    const client = await connectClient(first.url);
+    await authenticate(client);
+
+    client.send({
+      type: 'learning.graph.sync.request',
+      requestId: 'graph-sub',
+      args: {},
+      subscribe: {},
+    });
+    const graphSub = await client.next(
+      (message) =>
+        message.type === 'learning.graph.sync.response' &&
+        payloadOf(message).requestId === 'graph-sub',
+    );
+    expect(payloadOf(graphSub).subscriptionId).toEqual(expect.any(String));
+    expect(payloadOf(graphSub).snapshot).toMatchObject({ items: [], meta: { total: 0 } });
+
+    client.send({
+      type: 'learning.plan.sync.request',
+      requestId: 'plan-sub',
+      args: {},
+      subscribe: {},
+    });
+    const planSub = await client.next(
+      (message) =>
+        message.type === 'learning.plan.sync.response' &&
+        payloadOf(message).requestId === 'plan-sub',
+    );
+    expect(payloadOf(planSub).subscriptionId).toEqual(expect.any(String));
+    expect(payloadOf(planSub).snapshot).toMatchObject({
+      items: [],
+      meta: { limit: 20, totalEligible: 0, remaining: 0 },
+    });
+    expect(
+      (payloadOf(planSub).snapshot as { meta: { generatedAt: unknown } }).meta.generatedAt,
+    ).toEqual(expect.any(String));
+
+    const sendGraph = async (requestId: string, transactionId: number, intent: unknown) => {
+      client.send({
+        type: 'learning.graph.transaction.request',
+        requestId,
+        clientId: 'learning-client',
+        transactionId,
+        args: {},
+        intent,
+      });
+      return client.next(
+        (message) =>
+          message.type === 'learning.graph.transaction.response' &&
+          payloadOf(message).requestId === requestId,
+      );
+    };
+    const sendAttempt = async (requestId: string, transactionId: number, attempt: unknown) => {
+      client.send({
+        type: 'learning.attempts.transaction.request',
+        requestId,
+        clientId: 'learning-client',
+        transactionId,
+        args: {},
+        intent: { kind: 'recordAttempt', attempt },
+      });
+      return client.next(
+        (message) =>
+          message.type === 'learning.attempts.transaction.response' &&
+          payloadOf(message).requestId === requestId,
+      );
+    };
+    const readGraph = async (requestId: string) => {
+      client.send({ type: 'learning.graph.sync.request', requestId, args: {} });
+      const response = await client.next(
+        (message) =>
+          message.type === 'learning.graph.sync.response' &&
+          payloadOf(message).requestId === requestId,
+      );
+      return payloadOf(response).snapshot as {
+        items: Array<{ value: Record<string, unknown> }>;
+      };
+    };
+    const readPlan = async (requestId: string) => {
+      client.send({ type: 'learning.plan.sync.request', requestId, args: {} });
+      const response = await client.next(
+        (message) =>
+          message.type === 'learning.plan.sync.response' &&
+          payloadOf(message).requestId === requestId,
+      );
+      return payloadOf(response).snapshot as {
+        items: Array<{ value: Record<string, unknown> }>;
+      };
+    };
+
+    const upsertA = await sendGraph('tx-1', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Concept A', topic: 'math' },
+    });
+    expect(payloadOf(upsertA)).toMatchObject({ status: 'accepted', error: null });
+    await sendGraph('tx-2', 2, {
+      kind: 'upsertConcept',
+      concept: { id: 'b', title: 'Concept B', topic: 'history' },
+    });
+    await sendGraph('tx-3', 3, {
+      kind: 'setPrerequisites',
+      conceptId: 'b',
+      prerequisites: ['a'],
+    });
+    expect(client.hasMessage((message) => message.type === 'learning.graph.update')).toBe(true);
+    expect(client.hasMessage((message) => message.type === 'learning.plan.update')).toBe(true);
+
+    const graphBefore = await readGraph('graph-read-1');
+    const byId = new Map(graphBefore.items.map((item) => [String(item.value.id), item.value]));
+    expect(byId.get('a')).toMatchObject({ mastery: 'unseen', unlocked: true });
+    expect(byId.get('b')).toMatchObject({ mastery: 'unseen', unlocked: false });
+
+    const planBefore = await readPlan('plan-read-1');
+    expect(planBefore.items.map((item) => item.value.conceptId)).toEqual(['a']);
+    expect(planBefore.items[0]?.value).toMatchObject({ reason: 'new' });
+
+    await sendAttempt('attempt-1', 4, {
+      conceptId: 'a',
+      mode: 'diagnostic',
+      outcome: 'correct',
+    });
+    const graphAfterDiagnostic = await readGraph('graph-read-2');
+    const afterDiagnostic = new Map(
+      graphAfterDiagnostic.items.map((item) => [String(item.value.id), item.value]),
+    );
+    expect(afterDiagnostic.get('a')).toMatchObject({
+      mastery: 'mastered',
+      masterySource: 'diagnostic',
+    });
+    const planAfterDiagnostic = await readPlan('plan-read-2');
+    expect(planAfterDiagnostic.items.map((item) => item.value.conceptId)).toEqual(['b']);
+    expect(planAfterDiagnostic.items[0]?.value).toMatchObject({ reason: 'new' });
+
+    await sendAttempt('attempt-2', 5, {
+      conceptId: 'b',
+      mode: 'recall',
+      outcome: 'partial',
+      selfExplanation: 'missed one step',
+    });
+    const planRelearn = await readPlan('plan-read-3');
+    expect(planRelearn.items[0]?.value).toMatchObject({
+      conceptId: 'b',
+      reason: 'relearn',
+      unmetPrerequisites: [],
+    });
+
+    const duplicateAttempt = await sendAttempt('attempt-2-retry', 5, {
+      conceptId: 'b',
+      mode: 'recall',
+      outcome: 'partial',
+      selfExplanation: 'missed one step',
+    });
+    expect(payloadOf(duplicateAttempt)).toMatchObject({ status: 'accepted', error: null });
+    const graphAfterDuplicate = await readGraph('graph-read-3');
+    const duplicateB = graphAfterDuplicate.items.find((item) => item.value.id === 'b')?.value;
+    expect(duplicateB).toMatchObject({ attemptCount: 1, mastery: 'learning' });
+
+    const cycle = await sendGraph('tx-cycle', 6, {
+      kind: 'setPrerequisites',
+      conceptId: 'a',
+      prerequisites: ['b'],
+    });
+    expect(payloadOf(cycle)).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'learning.prerequisite_cycle' },
+    });
+
+    await first.runtime.stop();
+    const restarted = await startRuntime({ dataDir });
+    const client2 = await connectClient(restarted.url);
+    await authenticate(client2);
+    client2.send({ type: 'learning.graph.sync.request', requestId: 'restart-graph', args: {} });
+    const restartedGraph = await client2.next(
+      (message) =>
+        message.type === 'learning.graph.sync.response' &&
+        payloadOf(message).requestId === 'restart-graph',
+    );
+    const restartedItems = (
+      payloadOf(restartedGraph).snapshot as {
+        items: Array<{ value: Record<string, unknown> }>;
+      }
+    ).items;
+    const restartedById = new Map(
+      restartedItems.map((item) => [String(item.value.id), item.value]),
+    );
+    expect(restartedById.get('a')).toMatchObject({ mastery: 'mastered' });
+    expect(restartedById.get('b')).toMatchObject({ mastery: 'learning', attemptCount: 1 });
+  });
+
   test('process entry configuration starts and stops with the injected token', async () => {
     const dataDir = await makeDataDir();
     const defaults = parseDaemonMainConfig({ OPHINION_DATA_DIR: dataDir });

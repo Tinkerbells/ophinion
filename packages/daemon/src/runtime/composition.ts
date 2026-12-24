@@ -33,6 +33,7 @@ import {
   type InMemorySyncDelivery,
   type SyncDeliveryMessage,
 } from '../sync/index.js';
+import { LearningCore } from '../learning/index.js';
 import {
   createRuntimeDispatcher,
   type RegisterResourceOptions,
@@ -72,6 +73,8 @@ export interface DaemonRuntimeOptions {
   closeGraceMs?: number;
   maxResourceRoutes?: number;
   maxTransactionRoutes?: number;
+  learningPlanLimit?: number;
+  learningSnapshotEvery?: number;
   shutdownTimeoutMs?: number;
   now?: () => number;
   onError?: (error: unknown, context: string) => void;
@@ -96,12 +99,18 @@ export interface DaemonLlmServices {
   getRoutingConfig(): RoutingConfig | undefined;
 }
 
+export type DaemonLearningService = Pick<
+  LearningCore,
+  'conceptViews' | 'conceptView' | 'plan' | 'journalSeq'
+>;
+
 export interface DaemonRuntime {
   readonly dataDir: string;
   readonly sequencer: SyncSequencer;
   readonly delivery: InMemorySyncDelivery;
   readonly pluginHost: PluginHost;
   readonly llm: DaemonLlmServices;
+  readonly learning: DaemonLearningService;
   start(): Promise<RuntimeAddress>;
   stop(): Promise<void>;
   address(): RuntimeAddress | undefined;
@@ -232,6 +241,7 @@ function createStopController(deps: {
   server: RuntimeServer;
   dispatcher: RuntimeDispatcher;
   settingsRouter: LlmSettingsRouter;
+  learning: LearningCore;
   gateway: LlmGateway;
   projections: LlmSyncProjections;
   pluginHost: PluginHost;
@@ -259,6 +269,12 @@ function createStopController(deps: {
             deps.settingsRouter.dispose();
           }
         },
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+      await boundedStep(
+        'learning',
+        () => deps.learning.close(),
         deps.shutdownTimeoutMs,
         deps.report,
       );
@@ -479,6 +495,22 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     backend: projections.routing.backend,
   });
 
+  const learning = new LearningCore({
+    dataDir,
+    sequencer,
+    now,
+    ...(options.learningPlanLimit !== undefined ? { planLimit: options.learningPlanLimit } : {}),
+    ...(options.learningSnapshotEvery !== undefined
+      ? { snapshotEvery: options.learningSnapshotEvery }
+      : {}),
+    onError: report,
+  });
+  await learning.init();
+  learning.register({
+    registerResource: (registration) => dispatcher.registerResource(registration),
+    registerTransaction: (registration) => dispatcher.registerTransaction(registration),
+  });
+
   const server: RuntimeServer = createRuntimeServer(
     buildServerOptions(options, {
       authenticator,
@@ -498,6 +530,15 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
   });
 
   await gateway.recover();
+
+  const learningService: DaemonLearningService = {
+    get journalSeq() {
+      return learning.journalSeq;
+    },
+    conceptViews: () => learning.conceptViews(),
+    conceptView: (conceptId) => learning.conceptView(conceptId),
+    plan: () => learning.plan(),
+  };
 
   const llm: DaemonLlmServices = {
     secrets,
@@ -522,6 +563,7 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     server,
     dispatcher,
     settingsRouter,
+    learning,
     gateway,
     projections,
     pluginHost,
@@ -536,6 +578,7 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     delivery,
     pluginHost,
     llm,
+    learning: learningService,
     start: () => server.start(),
     stop,
     address: () => server.address(),

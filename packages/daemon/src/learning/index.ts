@@ -1,0 +1,42 @@
+export {
+  LearningJournal,
+  LearningJournalError,
+  LearningSchemaError,
+  type LearningJournalErrorCode,
+  type LearningJournalLoadResult,
+  type LearningJournalOptions,
+  type LearningSnapshot,
+} from './journal.js';
+export {
+  LEARNING_DOMAIN_CODES,
+  buildAttemptRecordedEvent,
+  buildAttemptRecordedPayload,
+  computePlan,
+  createInitialState,
+  deriveConceptView,
+  deriveConceptViews,
+  initialEvidence,
+  intervalDaysForStage,
+  masteryForEvidence,
+  parseSerializedLearningState,
+  reduceEvent,
+  replayEvents,
+  restoreState,
+  serializeState,
+  validateAttemptIntent,
+  validateGraphIntent,
+  type ConceptEvidence,
+  type LearningConceptState,
+  type LearningPlanResult,
+  type LearningState,
+  type SerializedConceptState,
+  type SerializedLearningState,
+} from './model.js';
+export { LearningCore, LEARNING_SNAPSHOT_INTERVAL, type LearningCoreOptions } from './core.js';
+export {
+  LearningProjections,
+  type LearningGraphBackend,
+  type LearningPlanBackend,
+  type LearningProjectionsOptions,
+  type LearningRegistrar,
+} from './projections.js';

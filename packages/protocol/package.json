@@ -72,6 +72,18 @@
     "./runtime/schemas": {
       "types": "./dist/runtime/schemas.d.ts",
       "import": "./dist/runtime/schemas.js"
+    },
+    "./learning": {
+      "types": "./dist/learning/index.d.ts",
+      "import": "./dist/learning/index.js"
+    },
+    "./learning/descriptor": {
+      "types": "./dist/learning/descriptor.d.ts",
+      "import": "./dist/learning/descriptor.js"
+    },
+    "./learning/schemas": {
+      "types": "./dist/learning/schemas.d.ts",
+      "import": "./dist/learning/schemas.js"
     }
   },
   "scripts": {

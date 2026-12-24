@@ -1,5 +1,6 @@
 export {
   createDaemonRuntime,
+  type DaemonLearningService,
   type DaemonLlmServices,
   type DaemonRuntime,
   type DaemonRuntimeOptions,

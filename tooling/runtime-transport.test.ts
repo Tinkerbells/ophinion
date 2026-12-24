@@ -7,6 +7,10 @@ import { createMemoryCollectionBackend } from '../packages/daemon/dist/sync/inde
 import { WebSocketSyncHost, type WebSocketLike } from '../packages/client/dist/transport/index.js';
 import { SyncedStoreRegistry, SyncTransactionClient } from '../packages/client/dist/sync/index.js';
 import { createLlmSettingsClient, openLlmSyncStores } from '../packages/client/dist/llm/index.js';
+import {
+  createLearningClient,
+  openLearningStores,
+} from '../packages/client/dist/learning/index.js';
 import { defineSyncCollection } from '../packages/protocol/dist/sync/descriptor.js';
 import { defineSyncTransaction } from '../packages/protocol/dist/sync/transaction.js';
 
@@ -101,12 +105,19 @@ describe('daemon runtime and WebSocket client integration', () => {
     });
 
     const stores = openLlmSyncStores(registry);
+    const learningStores = openLearningStores(registry);
     const unsubscribeGroups = stores.toolGroups.subscribe(() => undefined);
+    const unsubscribeGraph = learningStores.graph.subscribe(() => undefined);
+    const unsubscribePlan = learningStores.plan.subscribe(() => undefined);
     const store = registry.store(Items, { list: 'main' });
     const unsubscribeItems = store.subscribe(() => undefined);
     cleanups.push(() => unsubscribeGroups());
+    cleanups.push(() => unsubscribeGraph());
+    cleanups.push(() => unsubscribePlan());
     cleanups.push(() => unsubscribeItems());
     await waitFor(() => stores.toolGroups.getSnapshot().status === 'ready');
+    await waitFor(() => learningStores.graph.getSnapshot().status === 'ready');
+    await waitFor(() => learningStores.plan.getSnapshot().status === 'ready');
     await waitFor(() => store.getSnapshot().status === 'ready');
 
     const settings = createLlmSettingsClient(host);
@@ -128,6 +139,34 @@ describe('daemon runtime and WebSocket client integration', () => {
     expect(accepted).toMatchObject({ status: 'accepted', error: null });
     await waitFor(() => store.getSnapshot().data?.items?.some((item) => item.id === 'i1') === true);
 
+    const learning = createLearningClient({
+      host,
+      clientId: 'e2e-learning',
+      registry,
+    });
+    learning.connected();
+    cleanups.push(() => learning.dispose());
+    const conceptResult = await learning.upsertConcept({
+      id: 'c1',
+      title: 'Concept One',
+      topic: 'math',
+    });
+    expect(conceptResult).toMatchObject({ status: 'accepted', error: null });
+    await waitFor(
+      () => learningStores.graph.getSnapshot().data?.byId.get('c1')?.title === 'Concept One',
+    );
+    await waitFor(() => learningStores.plan.getSnapshot().data?.items[0]?.conceptId === 'c1');
+    const attemptResult = await learning.recordAttempt({
+      conceptId: 'c1',
+      mode: 'diagnostic',
+      outcome: 'correct',
+    });
+    expect(attemptResult).toMatchObject({ status: 'accepted', error: null });
+    await waitFor(
+      () => learningStores.graph.getSnapshot().data?.byId.get('c1')?.mastery === 'mastered',
+    );
+    await waitFor(() => learningStores.plan.getSnapshot().data?.items.length === 0);
+
     const firstSocket = sockets.at(-1);
     expect(firstSocket).toBeDefined();
     firstSocket?.close();
@@ -144,6 +183,9 @@ describe('daemon runtime and WebSocket client integration', () => {
     await waitFor(() => host.status === 'connected' && sockets.length >= 2);
     await waitFor(() => stores.toolGroups.getSnapshot().status === 'ready');
     await waitFor(() => stores.toolGroups.getSnapshot().data?.meta.enabled === false);
+    await waitFor(
+      () => learningStores.graph.getSnapshot().data?.byId.get('c1')?.mastery === 'mastered',
+    );
 
     expect(errors).toEqual([]);
   });
