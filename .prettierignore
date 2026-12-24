@@ -1,0 +1,8 @@
+node_modules/
+dist/
+build/
+coverage/
+pnpm-lock.yaml
+.agents/
+.claude/
+openspec/changes/archive/

@@ -37,26 +37,26 @@ Assumptions (verify in the pilot, don't treat as guarantees):
 - 1–3 LLM calls per attempt, each 1–5 s; peak — a few concurrent calls;
 - 1–3 clients connected to the daemon.
 
-| Item | Estimate | Conclusion |
-|------|----------|------------|
-| Attempt journal | 100 × 2 KB = 200 KB/day → ~75 MB/year | one local store, no sharding |
-| Concept graph | 5,000 × 1 KB ≈ 5 MB | fully in daemon memory |
-| LLM calls | up to 300/day → ~0.003 QPS average, peak a few parallel | bounded pool and budgets in the gateway |
-| Sync delta | ~1900 bytes/event × 100 events/day, to 1–3 clients | WebSocket without compression or caches |
-| Materials (textbooks, files) | dominate by volume, user-owned | outside the core; supplied by plugins |
+| Item                         | Estimate                                                | Conclusion                              |
+| ---------------------------- | ------------------------------------------------------- | --------------------------------------- |
+| Attempt journal              | 100 × 2 KB = 200 KB/day → ~75 MB/year                   | one local store, no sharding            |
+| Concept graph                | 5,000 × 1 KB ≈ 5 MB                                     | fully in daemon memory                  |
+| LLM calls                    | up to 300/day → ~0.003 QPS average, peak a few parallel | bounded pool and budgets in the gateway |
+| Sync delta                   | ~1900 bytes/event × 100 events/day, to 1–3 clients      | WebSocket without compression or caches |
+| Materials (textbooks, files) | dominate by volume, user-owned                          | outside the core; supplied by plugins   |
 
 The heavy unit of work is not a request but **LLM generation** (program, extraction, answer grading):
 seconds, external dependency, money. It is moved out of the synchronous measurement and session path.
 
 ## 3. Components and boundaries
 
-| Block | Owns | Does not do |
-|-------|------|-------------|
-| Daemon core | evidence journal, mastery state, repetition queue, daily plan, graph and its integrity, secrets and LLM access, storage, transport, plugin host | draw UI, dictate exercise appearance |
-| Plugin | proposes: generation, sources, exercise types, session modes, statistics, chat | write to the journal and scheduler directly |
-| Client | MobX models, view models, subscriptions to state slices, UI through the design system | store truth, call LLM directly |
-| LLM gateway | calls, budgets, timeouts, retries, cost accounting | know the learning domain |
-| Plugin host | installation, versions, capabilities, lifecycle | isolate a plugin as untrusted code |
+| Block       | Owns                                                                                                                                            | Does not do                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Daemon core | evidence journal, mastery state, repetition queue, daily plan, graph and its integrity, secrets and LLM access, storage, transport, plugin host | draw UI, dictate exercise appearance        |
+| Plugin      | proposes: generation, sources, exercise types, session modes, statistics, chat                                                                  | write to the journal and scheduler directly |
+| Client      | MobX models, view models, subscriptions to state slices, UI through the design system                                                           | store truth, call LLM directly              |
+| LLM gateway | calls, budgets, timeouts, retries, cost accounting                                                                                              | know the learning domain                    |
+| Plugin host | installation, versions, capabilities, lifecycle                                                                                                 | isolate a plugin as untrusted code          |
 
 Boundary rule: **a plugin proposes, the core records**. Any state change goes through a core
 transaction; disabling a plugin never leaves the core inconsistent.
@@ -104,15 +104,15 @@ transaction; disabling a plugin never leaves the core inconsistent.
 
 ## 7. Reliability and recovery
 
-| Failure | What happens | Recovery |
-|---------|--------------|----------|
-| Daemon crash | an unfinished transaction is not committed | start from snapshot and journal tail; clients reconnect from the last sync id |
-| WebSocket disconnect | the client sees stale data | reconnect and delta by sync id; on a large gap — snapshot |
-| LLM unavailable / error | tasks don't fail, they wait/retry within budget | the loop works in manual mode; the user sees the reason |
-| Plugin throws during a request | the error is contained at the plugin boundary | the core and other plugins work; the plugin is marked failing |
-| Incompatible client version | handshake rejects or restricts capabilities | update the client; the daemon does not corrupt data |
-| Disk loss | local store is lost | restore from the latest backup; degrade to the last RPO |
-| Upgrade with migration | risk of data corruption | snapshot before migration, forward-only migration, rollback = restore snapshot and previous version |
+| Failure                        | What happens                                    | Recovery                                                                                            |
+| ------------------------------ | ----------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Daemon crash                   | an unfinished transaction is not committed      | start from snapshot and journal tail; clients reconnect from the last sync id                       |
+| WebSocket disconnect           | the client sees stale data                      | reconnect and delta by sync id; on a large gap — snapshot                                           |
+| LLM unavailable / error        | tasks don't fail, they wait/retry within budget | the loop works in manual mode; the user sees the reason                                             |
+| Plugin throws during a request | the error is contained at the plugin boundary   | the core and other plugins work; the plugin is marked failing                                       |
+| Incompatible client version    | handshake rejects or restricts capabilities     | update the client; the daemon does not corrupt data                                                 |
+| Disk loss                      | local store is lost                             | restore from the latest backup; degrade to the last RPO                                             |
+| Upgrade with migration         | risk of data corruption                         | snapshot before migration, forward-only migration, rollback = restore snapshot and previous version |
 
 Availability is not expressed in "nines": this is a local app. Health is measured by whether
 the loop is available without network and whether recorded attempts are lost.

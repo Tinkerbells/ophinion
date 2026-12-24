@@ -28,7 +28,17 @@ Requirements: Node.js >= 22.20, pnpm 12.30.1 (via `packageManager`).
 
 ```sh
 pnpm install
+pnpm run ci
 openspec list
 ```
 
+`pnpm run ci` runs Prettier check, ESLint (with SonarJS), typecheck, tests and OpenSpec validation.
+CI runs the same checks on every push to `main` and every pull request.
+
 OpenSpec workflows are installed as skills in `.agents/skills/openspec-*` (linked into `.claude/skills/`).
+
+## Releases
+
+Push a tag matching the root `package.json` version (`v<version>`), or run the **Release** workflow
+with an existing tag. It runs CI first, verifies the tag matches `package.json`, then creates a GitHub
+Release with generated notes.

@@ -9,6 +9,23 @@
     "node": ">=22.20.0"
   },
   "scripts": {
-    "openspec:validate": "openspec validate --all"
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "eslint . --max-warnings=0",
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "node --test",
+    "openspec:validate": "openspec validate --all",
+    "ci": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run openspec:validate"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@fission-ai/openspec": "2.4.2",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-sonarjs": "^4.2.3",
+    "globals": "^17.15.1",
+    "prettier": "^3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "^8.77.0"
   }
 }
