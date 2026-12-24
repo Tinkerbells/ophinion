@@ -695,6 +695,24 @@ describe('handleSyncTransaction', () => {
     });
   });
 
+  test('deeply nested transaction intents are rejected with structured too_large', async () => {
+    const handler = createSyncTransactionHandler({
+      transaction: CounterTx,
+      authorize: () => {},
+      commit: () => ({ status: 'accepted', syncId: 1 }),
+    });
+    let nested: Record<string, unknown> = { leaf: true };
+    for (let index = 0; index < 40; index += 1) nested = { next: nested };
+    const response = await handler.handle(
+      tx(1, nested as unknown as { op: 'increment'; by: number }),
+    );
+    expect(response.payload).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'too_large', retryable: false },
+    });
+  });
+
   test('unexpected commit failures log and return generic internal without details', async () => {
     const errors: unknown[] = [];
     const boom = new Error('stack trace at /internal/secret');

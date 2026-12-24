@@ -1,4 +1,12 @@
-// New file (not derived from Paseo): bounded pending live-frame queue extracted from the registry.
+/*
+ * Copyright 2025-present Mohamed Boudra.
+ * Modifications Copyright 2026 Ophinion contributors.
+ * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
+ * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
+ */
+
+// Adapted from Paseo's sync registry: bounded pending live-frame queue with a ring/index layout.
 
 import type { SyncUpdatePayload } from '@ophinion/protocol/sync/descriptor';
 
@@ -47,6 +55,12 @@ export class PendingFrameQueue {
   constructor(options: PendingHoldOptions = {}) {
     this.maxFrames = options.maxFrames ?? MAX_PENDING_FRAMES;
     this.maxBytes = options.maxBytes ?? MAX_PENDING_BYTES;
+    if (!Number.isSafeInteger(this.maxFrames) || this.maxFrames < 1 || this.maxFrames > 65_536) {
+      throw new RangeError('Pending hold maxFrames must be an integer between 1 and 65536');
+    }
+    if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes < 1) {
+      throw new RangeError('Pending hold maxBytes must be a positive safe integer');
+    }
     this.ring = new Array(this.maxFrames).fill(undefined);
   }
 

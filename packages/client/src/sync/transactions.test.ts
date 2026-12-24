@@ -194,6 +194,7 @@ describe('SyncTransactionClient', () => {
     client.connected();
     await flush();
     const retry = host.requests.at(-1)!;
+    expect(retry).not.toBe(first);
     expect(retry.message).toMatchObject({ clientId: 'c1', transactionId: 2 });
     expect(first.message).toMatchObject({ transactionId: 2 });
     retry.resolve(transactionAccepted(2, 4));

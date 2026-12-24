@@ -151,8 +151,12 @@ export async function handleSyncRequest<
       options.sourceSocket,
     );
   };
+  const reportError = (error: unknown): void => {
+    if (options.onError) options.onError(error);
+    else console.error(`[ophinion/daemon] sync request ${resource.prefix} failed`, error);
+  };
   const fail = (error: unknown): void => {
-    if (!(error instanceof SyncDomainError)) options.onError?.(error);
+    if (!(error instanceof SyncDomainError)) reportError(error);
     respond({ error: errorToSyncErrorEnvelope(error) });
   };
   let owner: SyncDeliveryOwner | undefined;
@@ -168,6 +172,12 @@ export async function handleSyncRequest<
       return;
     }
 
+    if (request.subscribe.subscriptionId !== undefined) {
+      throw new SyncDomainError({
+        code: 'invalid_request',
+        message: 'Subscription ids are assigned by the host',
+      });
+    }
     let detach: (() => void) | undefined;
     const created = scopedDelivery.begin(
       resource.prefix,
@@ -203,7 +213,7 @@ export async function handleSyncRequest<
     try {
       await owner?.release();
     } catch (releaseError) {
-      options.onError?.(releaseError);
+      reportError(releaseError);
     }
     if (aborted) return;
     fail(error);
@@ -285,7 +295,15 @@ function createLiveRelay<
         overflow = true;
         dropBuffer();
         const release = owner.release();
-        void release.then(failOverflow, failOverflow);
+        void release.then(failOverflow, (error: unknown) => {
+          if (options.onError) options.onError(error);
+          else
+            console.error(
+              `[ophinion/daemon] ${options.resource.prefix} relay release failed`,
+              error,
+            );
+          failOverflow();
+        });
         return;
       }
       buffered.push({ frame, bytes });

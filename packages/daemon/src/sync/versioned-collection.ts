@@ -128,7 +128,7 @@ export class VersionedCollection<T> {
       const change = this.replace(value);
       if (change) upserts.push({ syncId: change.syncId, value: change.value });
     }
-    for (const id of Array.from(this.valuesById.keys())) {
+    for (const id of this.valuesById.keys()) {
       if (retainedIds.has(id)) continue;
       const change = this.remove(id);
       if (change) removals.push({ id: change.id, syncId: change.syncId });

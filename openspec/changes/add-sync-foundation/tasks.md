@@ -42,8 +42,8 @@ Dependency: protocol contracts (task 2) and setup. May run in parallel with daem
 
 Dependency: protocol/daemon/client implementation tasks complete.
 
-- [ ] 5.1 Review the integrated diff against `proposal.md`, `specs/client-daemon-sync/spec.md`, `design.md` and `tasks.md`: check license headers/modification notices, no Paseo app/relay/agent/React coupling or brand assets, no out-of-scope learning-domain or plugin/UI code, pattern and data-structure rules (no unbounded collection, no hot `Array.shift`, no Singleton), error classification (no swallowed errors, no leaked internals, stable codes), edge-case tests (not tautological), and shared-file ownership. Verify the review report lists findings with file/line references and severity; reviewer makes no edits.
-- [ ] 5.2 Orchestrator resolves accepted review findings (or documents an accepted risk with rationale) and reruns the affected targeted tests/typecheck. Verify every finding has a resolution or explicit accepted-risk note, and affected checks pass after the last fix.
+- [x] 5.1 Review the integrated diff against `proposal.md`, `specs/client-daemon-sync/spec.md`, `design.md` and `tasks.md`: check license headers/modification notices, no Paseo app/relay/agent/React coupling or brand assets, no out-of-scope learning-domain or plugin/UI code, pattern and data-structure rules (no unbounded collection, no hot `Array.shift`, no Singleton), error classification (no swallowed errors, no leaked internals, stable codes), edge-case tests (not tautological), and shared-file ownership. Verify the review report lists findings with file/line references and severity; reviewer makes no edits.
+- [x] 5.2 Orchestrator resolves accepted review findings (or documents an accepted risk with rationale) and reruns the affected targeted tests/typecheck. Verify every finding has a resolution or explicit accepted-risk note, and affected checks pass after the last fix.
 
 ## 6. Integration verification and delivery (orchestrator)
 

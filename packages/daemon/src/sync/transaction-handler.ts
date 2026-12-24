@@ -46,19 +46,38 @@ interface CacheEntry {
 }
 
 const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 4096;
+const MAX_CANONICAL_DEPTH = 32;
+const MAX_CANONICAL_CHARS = 64 * 1024;
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  const parts: string[] = [];
-  for (const key of keys) {
-    const entry = record[key];
-    if (entry === undefined) continue;
-    parts.push(`${JSON.stringify(key)}:${canonicalJson(entry)}`);
+function canonicalJson(value: unknown, depth = 0): string {
+  if (depth > MAX_CANONICAL_DEPTH) {
+    throw new SyncDomainError({
+      code: 'too_large',
+      message: 'Transaction intent nesting exceeds the configured limit',
+    });
   }
-  return `{${parts.join(',')}}`;
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  let result: string;
+  if (Array.isArray(value)) {
+    result = `[${value.map((entry) => canonicalJson(entry, depth + 1)).join(',')}]`;
+  } else {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const parts: string[] = [];
+    for (const key of keys) {
+      const entry = record[key];
+      if (entry === undefined) continue;
+      parts.push(`${JSON.stringify(key)}:${canonicalJson(entry, depth + 1)}`);
+    }
+    result = `{${parts.join(',')}}`;
+  }
+  if (result.length > MAX_CANONICAL_CHARS) {
+    throw new SyncDomainError({
+      code: 'too_large',
+      message: 'Transaction intent exceeds the configured size limit',
+    });
+  }
+  return result;
 }
 
 function validateRequest<TArgs, TIntent>(
@@ -134,6 +153,21 @@ export function createSyncTransactionHandler<TArgs = unknown, TIntent = unknown>
   }
   const cache = new Map<string, CacheEntry>();
   let closed = false;
+  const reportError = (error: unknown): void => {
+    if (options.onError) options.onError(error);
+    else console.error('[ophinion/daemon] sync transaction failed', error);
+  };
+  const fingerprintFor = (
+    request: SyncTransactionRequest<TArgs, TIntent>,
+  ): { fingerprint: string } | { error: SyncErrorEnvelope } => {
+    try {
+      return { fingerprint: canonicalJson({ args: request.args, intent: request.intent }) };
+    } catch (error) {
+      if (error instanceof SyncDomainError) return { error: toSyncErrorEnvelope(error) };
+      reportError(error);
+      return { error: toInternalErrorEnvelope() };
+    }
+  };
 
   const envelope = (response: SyncTransactionResponse): SyncTransactionEnvelope => ({
     type: options.transaction.responseType,
@@ -170,7 +204,9 @@ export function createSyncTransactionHandler<TArgs = unknown, TIntent = unknown>
       if (invalid) return reply('rejected', null, toSyncErrorEnvelope(invalid));
 
       const key = `${request.clientId}:${request.transactionId}`;
-      const fingerprint = canonicalJson({ args: request.args, intent: request.intent });
+      const computed = fingerprintFor(request);
+      if ('error' in computed) return reply('rejected', null, computed.error);
+      const { fingerprint } = computed;
       const cached = cache.get(key);
       if (cached) {
         cache.delete(key);
@@ -207,7 +243,7 @@ export function createSyncTransactionHandler<TArgs = unknown, TIntent = unknown>
         if (error instanceof SyncDomainError) {
           response = reply('rejected', null, toSyncErrorEnvelope(error));
         } else {
-          options.onError?.(error);
+          reportError(error);
           response = reply('rejected', null, toInternalErrorEnvelope());
         }
       }

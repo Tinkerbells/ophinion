@@ -110,6 +110,10 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
   if (!Number.isSafeInteger(maxRetained) || maxRetained < 1) {
     throw new RangeError('maxRetainedPartitions must be a positive integer');
   }
+  const reportError = (error: unknown, args: TArgs, context: string = 'source change'): void => {
+    if (options.onError) options.onError(error, args);
+    else console.error(`[ophinion/daemon] ${resource.prefix} ${context}`, error);
+  };
   const partitions = new Map<string, Part>();
   // Unsubscribed partitions, least recently used first.
   const retained = new Map<string, Part>();
@@ -178,7 +182,7 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
       try {
         emit(frame);
       } catch (error) {
-        options.onError?.(error, partition.args);
+        reportError(error, partition.args, 'subscriber');
       }
     }
   };
@@ -331,19 +335,14 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
 
   const unsubscribeSource =
     options.onChange?.((args) => {
-      void notifyChanged(args).catch((error: unknown) => options.onError?.(error, args));
+      void notifyChanged(args).catch((error: unknown) => reportError(error, args));
     }) ?? null;
 
   return {
     async read(args, cursor) {
       const partition = obtain(args);
       return enqueue(partition, async () => {
-        while (
-          (!partition.loaded || partition.dirty) &&
-          partitions.get(partition.key) === partition
-        ) {
-          await load(partition);
-        }
+        while (!partition.loaded || partition.dirty) await load(partition);
         return readPartition(partition, cursor);
       });
     },

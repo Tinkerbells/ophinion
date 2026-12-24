@@ -83,6 +83,10 @@ export function createInMemorySyncDelivery(
   const entries = new Set<Entry>();
   const ownersBySource = new Map<object | undefined, Set<Entry>>();
   let closed = false;
+  const reportError = (error: unknown): void => {
+    if (options.onError) options.onError(error);
+    else console.error('[ophinion/daemon] sync delivery release failed', error);
+  };
 
   const detach = async (entry: Entry): Promise<void> => {
     if (!entry.active) return;
@@ -97,7 +101,7 @@ export function createInMemorySyncDelivery(
     try {
       await entry.stop();
     } catch (error) {
-      options.onError?.(error);
+      reportError(error);
     }
   };
 

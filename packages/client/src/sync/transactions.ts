@@ -166,6 +166,10 @@ export class SyncTransactionClient {
   disconnected(): void {
     this.isConnected = false;
     for (const policy of this.retryPolicies.values()) policy.cancel();
+    for (const queue of this.queues.values()) {
+      const head = queue.peek();
+      if (head) head.inFlight = false;
+    }
   }
 
   /** Rejects all queued work and stops accepting submissions. */
@@ -173,6 +177,7 @@ export class SyncTransactionClient {
     this.disposed = true;
     this.isConnected = false;
     for (const policy of this.retryPolicies.values()) policy.cancel();
+    this.retryPolicies.clear();
     for (const queue of Array.from(this.queues.values())) {
       for (;;) {
         const entry = queue.shift();
@@ -340,7 +345,7 @@ export class SyncTransactionClient {
     // Unknown outcome (transport failure or retryable envelope): keep queued, retry same
     // clientId:transactionId once connected. Reconnect triggers an immediate retry; a periodic
     // bounded retry handles a live connection whose response was lost.
-    this.onError?.(error, `transaction ${this.clientId}:${entry.transactionId}`);
+    this.report(error, `transaction ${this.clientId}:${entry.transactionId}`);
     if (!this.isConnected) return;
     let policy = this.retryPolicies.get(entry.partitionKey);
     if (!policy) {
@@ -352,6 +357,11 @@ export class SyncTransactionClient {
       if (this.disposed || !this.isConnected || entry.settled) return;
       void this.send(entry);
     });
+  }
+
+  private report(error: unknown, context: string): void {
+    if (this.onError) this.onError(error, context);
+    else console.error(`[ophinion/client] ${context}`, error);
   }
 
   private finish(entry: QueueEntry, result: SyncTransactionResult): void {
