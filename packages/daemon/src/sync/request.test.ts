@@ -346,6 +346,54 @@ describe('handleSyncRequest', () => {
     expect(sent[0]?.payload).toMatchObject({ error: { code: 'too_large' } });
   });
 
+  test('clamps oversized page limits and rejects oversized snapshots with too_large', async () => {
+    let seenLimit: number | undefined;
+    const delivery = createInMemorySyncDelivery();
+    const { emitForSource } = recorder();
+    await handleSyncRequest({
+      resource: Counter,
+      backend: {
+        async read(_args, _cursor, page) {
+          seenLimit = page?.limit;
+          return { mode: 'snapshot', epoch: 'e1', headSyncId: 5, snapshot: 5 };
+        },
+        subscribe: () => () => {},
+      },
+      delivery,
+      emitForSource,
+      request: { requestId: 'r1', args: { id: 'x' }, page: { direction: 'tail', limit: 5000 } },
+      authorize: () => {},
+      maxPageSize: 10,
+    });
+    expect(seenLimit).toBe(10);
+
+    const oversizedDelivery = createInMemorySyncDelivery();
+    const oversized = recorder();
+    const backend = createMemoryCollectionBackend({
+      resource: TestItems,
+      sequencer: new SyncSequencer(),
+      read: async () => ({
+        items: [{ id: 'a', label: 'x'.repeat(256) }],
+        meta: { total: 1 },
+      }),
+    });
+    await handleSyncRequest({
+      resource: TestItems,
+      backend,
+      delivery: oversizedDelivery,
+      emitForSource: oversized.emitForSource,
+      request: { requestId: 'r2', args: { listId: 'l' } },
+      authorize: () => {},
+      maxResponseBytes: 64,
+    });
+    expect(oversized.sent[0]?.payload).toMatchObject({
+      requestId: 'r2',
+      error: { code: 'too_large', retryable: false },
+    });
+    expect(oversized.sent[0]?.payload).not.toHaveProperty('snapshot');
+    backend.close();
+  });
+
   test('a stream serving pages applies projectResponse and respond error is null on success', async () => {
     const delivery = createInMemorySyncDelivery();
     const { sent, emitForSource } = recorder();

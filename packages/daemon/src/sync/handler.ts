@@ -33,14 +33,26 @@ export type SyncReadResult<TSnapshot, TDelta> =
  * Owns a resource's state, its `{ epoch, headSyncId }` and its storage. Transport, authorization,
  * per-session projection and subscription lifetimes belong to `handleSyncRequest`.
  */
-export interface SyncBackend<TArgs, TSnapshot, TDelta, TLive, TPage = SyncPageRequest> {
+export interface SyncBackend<
+  TArgs,
+  TSnapshot,
+  TDelta,
+  TLive,
+  TPage extends SyncPageRequest = SyncPageRequest,
+> {
   /** The state after `cursor`: changes when the cursor is still valid, otherwise a snapshot. */
   read(args: TArgs, cursor?: SyncCursor, page?: TPage): Promise<SyncReadResult<TSnapshot, TDelta>>;
   /** Publishes every change made after this call. Returns the detach function. */
   subscribe(args: TArgs, emit: (frame: SyncLiveFrame<TLive>) => void): () => void;
 }
 
-export interface HandleSyncRequestOptions<TArgs, TSnapshot, TDelta, TLive, TPage> {
+export interface HandleSyncRequestOptions<
+  TArgs,
+  TSnapshot,
+  TDelta,
+  TLive,
+  TPage extends SyncPageRequest = SyncPageRequest,
+> {
   resource: SyncResource<string, TArgs, TSnapshot, TDelta, TLive, TPage>;
   backend: SyncBackend<TArgs, TSnapshot, TDelta, TLive, TPage>;
   delivery: SyncDelivery;
@@ -61,12 +73,18 @@ export interface HandleSyncRequestOptions<TArgs, TSnapshot, TDelta, TLive, TPage
   maxBufferedFrames?: number;
   /** Maximum UTF-8 bytes of live frames buffered while the initial read is in flight. Default 4 MiB. */
   maxBufferedBytes?: number;
+  /** Maximum serialized bytes of one snapshot/delta response. Default 8 MiB. */
+  maxResponseBytes?: number;
+  /** Maximum page `limit` passed to a backend. Default 1,000. */
+  maxPageSize?: number;
   /** Structured log sink for unexpected failures. */
   onError?: (error: unknown) => void;
 }
 
 const DEFAULT_MAX_BUFFERED_FRAMES = 1024;
 const DEFAULT_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_PAGE_SIZE = 1000;
 
 /**
  * Answers `<prefix>.sync.request`. A subscribed request attaches to the backend before it reads,
@@ -74,10 +92,40 @@ const DEFAULT_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
  * relayed update carries `prevSyncId`: the sync id this subscriber saw last, so a dropped frame is
  * a visible gap while frames this session never sees are not.
  */
-export async function handleSyncRequest<TArgs, TSnapshot, TDelta, TLive, TPage>(
-  options: HandleSyncRequestOptions<TArgs, TSnapshot, TDelta, TLive, TPage>,
-): Promise<void> {
+export async function handleSyncRequest<
+  TArgs,
+  TSnapshot,
+  TDelta,
+  TLive,
+  TPage extends SyncPageRequest = SyncPageRequest,
+>(options: HandleSyncRequestOptions<TArgs, TSnapshot, TDelta, TLive, TPage>): Promise<void> {
   const { resource, backend, delivery, request, authorize } = options;
+  const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  const maxPageSize = options.maxPageSize ?? DEFAULT_MAX_PAGE_SIZE;
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1) {
+    throw new RangeError('maxResponseBytes must be a positive integer');
+  }
+  if (!Number.isSafeInteger(maxPageSize) || maxPageSize < 1) {
+    throw new RangeError('maxPageSize must be a positive integer');
+  }
+  const boundedPage = <P extends SyncPageRequest>(page: P | undefined): P | undefined => {
+    if (!page || page.limit === undefined || page.limit <= maxPageSize) return page;
+    // The only change is the numeric limit; any resource-specific page fields stay intact.
+    return { ...page, limit: maxPageSize } as P;
+  };
+  const ensureBoundedResponse = <TSnapshot, TDelta>(
+    result: SyncReadResult<TSnapshot, TDelta>,
+  ): SyncReadResult<TSnapshot, TDelta> => {
+    const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    if (bytes > maxResponseBytes) {
+      throw new SyncDomainError({
+        code: 'too_large',
+        message: 'Sync response exceeds the configured size limit',
+        retryable: false,
+      });
+    }
+    return result;
+  };
   // Owner emissions route through `emitForSource` so the wire sink stays the single outlet.
   const scopedDelivery: SyncDelivery = {
     begin(family, prefix, requestedId, stop, beginOptions, source = options.sourceSocket) {
@@ -113,7 +161,9 @@ export async function handleSyncRequest<TArgs, TSnapshot, TDelta, TLive, TPage>(
     await authorize(request.args);
 
     if (!request.subscribe) {
-      const result = await backend.read(request.args, request.sync, request.page);
+      const result = ensureBoundedResponse(
+        await backend.read(request.args, request.sync, boundedPage(request.page)),
+      );
       respond(toPayload(projectResponse(result)));
       return;
     }
@@ -139,7 +189,9 @@ export async function handleSyncRequest<TArgs, TSnapshot, TDelta, TLive, TPage>(
     );
     detach = backend.subscribe(request.args, relay.receive);
 
-    const result = projectResponse(await backend.read(request.args, request.sync, request.page));
+    const result = ensureBoundedResponse(
+      projectResponse(await backend.read(request.args, request.sync, boundedPage(request.page))),
+    );
     if (owner.signal.aborted) {
       await owner.release();
       return;
@@ -175,7 +227,13 @@ function frameBytes(frame: SyncLiveFrame<unknown>): number {
   }
 }
 
-function createLiveRelay<TArgs, TSnapshot, TDelta, TLive, TPage>(
+function createLiveRelay<
+  TArgs,
+  TSnapshot,
+  TDelta,
+  TLive,
+  TPage extends SyncPageRequest = SyncPageRequest,
+>(
   request: SyncRequest<TArgs, TPage>,
   options: HandleSyncRequestOptions<TArgs, TSnapshot, TDelta, TLive, TPage>,
   owner: SyncDeliveryOwner,
