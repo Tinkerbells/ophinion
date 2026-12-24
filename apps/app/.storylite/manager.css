@@ -1,3 +1,8 @@
+/* Full-window stories own their insets, just like the exported app. */
+.ejected-canvas:has(#story-viewport) {
+  padding: 0;
+}
+
 .ejected-canvas,
 .sl-react-root {
   width: 100% !important;

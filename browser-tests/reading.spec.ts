@@ -14,7 +14,7 @@ async function expectNoServiceCalls(calls: string[]) {
   expect(calls).toEqual([]);
 }
 
-test('default route shows session reading preferences without service calls', async ({ page }) => {
+test('reading destination shows preferences without service calls', async ({ page }) => {
   const calls: string[] = [];
   page.on('request', (request) => {
     if (request.resourceType() === 'fetch' || request.resourceType() === 'xhr') {
@@ -23,7 +23,7 @@ test('default route shows session reading preferences without service calls', as
   });
   page.on('websocket', (socket) => calls.push(`websocket:${socket.url()}`));
   await page.setViewportSize({ width: 1000, height: 760 });
-  await page.goto('/');
+  await page.goto('/settings/reading');
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
   await expect(
@@ -47,7 +47,7 @@ test('apply replaces appearance, text size and sample together and reopen shows 
   page,
 }) => {
   await page.setViewportSize({ width: 1000, height: 760 });
-  await page.goto('/');
+  await page.goto('/settings/reading');
   const opener = page.getByRole('button', { name: 'Edit preferences' });
   await opener.click();
   const dialog = page.getByRole('dialog', { name: 'Edit reading preferences' });
@@ -82,7 +82,7 @@ test('blank reading sample keeps the draft, links the error and accepts a correc
   page,
 }) => {
   await page.setViewportSize({ width: 1000, height: 760 });
-  await page.goto('/');
+  await page.goto('/settings/reading');
   await page.getByRole('button', { name: 'Edit preferences' }).click();
   const dialog = page.getByRole('dialog', { name: 'Edit reading preferences' });
   const sample = dialog.getByRole('textbox', { name: 'Reading sample' });
@@ -109,7 +109,7 @@ test('dirty cancel confirmation keeps editing on Escape or Keep editing and disc
   page,
 }) => {
   await page.setViewportSize({ width: 1000, height: 760 });
-  await page.goto('/');
+  await page.goto('/settings/reading');
   await page.getByRole('button', { name: 'Edit preferences' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit reading preferences' });
   const sample = editor.getByRole('textbox', { name: 'Reading sample' });
@@ -165,7 +165,7 @@ test('compact navigation keeps selection across the 599/600 boundary and preserv
   page,
 }) => {
   await page.setViewportSize({ width: 599, height: 760 });
-  await page.goto('/');
+  await page.goto('/settings/reading');
   await expect(
     page.getByRole('heading', { name: 'Reading preferences', exact: true }),
   ).toBeVisible();
@@ -216,8 +216,10 @@ test('compact navigation keeps selection across the 599/600 boundary and preserv
 
 test('keyboard-only flow completes an edit and applies it', async ({ page }) => {
   await page.setViewportSize({ width: 1000, height: 760 });
-  await page.goto('/');
+  await page.goto('/settings/reading');
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: 'Appearance' })).toBeFocused();
   await page.keyboard.press('Tab');
@@ -262,7 +264,7 @@ test('compact 320-unit width with doubled text reflows without horizontal scroll
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 720 });
-  await page.goto('/');
+  await page.goto('/settings/reading');
   await expectNoHorizontalScroll(page);
   await doubleInlineText(page);
   await page.getByRole('button', { name: 'Appearance' }).click();
@@ -300,7 +302,7 @@ test.describe('wide touch tablet', () => {
   test.use({ viewport: { width: 900, height: 700 }, hasTouch: true });
 
   test('shows both reading panes with 44-unit controls', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/settings/reading');
     expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
     await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();

@@ -169,3 +169,10 @@ export const metrics = {
   focusRingWidth: 2,
   readingMeasure: 60,
 } as const;
+
+export const shellMetrics = {
+  sidebarWidth: 288,
+  contextWidth: 320,
+  topBarHeight: 56,
+  minCenterWidth: 480,
+} as const;

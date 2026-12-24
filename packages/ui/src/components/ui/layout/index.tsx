@@ -93,11 +93,47 @@ export function Screen({ children }: ScreenProps) {
 
 export interface StackProps {
   gap?: SpacingKey;
+  fill?: boolean;
   children: ReactNode;
 }
 
-export function Stack({ gap = 3, children }: StackProps) {
-  return <View className={['flex-col', GAP_CLASSES[gap]].join(' ')}>{children}</View>;
+export function Stack({ gap = 3, fill = false, children }: StackProps) {
+  return (
+    <View className={['flex-col', GAP_CLASSES[gap], fill ? 'flex-1' : ''].join(' ').trim()}>
+      {children}
+    </View>
+  );
+}
+
+const PADDING_CLASSES: Record<SpacingKey, string> = {
+  0: 'p-0',
+  1: 'p-1',
+  2: 'p-2',
+  3: 'p-3',
+  4: 'p-4',
+  5: 'p-5',
+  6: 'p-6',
+  8: 'p-8',
+  10: 'p-10',
+  12: 'p-12',
+  16: 'p-16',
+  20: 'p-20',
+  24: 'p-24',
+};
+
+export interface PaneProps {
+  padding?: SpacingKey;
+  fill?: boolean;
+  children: ReactNode;
+}
+
+/** Plain content region for shell destinations that need padding without a second landmark. */
+export function Pane({ padding = 5, fill = true, children }: PaneProps) {
+  return (
+    <View className={['flex-col', PADDING_CLASSES[padding], fill ? 'flex-1' : ''].join(' ').trim()}>
+      {children}
+    </View>
+  );
 }
 
 export interface InlineProps {

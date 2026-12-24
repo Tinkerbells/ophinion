@@ -1,1 +1,1 @@
-export { ReadingScreen as default } from '../src/reading/reading-screen';
+export { SessionRoute as default } from '../src/shell/session-route';

@@ -6,7 +6,7 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { useId, useState, type ReactNode } from 'react';
+import { useId, useState, type ReactNode, type Ref } from 'react';
 import {
   Text,
   TextInput,
@@ -32,11 +32,17 @@ export interface FieldProps {
   multiline?: boolean;
   placeholder?: string;
   large?: boolean;
+  autoFocus?: boolean;
   testID?: string;
+}
+
+export interface SearchInputHandle {
+  focus(): void;
 }
 
 export interface SearchFieldProps extends Omit<FieldProps, 'multiline'> {
   clearLabel?: string;
+  inputRef?: Ref<SearchInputHandle>;
 }
 
 function borderClass(error: string | null | undefined, focused: boolean): string {
@@ -155,6 +161,7 @@ export function Field({
   multiline = false,
   placeholder,
   large = false,
+  autoFocus = false,
   testID,
 }: FieldProps) {
   const colors = useTheme();
@@ -178,6 +185,7 @@ export function Field({
         placeholder={placeholder}
         placeholderTextColor={colors.foregroundMuted}
         multiline={multiline}
+        autoFocus={autoFocus}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         className="flex-1 bg-transparent outline-none"
@@ -197,6 +205,7 @@ export function SearchField({
   large = false,
   clearLabel,
   testID,
+  inputRef,
 }: SearchFieldProps) {
   const colors = useTheme();
   const { controlHeight, smallHeight } = useLayout();
@@ -217,6 +226,7 @@ export function SearchField({
         <SearchIcon size={iconSize} color={colors.foregroundMuted} />
       </View>
       <TextInput
+        ref={inputRef as Ref<TextInput>}
         accessibilityLabel={label}
         value={value}
         onChangeText={onChangeText}

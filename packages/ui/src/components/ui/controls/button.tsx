@@ -6,7 +6,7 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { useState, type ReactNode } from 'react';
+import { useState, type ReactNode, type Ref } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -50,6 +50,7 @@ const BUTTON_TEXT_SIZE_CLASSES: Record<ButtonSize, string> = {
 };
 
 export interface PressHighlightProps {
+  ref?: Ref<View>;
   children: ReactNode;
   onPress?: () => void;
   disabled?: boolean;
@@ -70,6 +71,7 @@ export interface PressHighlightProps {
 }
 
 export function PressHighlight({
+  ref,
   children,
   onPress,
   disabled = false,
@@ -104,12 +106,14 @@ export function PressHighlight({
 
   return (
     <Pressable
+      ref={ref}
       accessibilityRole={accessibilityRole ?? 'button'}
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ ...accessibilityState, disabled: inactive, busy }}
       aria-busy={busy || undefined}
       aria-disabled={inactive || undefined}
       aria-current={accessibilityCurrent}
+      aria-expanded={accessibilityState?.expanded}
       disabled={inactive}
       onPress={handlePress}
       onHoverIn={() => setHovered(true)}
@@ -134,6 +138,7 @@ export function PressHighlight({
 }
 
 export interface ButtonProps {
+  ref?: Ref<View>;
   children: string;
   onPress: () => void;
   variant?: ButtonVariant;
@@ -145,6 +150,7 @@ export interface ButtonProps {
 }
 
 export function Button({
+  ref,
   children,
   onPress,
   variant = 'accent',
@@ -184,6 +190,7 @@ export function Button({
 
   return (
     <PressHighlight
+      ref={ref}
       onPress={onPress}
       busy={busy}
       disabled={disabled}
@@ -219,6 +226,7 @@ export function Button({
 }
 
 export interface IconButtonProps {
+  ref?: Ref<View>;
   label: string;
   icon: ReactNode;
   onPress: () => void;
@@ -228,6 +236,7 @@ export interface IconButtonProps {
 }
 
 export function IconButton({
+  ref,
   label,
   icon,
   onPress,
@@ -241,6 +250,7 @@ export function IconButton({
 
   return (
     <PressHighlight
+      ref={ref}
       onPress={onPress}
       busy={busy}
       disabled={disabled}

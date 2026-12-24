@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { isHexColor, parseHexColor, relativeLuminance } from './contrast';
-import { dark, light, metrics, paper, radii, spacing, typography } from './index';
+import { dark, light, metrics, paper, radii, shellMetrics, spacing, typography } from './index';
 import { COLOR_ROLES } from './validate';
 
 const palettes = [
@@ -106,6 +106,15 @@ describe('typography and metrics', () => {
     expect(typography.fontSize.body).toBeLessThanOrEqual(18);
     expect(typography.fontSize.title).toBeGreaterThan(typography.fontSize.body);
     expect(typography.measure).toBe(60);
+  });
+
+  it('defines shell geometry metrics', () => {
+    expect(shellMetrics).toEqual({
+      sidebarWidth: 288,
+      contextWidth: 320,
+      topBarHeight: 56,
+      minCenterWidth: 480,
+    });
   });
 
   it('defines control sizes, touch targets and the compact breakpoint', () => {

@@ -19,6 +19,7 @@ Adapted locations:
 - `packages/ui/src/tokens/` and `theme/` (semantic color roles and contrast from `packages/app/src/styles/`)
 - `packages/ui/src/environment/` (sizing and viewport policies from `packages/app/src/components/ui/control-sizing.ts`, `components/ui/control-size.tsx`, `styles/density.ts` and `packages/app/src/shell-layout/`)
 - `packages/ui/src/components/ui/` (control, field and presentation contracts from `packages/app/src/components/ui/`, `packages/app/src/components/adaptive-modal-sheet.tsx`, `packages/app/src/lib/overlay-root.ts` and `packages/app/src/components/ui/floating-panel-portal.tsx`)
+- `packages/ui/src/components/ui/shell/` (shell geometry, region placement and overlay interaction lessons from `packages/app/src/shell-layout/`, `packages/app/src/components/headers/` and `packages/app/src/components/ui/floating-panel-portal.tsx`)
 
 Every adapted file carries an Apache-2.0 copyright and modification notice. Paseo's
 third-party components are not copied into this repository. No Paseo names, logos,

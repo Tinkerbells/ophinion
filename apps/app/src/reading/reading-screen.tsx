@@ -9,7 +9,6 @@ import {
   Inline,
   ListDetail,
   PressRow,
-  Screen,
   Section,
   SegmentedControl,
   Stack,
@@ -145,7 +144,7 @@ export const ReadingScreen = observer(function ReadingScreen() {
   );
 
   return (
-    <Screen>
+    <>
       <ListDetail
         list={list}
         detail={detail}
@@ -215,6 +214,6 @@ export const ReadingScreen = observer(function ReadingScreen() {
           </Text>
         </AdaptiveModalSheet>
       </AdaptiveModalSheet>
-    </Screen>
+    </>
   );
 });

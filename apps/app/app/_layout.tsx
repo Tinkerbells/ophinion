@@ -1,8 +1,9 @@
 import '../global.css';
-import { Slot } from 'expo-router';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { LayoutProvider } from '@ophinion/ui';
 import { ReadingProvider, ReadingThemeHost } from '../src/reading/provider';
+import { ShellProvider } from '../src/shell/context';
+import { AppShell } from '../src/shell/app-shell';
 
 export default function AppLayout() {
   return (
@@ -10,7 +11,9 @@ export default function AppLayout() {
       <LayoutProvider>
         <ReadingProvider>
           <ReadingThemeHost>
-            <Slot />
+            <ShellProvider>
+              <AppShell />
+            </ShellProvider>
           </ReadingThemeHost>
         </ReadingProvider>
       </LayoutProvider>

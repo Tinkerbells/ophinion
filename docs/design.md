@@ -18,7 +18,7 @@ Import from `@ophinion/ui` rather than its implementation files. Screens compose
 
 `surface0` is the canvas; `surface1` is raised content. Use `foreground` for reading, `foregroundMuted` for supporting text and `accent` for the primary action and selection. Check text against its rendered background at 4.5:1 and essential markers at 3:1. Themes change in place, including overlays. Do not specify palette literals in screens.
 
-Spacing steps are multiples of four logical units. `Stack` and `Inline` gap props accept a spacing step key from `@ophinion/ui/tokens` such as `4` for 16 units. `LayoutProvider` owns the 600-unit split, primary input and keyboard baseline across rotation. A narrow window or a touch-first tablet gets at least 44 by 44 targets. Wide pointer controls align at 32 or 28 units. These are minimum heights, not text clipping boxes. Safe areas and keyboard overlap belong to the screen or overlay root, never both on the same content.
+Spacing steps are multiples of four logical units. `Stack` and `Inline` gap props accept a spacing step key from `@ophinion/ui/tokens` such as `4` for 16 units. `LayoutProvider` owns the 600-unit split, primary input and keyboard baseline across rotation. A narrow window or a touch-first tablet gets at least 44 by 44 targets. Wide pointer controls align at 32 or 28 units. These are minimum heights, not text clipping boxes. Safe areas and keyboard overlap belong to the screen/overlay root or `ShellFrame`, never more than one owner for the same content.
 
 ## Control hierarchy
 
@@ -33,6 +33,24 @@ Spacing steps are multiples of four logical units. `Stack` and `Inline` gap prop
 
 `AdaptiveModalSheet` renders a bottom-aligned sheet below 600 units and a centered dialog at 600 or wider, with one title, scrollable body and reachable footer. Web uses native `<dialog>.showModal()` in a shared `#overlay-root` portal with `ThemeSurface` variables, inert background, Escape cancellation, focus cycling within the top dialog and opener or heading restoration. Native uses one full-window `Modal` per sheet with system Back and accessibility focus. Nested sheets are rendered as children of their parent; only the top sheet handles Escape and tab navigation.
 
+## Application shell
+
+`ShellFrame` composes three persistent regions: the leading `ShellSidebar`, the central workspace and the optional trailing context pane. `resolveShellLayout` in `@ophinion/ui` decides presentation from the available width: below 600 units one region is active at a time and sidebar/context appear as overlays; at 600 or wider the 288-unit sidebar docks when open, and the 320-unit context pane docks only when the remaining center stays at least 480 units wide. Regions stay mounted across docked, overlay and hidden states so drafts, search text, scroll position and focus survive resize and 599/600 crossings. The frame root consumes safe-area and keyboard insets once for the shell; region content does not add another inset.
+
+`ShellSidebar` owns the new-session action, title search, recent-session rows and navigation destinations. Rows expose title, selected state and busy state with text (`Busy` badge), not color alone. `SessionWorkspace` owns the shared `ShellTopBar`, scrollable transcript and bottom `Composer`; `Composer` preserves one draft per session in the model and prevents duplicate send while busy, showing `Stop` instead. The transcript follows the bottom only while the user is already near it; scrolling up stops following until the user returns to the bottom.
+
+Shell composition uses the public `ShellRegistryState` functions in `packages/ui/src/components/ui/shell/registry.ts`: `registerDestination` adds or replaces a contribution with its label, order, href, screen and optional context, `selectDestination` records the active destination, `removeDestination` restores the previous valid destination or the first remaining one, and `requestContext`/`closeContext` manage the context pane. The app registers Session workspace, Reading and Models destinations in `apps/app/src/shell/app-shell.tsx`; future plugin panels use the same contract rather than private shell state.
+
+`ModelSelector` is per-session: it shows the active model and reasoning level, exposes an anchored listbox menu on wide viewports and the shared bottom sheet on compact ones, and reports changes only through `onChange`. Unconfigured, unavailable and missing selections show named status and safe reasons; sending is blocked without dispatching, and `Configure` routes to `/settings/models`. The menu supports Arrow/Home/End traversal, Enter/Space selection, Escape dismissal and focus restoration; busy or disabled controls stop opening the menu.
+
+Keyboard shortcuts in the web shell are `Ctrl/Cmd+B` for the sidebar, `Ctrl/Cmd+K` or `/` to focus session search, `Ctrl/Cmd+Shift+O` for a new session and `Ctrl/Cmd+Shift+M` to open model selection (or focus Configure when no model is configured). Shortcuts are ignored while composing or typing in an editable field; Escape and system Back on a compact overlay close only that overlay and restore focus to its opener.
+
+`apps/app/src/shell/model.ts` owns app-local shell state with MobX `observableRef`, `computed` and `actionBound`: sidebar/search/registry state, session list and per-session drafts, transcript state, model catalog and per-session model selections. All history and sends go through the `WorkspaceSource` seam in `workspace-source.ts`. The default `UnavailableWorkspaceSource` returns an empty history and rejects load/send with a stable safe reason; local sessions and drafts stay session-only and are never presented as saved history or fake acknowledgements. A future daemon/sync source replaces the seam without changing screen components.
+
+## Component previews
+
+Component states are previewed with StoryLite (`pnpm run stories`), not a bespoke gallery route or Storybook. Stories live in `apps/app/stories/`; `Shell.stories.tsx` covers shell regions, compact overlays, busy transcript, long-transcript scroll follow, composer send/stop, model menus and unconfigured/unavailable models. StoryLite runs only in development; story code is excluded from the production app bundle.
+
 ## Development and verification
 
 ```sh
@@ -41,8 +59,8 @@ pnpm run web                 # Expo dev server; open http://localhost:8081/
 pnpm run stories             # StoryLite component catalog; open http://localhost:6006/
 pnpm run export:web          # export the production web build
 pnpm run export:native       # export iOS and Android bundles
-pnpm run test:browser        # Playwright: StoryLite previews + exported production reading flow
+pnpm run test:browser        # Playwright: StoryLite previews + exported production shell and reading flows
 pnpm run ci                  # format, lint, typecheck, Vitest, OpenSpec validation
 ```
 
-StoryLite lives under `apps/app/.storylite` and reads stories from `apps/app/stories/`; it is a development tool only. The production `/` route is the local reading preferences surface; it uses session-only state and makes no daemon, plugin or network calls. There is no component gallery route in the Expo app. Browser tests live in `browser-tests/` and run against the StoryLite dev server for component states and the exported build for the reading flow. Vitest covers tokens/contrast, theme resolution, sizing, the reading model, lint guardrails and Node packages.
+StoryLite lives under `apps/app/.storylite` and reads stories from `apps/app/stories/`; it is a development tool only. Expo Router mounts providers and the shell in `apps/app/app/_layout.tsx`: `/` is the session workspace, `/sessions/[sessionId]` selects a session, `/settings/reading` keeps the reading preferences destination (session-only state and no daemon, plugin or network calls), and `/settings/models` is the honest model configuration destination. The production app starts with empty history and an unconfigured model catalog; there is no component gallery route in the Expo app. Browser tests live in `browser-tests/` and run against the StoryLite dev server for component states and the exported build for the shell and reading flows. Vitest covers tokens/contrast, theme resolution, sizing, shell layout/registry, the reading and shell models, lint guardrails and Node packages.

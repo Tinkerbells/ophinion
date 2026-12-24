@@ -27,10 +27,16 @@ const ALERT_TITLE_STYLE = textStyle('body', 'semibold');
 const ALERT_MESSAGE_STYLE = textStyle('body', 'regular');
 const BADGE_LABEL_STYLE = textStyle('caption', 'medium');
 const LOADING_LABEL_STYLE = textStyle('body', 'regular');
-const EMPTY_TITLE_STYLE: TextStyle = { ...textStyle('bodyLarge', 'semibold'), textAlign: 'center' };
+const EMPTY_TITLE_STYLE: TextStyle = {
+  ...textStyle('bodyLarge', 'semibold'),
+  textAlign: 'center',
+  width: '100%',
+  maxWidth: 420,
+};
 const EMPTY_MESSAGE_STYLE: TextStyle = {
   ...textStyle('body', 'regular'),
   textAlign: 'center',
+  width: '100%',
   maxWidth: 420,
 };
 
