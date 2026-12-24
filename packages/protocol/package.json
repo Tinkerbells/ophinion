@@ -28,6 +28,18 @@
     "./sync/transaction": {
       "types": "./dist/sync/transaction.d.ts",
       "import": "./dist/sync/transaction.js"
+    },
+    "./plugin": {
+      "types": "./dist/plugin/index.d.ts",
+      "import": "./dist/plugin/index.js"
+    },
+    "./plugin/descriptor": {
+      "types": "./dist/plugin/descriptor.d.ts",
+      "import": "./dist/plugin/descriptor.js"
+    },
+    "./plugin/schemas": {
+      "types": "./dist/plugin/schemas.d.ts",
+      "import": "./dist/plugin/schemas.js"
     }
   },
   "scripts": {
