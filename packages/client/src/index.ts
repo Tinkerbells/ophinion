@@ -1,0 +1,3 @@
+// Package entry: framework-agnostic sync engine plus the MobX adapter.
+export * from './sync/index.js';
+export * from './mobx/index.js';

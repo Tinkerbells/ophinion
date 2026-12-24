@@ -1,0 +1,153 @@
+// Overlay tests: stacking, commit/settle, rollback, rejection cap/clear and persistence exclusion.
+
+import { describe, expect, test, vi } from 'vitest';
+import { OptimisticOverlayStore } from './overlays.js';
+import { errorEnvelope } from './test-utils/fake-host.js';
+import { SyncedStoreRegistry } from './registry.js';
+import { createMemorySyncPersistence } from './persistence.js';
+import type { CollectionState } from './collection-reducer.js';
+import {
+  FakeHost,
+  TestItems,
+  changesResponse,
+  liveFrame,
+  snapshotResponse,
+  type TestItem,
+} from './test-utils/fake-host.js';
+
+type ItemsState = CollectionState<TestItem, { count: number } | null>;
+
+const flush = async (): Promise<void> => {
+  for (let index = 0; index < 6; index += 1) await Promise.resolve();
+};
+
+const append =
+  (item: TestItem) =>
+  (state: ItemsState | null): ItemsState => {
+    const byId = new Map(state?.byId ?? []);
+    byId.set(item.id, item);
+    const items = Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
+    return { items, byId, meta: state?.meta ?? null };
+  };
+
+describe('OptimisticOverlayStore', () => {
+  test('stacks overlays, rolls back independently and clears rejection on new same-key overlay', () => {
+    const store = new OptimisticOverlayStore<ItemsState>();
+    const first = store.add('p', {
+      key: 'b',
+      apply: append({ id: 'b' }),
+      settled: (s) => s.byId.has('b'),
+    });
+    const second = store.add('p', { key: 'c', apply: append({ id: 'c' }) });
+    expect(store.project('p', null).data?.items.map((i) => i.id)).toEqual(['b', 'c']);
+    expect(store.project('p', null).pending).toEqual(new Set(['b', 'c']));
+    second.rollback();
+    expect(store.project('p', null).data?.items.map((i) => i.id)).toEqual(['b']);
+    expect(store.project('p', null).pending).toEqual(new Set(['b']));
+    store.reject('p', errorEnvelope('rejected', 'nope', false), 'b', first);
+    expect(store.project('p', null).data).toBeNull();
+    expect(store.rejectedOf('p').get('b')?.message).toBe('nope');
+    const third = store.add('p', { key: 'b', apply: append({ id: 'b' }) });
+    expect(store.rejectedOf('p').size).toBe(0);
+    third.rollback();
+    expect(second).toBeDefined();
+  });
+
+  test('caps rejected entries and clearRejection removes one', () => {
+    const store = new OptimisticOverlayStore<ItemsState>({ maxRejected: 3 });
+    for (let index = 1; index <= 4; index += 1) {
+      store.reject('p', errorEnvelope('rejected', `e${index}`, false), `k${index}`);
+    }
+    expect(Array.from(store.rejectedOf('p').keys())).toEqual(['k2', 'k3', 'k4']);
+    store.clearRejection('p', 'k3');
+    expect(Array.from(store.rejectedOf('p').keys())).toEqual(['k2', 'k4']);
+  });
+
+  test('commit without settled drops; committed with settled survives until reconciled or causally later', () => {
+    const store = new OptimisticOverlayStore<ItemsState>();
+    store.add('p', { key: 'x', apply: append({ id: 'x' }), settled: (s) => s.byId.has('x') });
+    store.commit('p', 1);
+    expect(store.project('p', null).pending).toEqual(new Set(['x']));
+    store.markCommittedAt('p', 3);
+    expect(store.hasUnreconciledCommit('p', 3)).toBe(true);
+    store.reconcile('p', { items: [], byId: new Map(), meta: null }, 3);
+    expect(store.project('p', null).pending).toEqual(new Set(['x']));
+    store.reconcile('p', { items: [], byId: new Map(), meta: null }, 4);
+    expect(store.project('p', null).pending).toEqual(new Set());
+    const plain = store.add('p', { key: 'y', apply: append({ id: 'y' }) });
+    expect(store.project('p', null).pending).toEqual(new Set(['y']));
+    plain.commit();
+    expect(store.project('p', null).pending).toEqual(new Set());
+    store.commit('p', 2);
+    expect(store.project('p', null).pending).toEqual(new Set());
+  });
+});
+
+describe('registry overlays', () => {
+  test('projects across shared subscribers, never persists overlays, settles and clears rejections', async () => {
+    const host = new FakeHost();
+    const persistence = createMemorySyncPersistence(8);
+    const registry = new SyncedStoreRegistry({ host, persistence });
+    const store = registry.store(TestItems, { list: 'l' });
+    const first = vi.fn();
+    const second = vi.fn();
+    const unsubA = store.subscribe(first);
+    const unsubB = registry.store(TestItems, { list: 'l' }).subscribe(second);
+    expect(host.subscribeCount).toBe(1);
+    await Promise.resolve();
+    await host.subscriptions[0]?.waitForObserver();
+    host.acceptObserve(0, snapshotResponse('e1', 1, [{ id: 'a' }]));
+    await flush();
+    expect(store.getSnapshot().status).toBe('ready');
+    expect(first).toHaveBeenCalled();
+    const key = JSON.stringify(['test.items', 'l']);
+    const persisted = await persistence.load(key);
+    expect((persisted?.state as ItemsState | undefined)?.items.map((i) => i.id)).toEqual(['a']);
+
+    const handle = store.optimistic({
+      key: 'b',
+      apply: append({ id: 'b' }) as never,
+      settled: (s) => s.byId.has('b'),
+    });
+    expect(store.getSnapshot().data?.items.map((i) => i.id)).toEqual(['a', 'b']);
+    expect(store.getSnapshot().pending).toEqual(new Set(['b']));
+    expect((await persistence.load(key))?.state).toBe(persisted?.state);
+    expect(second).toHaveBeenCalled();
+
+    handle.rollback();
+    expect(store.getSnapshot().data?.items.map((i) => i.id)).toEqual(['a']);
+    expect(store.getSnapshot().pending.size).toBe(0);
+
+    // commit drops ghost when catch-up proves host did not keep it
+    const ghost = store.optimistic({
+      key: 'c',
+      apply: append({ id: 'c' }) as never,
+      settled: (s) => s.byId.has('c'),
+    });
+    ghost.commit();
+    await flush();
+    const catchUpReq = host.requests.at(-1)!;
+    expect(catchUpReq.message.sync).toEqual({ epoch: 'e1', afterSyncId: 1 });
+    catchUpReq.resolve(changesResponse('e1', 1));
+    await flush();
+    await flush();
+    expect(store.getSnapshot().data?.items.map((i) => i.id)).toEqual(['a']);
+    expect(store.getSnapshot().pending.size).toBe(0);
+
+    const sub = host.subscriptions[0];
+    sub?.emit(liveFrame('e1', 1, 2, { id: 'z' }, sub.subscriptionId ?? 'sub-1'));
+    await Promise.resolve();
+    expect(store.getSnapshot().data?.items.map((i) => i.id)).toEqual(['a', 'z']);
+
+    registry.rejectTransaction(key, errorEnvelope('rejected', 'bad', false), 'k');
+    expect(store.getSnapshot().rejected.get('k')?.message).toBe('bad');
+    registry.clearRejection(key, 'k');
+    expect(store.getSnapshot().rejected.size).toBe(0);
+
+    registry.disconnected();
+    expect(store.getSnapshot().status).toBe('stale');
+    registry.clear();
+    unsubA();
+    unsubB();
+  });
+});
