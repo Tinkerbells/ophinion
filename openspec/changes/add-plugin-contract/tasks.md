@@ -22,7 +22,7 @@
 - [x] 4.1 Read-only reviewer checks diff against specs/design, capability consent/update semantics, failure containment, data structures/patterns, error classification, license/provenance, no scope creep, no tautological tests (reviewer).
 - [x] 4.2 Resolve review findings or report accepted risks with rationale (orchestrator).
 - [x] 4.3 Run targeted package typechecks/tests and edge cases after the last edit; then `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm run test`, `pnpm run openspec:validate`, and final `pnpm run ci` (orchestrator).
-- [ ] 4.4 Commit verified work with conventional commits and push to the configured remote (orchestrator).
+- [x] 4.4 Commit verified work with conventional commits and push to the configured remote (orchestrator).
 
 ## Verification checklist (after last edit)
 
