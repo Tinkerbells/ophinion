@@ -786,6 +786,45 @@ async function publishProviderSnapshot(
   return snapshot;
 }
 
+async function buildOfflineProviderSnapshot(
+  deps: LlmSettingsDeps,
+  configId: string,
+): Promise<ProviderConfigSnapshot> {
+  let config = await deps.configStore.getProvider(configId);
+  if (config === null) {
+    const registered = deps.registry.getConfig(configId);
+    if (registered === null) {
+      throw new GatewayError({ code: 'not_found', message: `Provider ${configId} was not found` });
+    }
+    config = registered;
+  }
+  const fields = providerSecretFields(deps, config);
+  const presence = await providerPresence(deps, configId, fields);
+  const catalog = deps.registry.getCatalog(configId);
+  const capabilities = deps.registry.getCapabilities(configId, catalog);
+  const consents = deps.grants.getConsents();
+  const snapshot: ProviderConfigSnapshot = {
+    ...config,
+    status: config.enabled
+      ? { state: 'unreachable', diagnostic: 'Provider status has not been checked yet' }
+      : { state: 'disabled' },
+    capabilities,
+    catalog,
+    consents: { hostTools: consents.host, network: consents.network },
+    secretPresence: {},
+  };
+  return sanitizeProviderSnapshot(snapshot, fields, presence, (text) => deps.secrets.redact(text));
+}
+
+async function publishOfflineProviderSnapshot(
+  deps: LlmSettingsDeps,
+  configId: string,
+): Promise<ProviderConfigSnapshot> {
+  const snapshot = await buildOfflineProviderSnapshot(deps, configId);
+  await deps.projections.setProvider({}, snapshot);
+  return snapshot;
+}
+
 async function publishMcpSnapshot(
   deps: LlmSettingsDeps,
   serverId: string,
@@ -1533,8 +1572,10 @@ function parseWebUpdate(args: Record<string, unknown>): WebConfigUpdate {
 
 export class LlmSettingsRouter {
   private readonly deps: LlmSettingsDeps;
-  private initialized = false;
-  private initPromise: Promise<void> | null = null;
+  private localInitialized = false;
+  private localInitPromise: Promise<void> | null = null;
+  private remoteInitialized = false;
+  private remoteInitPromise: Promise<void> | null = null;
   private unsubscribePermissions: (() => void) | null = null;
   private publishChain: Promise<void> = Promise.resolve();
 
@@ -1548,14 +1589,30 @@ export class LlmSettingsRouter {
     });
   }
 
+  private async initializeLocal(): Promise<void> {
+    if (this.localInitialized) return;
+    if (this.localInitPromise === null) this.localInitPromise = this.runLocalInitialize();
+    await this.localInitPromise;
+  }
+
   private async initialize(): Promise<void> {
-    if (this.initialized) return;
-    if (this.initPromise === null) this.initPromise = this.runInitialize();
-    await this.initPromise;
+    await this.initializeLocal();
+    if (this.remoteInitialized) return;
+    if (this.remoteInitPromise === null) this.remoteInitPromise = this.runRemoteInitialize();
+    await this.remoteInitPromise;
+  }
+
+  /**
+   * Publishes local projections and installs permission listeners without probing any provider.
+   * Runtime startup calls this before recovered tasks can create permission requests.
+   */
+  async initializeProjections(): Promise<void> {
+    await this.initializeLocal();
+    await this.publishChain;
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity
-  private async runInitialize(): Promise<void> {
+  private async runLocalInitialize(): Promise<void> {
     if (!this.deps.secrets.isLoaded) await this.deps.secrets.reload();
     for (const config of await this.deps.configStore.listProviders()) {
       if (this.deps.registry.getConfig(config.id) !== null) continue;
@@ -1579,7 +1636,7 @@ export class LlmSettingsRouter {
       if (this.deps.projections.providers.getItem(config.id) !== undefined) continue;
       if (this.deps.registry.getConfig(config.id) === null) continue;
       try {
-        await publishProviderSnapshot(this.deps, config.id);
+        await publishOfflineProviderSnapshot(this.deps, config.id);
       } catch (error) {
         reportSafeFailure(
           this.deps,
@@ -1605,11 +1662,27 @@ export class LlmSettingsRouter {
         }
       });
     }
-    this.initialized = true;
+    this.localInitialized = true;
+  }
+
+  private async runRemoteInitialize(): Promise<void> {
+    for (const config of await this.deps.configStore.listProviders()) {
+      if (this.deps.registry.getConfig(config.id) === null) continue;
+      try {
+        await publishProviderSnapshot(this.deps, config.id);
+      } catch (error) {
+        reportSafeFailure(
+          this.deps,
+          'initialize.provider-status',
+          mapSettingsError(error, this.deps),
+        );
+      }
+    }
+    this.remoteInitialized = true;
   }
 
   async flush(): Promise<void> {
-    await this.initialize();
+    await this.initializeLocal();
     await this.publishChain;
     await this.deps.projections.flushAll({});
   }

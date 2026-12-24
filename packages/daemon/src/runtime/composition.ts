@@ -1,0 +1,553 @@
+import { mkdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import type { PluginCapability } from '@ophinion/protocol/plugin';
+import { llmSyncResources, type RoutingConfig } from '@ophinion/protocol/llm';
+import type { SyncPageRequest } from '@ophinion/protocol/sync/descriptor';
+import { PluginHost } from '@ophinion/plugin-host';
+import {
+  BuiltinWebTools,
+  ConfigStore,
+  createBuiltinProviderRegistry,
+  createLlmSettingsRouter,
+  createLlmSyncProjections,
+  GrantStore,
+  LlmGateway,
+  McpManager,
+  PermissionEngine,
+  SecretStore,
+  TaskStore,
+  ToolRegistry,
+  PluginToolRegistrar,
+  WorkspaceManager,
+  WEB_SEARCH_SECRET_KEY,
+  mcpSecretKey,
+  providerSecretKey,
+  type LlmSyncProjections,
+  type ProviderRegistry,
+  type TaskQueue,
+  type LlmSettingsRouter,
+} from '../llm/index.js';
+import {
+  createInMemorySyncDelivery,
+  SyncSequencer,
+  type InMemorySyncDelivery,
+  type SyncDeliveryMessage,
+} from '../sync/index.js';
+import {
+  createRuntimeDispatcher,
+  type RegisterResourceOptions,
+  type RegisterTransactionOptions,
+  type RuntimeDispatcher,
+} from './routes.js';
+import {
+  createRuntimeServer,
+  type RuntimeAddress,
+  type RuntimeServer,
+  type RuntimeServerOptions,
+} from './server.js';
+import {
+  createRuntimeTokenAuthenticator,
+  loadOrCreateRuntimeToken,
+  type RuntimeTokenAuthenticator,
+} from './token.js';
+
+const DEFAULT_SERVER_VERSION = '0.0.0';
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+
+export interface DaemonRuntimeOptions {
+  dataDir: string;
+  /** Injected token; when omitted the runtime loads or creates `<dataDir>/runtime/token`. */
+  token?: string;
+  host?: string;
+  port?: number;
+  allowedOrigins?: readonly string[];
+  serverVersion?: string;
+  hostVersion?: string;
+  pluginServices?: ReadonlyMap<PluginCapability, unknown>;
+  handshakeTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  maxFrameBytes?: number;
+  maxPayloadBytes?: number;
+  maxConnections?: number;
+  closeGraceMs?: number;
+  maxResourceRoutes?: number;
+  maxTransactionRoutes?: number;
+  shutdownTimeoutMs?: number;
+  now?: () => number;
+  onError?: (error: unknown, context: string) => void;
+}
+
+export interface DaemonLlmServices {
+  readonly secrets: SecretStore;
+  readonly configStore: ConfigStore;
+  readonly grants: GrantStore;
+  readonly permissions: PermissionEngine;
+  readonly workspaces: WorkspaceManager;
+  readonly taskStore: TaskStore;
+  readonly taskQueue: TaskQueue;
+  readonly providerRegistry: ProviderRegistry;
+  readonly toolRegistry: ToolRegistry;
+  readonly pluginTools: PluginToolRegistrar;
+  readonly mcp: McpManager;
+  readonly webTools: BuiltinWebTools;
+  readonly gateway: LlmGateway;
+  readonly projections: LlmSyncProjections;
+  readonly settingsRouter: LlmSettingsRouter;
+  getRoutingConfig(): RoutingConfig | undefined;
+}
+
+export interface DaemonRuntime {
+  readonly dataDir: string;
+  readonly sequencer: SyncSequencer;
+  readonly delivery: InMemorySyncDelivery;
+  readonly pluginHost: PluginHost;
+  readonly llm: DaemonLlmServices;
+  start(): Promise<RuntimeAddress>;
+  stop(): Promise<void>;
+  address(): RuntimeAddress | undefined;
+  registerResource<TArgs, TSnapshot, TDelta, TLive, TPage extends SyncPageRequest>(
+    options: RegisterResourceOptions<TArgs, TSnapshot, TDelta, TLive, TPage>,
+  ): void;
+  registerTransaction<TArgs, TIntent>(options: RegisterTransactionOptions<TArgs, TIntent>): void;
+}
+
+function contextWithTask(base: string, taskId: string | undefined): string {
+  return taskId === undefined ? base : `${base}:${taskId}`;
+}
+
+function createReporter(
+  onError: ((error: unknown, context: string) => void) | undefined,
+): (error: unknown, context: string) => void {
+  if (onError) {
+    return (error, context) => {
+      try {
+        onError(error, context);
+      } catch (reporterError) {
+        console.error('[ophinion/daemon] runtime error reporter failed', reporterError);
+      }
+    };
+  }
+  return (error, context) => {
+    console.error(`[ophinion/daemon] ${context}`, error);
+  };
+}
+
+async function boundedStep(
+  label: string,
+  work: () => Promise<void> | void,
+  timeoutMs: number,
+  report: (error: unknown, context: string) => void,
+): Promise<void> {
+  let resolveTimer!: () => void;
+  const timer = new Promise<void>((resolve) => {
+    resolveTimer = resolve;
+  });
+  const handle = setTimeout(resolveTimer, timeoutMs);
+  handle.unref?.();
+  const workPromise = Promise.resolve().then(work);
+  try {
+    await Promise.race([workPromise, timer]);
+  } catch (error) {
+    report(error, `shutdown:${label}`);
+  } finally {
+    clearTimeout(handle);
+  }
+}
+
+async function resolveAuthenticator(
+  options: DaemonRuntimeOptions,
+  dataDir: string,
+): Promise<RuntimeTokenAuthenticator> {
+  if (options.token !== undefined) return createRuntimeTokenAuthenticator(options.token);
+  const token = await loadOrCreateRuntimeToken(dataDir);
+  return createRuntimeTokenAuthenticator(token);
+}
+
+async function preloadPersistedConfig(
+  configStore: ConfigStore,
+  secrets: SecretStore,
+  providerRegistry: ProviderRegistry,
+  mcp: McpManager,
+  report: (error: unknown, context: string) => void,
+): Promise<void> {
+  for (const config of await configStore.listProviders()) {
+    try {
+      if (providerRegistry.validateConfig(config).valid) providerRegistry.upsertConfig(config);
+    } catch (error) {
+      report(error, `provider:load:${config.id}`);
+    }
+  }
+  for (const config of await configStore.listMcpServers()) {
+    try {
+      const keys = config.transport === 'stdio' ? config.envKeys : config.headerNames;
+      const secretValues: Record<string, string> = {};
+      const secretPresence: Record<string, boolean> = {};
+      for (const key of keys) {
+        const value = await secrets.get(mcpSecretKey(config.id, key));
+        secretPresence[key] = value !== null;
+        if (value !== null) secretValues[key] = value;
+      }
+      await mcp.upsertServer({ config, secrets: secretValues, secretPresence });
+    } catch (error) {
+      report(error, `mcp:load:${config.id}`);
+    }
+  }
+}
+
+function buildServerOptions(
+  options: DaemonRuntimeOptions,
+  base: {
+    authenticator: RuntimeTokenAuthenticator;
+    dispatcher: RuntimeDispatcher;
+    serverVersion: string;
+    shutdownTimeoutMs: number;
+    report: (error: unknown, context: string) => void;
+    delivery: InMemorySyncDelivery;
+  },
+): RuntimeServerOptions {
+  return {
+    authenticator: base.authenticator,
+    dispatcher: base.dispatcher,
+    serverVersion: base.serverVersion,
+    shutdownTimeoutMs: base.shutdownTimeoutMs,
+    onError: base.report,
+    onConnectionClosed: (connection) => base.delivery.detachSource(connection),
+    ...(options.host !== undefined ? { host: options.host } : {}),
+    ...(options.port !== undefined ? { port: options.port } : {}),
+    ...(options.allowedOrigins !== undefined ? { allowedOrigins: options.allowedOrigins } : {}),
+    ...(options.handshakeTimeoutMs !== undefined
+      ? { handshakeTimeoutMs: options.handshakeTimeoutMs }
+      : {}),
+    ...(options.heartbeatIntervalMs !== undefined
+      ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
+      : {}),
+    ...(options.maxFrameBytes !== undefined ? { maxFrameBytes: options.maxFrameBytes } : {}),
+    ...(options.maxPayloadBytes !== undefined ? { maxPayloadBytes: options.maxPayloadBytes } : {}),
+    ...(options.maxConnections !== undefined ? { maxConnections: options.maxConnections } : {}),
+    ...(options.closeGraceMs !== undefined ? { closeGraceMs: options.closeGraceMs } : {}),
+  };
+}
+
+function createStopController(deps: {
+  server: RuntimeServer;
+  dispatcher: RuntimeDispatcher;
+  settingsRouter: LlmSettingsRouter;
+  gateway: LlmGateway;
+  projections: LlmSyncProjections;
+  pluginHost: PluginHost;
+  delivery: InMemorySyncDelivery;
+  shutdownTimeoutMs: number;
+  report: (error: unknown, context: string) => void;
+}): () => Promise<void> {
+  let stopPromise: Promise<void> | undefined;
+  return () => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      await boundedStep('server', () => deps.server.stop(), deps.shutdownTimeoutMs, deps.report);
+      await boundedStep(
+        'dispatcher',
+        () => deps.dispatcher.close(),
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+      await boundedStep(
+        'settings',
+        async () => {
+          try {
+            await deps.settingsRouter.flush();
+          } finally {
+            deps.settingsRouter.dispose();
+          }
+        },
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+      await boundedStep(
+        'pluginHost',
+        () => deps.pluginHost.close(),
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+      await boundedStep(
+        'gateway',
+        () => deps.gateway.shutdown(),
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+      await boundedStep(
+        'projections',
+        () => deps.projections.closeAndDrain(),
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+      await boundedStep(
+        'delivery',
+        () => deps.delivery.close(),
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+    })();
+    return stopPromise;
+  };
+}
+
+/**
+ * Creates the single daemon runtime instance: shared sequencer and delivery, LLM services,
+ * plugin host, route registries, WebSocket server and idempotent bounded shutdown.
+ */
+export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promise<DaemonRuntime> {
+  if (typeof options.dataDir !== 'string' || options.dataDir.trim().length === 0) {
+    throw new RangeError('DaemonRuntime requires a dataDir');
+  }
+  const dataDir = resolve(options.dataDir);
+  const now = options.now ?? Date.now;
+  const report = createReporter(options.onError);
+  const serverVersion = options.serverVersion ?? DEFAULT_SERVER_VERSION;
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  const authenticator = await resolveAuthenticator(options, dataDir);
+
+  const sequencer = new SyncSequencer();
+  const delivery = createInMemorySyncDelivery({
+    send: (message: SyncDeliveryMessage, source) => {
+      if (source !== undefined && 'send' in source && typeof source.send === 'function') {
+        source.send(message);
+      }
+    },
+    onError: (error) => report(error, 'delivery'),
+  });
+
+  const secrets = new SecretStore({
+    dataDir,
+    errorReporter: (error, context) => report(error, `secrets:${context}`),
+  });
+  await secrets.reload();
+  const configStore = new ConfigStore({
+    dataDir,
+    secrets,
+    errorReporter: (error, context) => report(error, `config:${context}`),
+  });
+  await configStore.reload();
+  const grants = new GrantStore({
+    dataDir,
+    clock: now,
+    onError: (error) => report(error, 'grants'),
+  });
+  await grants.load();
+  const permissions = new PermissionEngine({
+    dataDir,
+    clock: now,
+    onError: (error) => report(error, 'permissions'),
+  });
+  await permissions.load();
+  const workspaces = new WorkspaceManager({
+    dataDir,
+    clock: now,
+    onError: (error) => report(error, 'workspaces'),
+  });
+  await workspaces.init();
+  const taskStore = new TaskStore({
+    dataDir,
+    clock: now,
+    reporter: (error, context) =>
+      report(error, contextWithTask(`task-store:${context.operation}`, context.taskId)),
+  });
+  await taskStore.load();
+
+  const providerRegistry = createBuiltinProviderRegistry(
+    {
+      now: () => new Date(now()),
+      reportError: (error, context) => report(error, `provider:${context}`),
+      secretPresence: (configId, field) => secrets.hasSync(providerSecretKey(configId, field)),
+      consents: () => {
+        const consent = grants.getConsents();
+        return { hostTools: consent.host, network: consent.network };
+      },
+      redact: (text) => secrets.redact(text),
+    },
+    {
+      clock: now,
+      reportError: (error, context) => report(error, `provider:${context}`),
+    },
+  );
+  const toolRegistry = new ToolRegistry();
+  const pluginTools = new PluginToolRegistrar(toolRegistry);
+  const mcp = new McpManager({
+    reportError: (error, context) => report(error, `mcp:${context}`),
+  });
+  await preloadPersistedConfig(configStore, secrets, providerRegistry, mcp, report);
+  const webConfig = await configStore.getWebConfigSnapshot();
+  const webTools = new BuiltinWebTools({
+    config: webConfig,
+    deps: {
+      fetch: (input, init) => fetch(input, init),
+      secret: () => {
+        try {
+          return secrets.getSync(WEB_SEARCH_SECRET_KEY);
+        } catch {
+          return null;
+        }
+      },
+      reportError: (error, context) => report(error, `web:${context}`),
+    },
+  });
+  const projections = createLlmSyncProjections({
+    sequencer,
+    onError: (error, args) => report(error, `projection:${args.callerId ?? 'global'}`),
+  });
+
+  let routingConfig: RoutingConfig | undefined = (await configStore.getRouting()) ?? undefined;
+  const refreshRoutingConfig = async (): Promise<void> => {
+    routingConfig = (await configStore.getRouting()) ?? undefined;
+  };
+
+  const gateway = new LlmGateway({
+    clock: now,
+    providers: providerRegistry,
+    getRoutingConfig: () => routingConfig,
+    grants,
+    taskStore,
+    permissions,
+    workspace: workspaces,
+    tools: toolRegistry,
+    webTools,
+    mcp,
+    secrets,
+    projections,
+    getWebConfig: () => webTools.getConfigSnapshot(),
+    onError: (error, context) =>
+      report(error, contextWithTask(`gateway:${context.operation}`, context.taskId)),
+  });
+
+  const settingsRouter = createLlmSettingsRouter({
+    configStore,
+    secrets,
+    registry: providerRegistry,
+    grants,
+    permissions,
+    mcp,
+    projections,
+    taskStore,
+    taskQueue: gateway.queue,
+    listToolDefinitions: () => [...webTools.listTools(), ...toolRegistry.list()],
+    webTools: { updateConfig: (config) => webTools.updateConfig(config) },
+    reportError: (error, context) => report(error, `settings:${context}`),
+  });
+  await settingsRouter.initializeProjections();
+  const handleSettings = async (request: unknown): Promise<unknown> => {
+    const response = await settingsRouter.handle(request, { callerId: 'local', admin: true });
+    if (response.action === 'setRouting' && response.error === null) {
+      try {
+        await refreshRoutingConfig();
+      } catch (error) {
+        report(error, 'settings:routing-cache');
+      }
+    }
+    return response;
+  };
+
+  const dispatcher: RuntimeDispatcher = createRuntimeDispatcher({
+    delivery,
+    handleSettings,
+    ...(options.maxResourceRoutes !== undefined
+      ? { maxResourceRoutes: options.maxResourceRoutes }
+      : {}),
+    ...(options.maxTransactionRoutes !== undefined
+      ? { maxTransactionRoutes: options.maxTransactionRoutes }
+      : {}),
+    now,
+    onError: report,
+  });
+  dispatcher.registerResource({
+    resource: llmSyncResources.providers,
+    backend: projections.providers.backend,
+  });
+  dispatcher.registerResource({
+    resource: llmSyncResources.toolSources,
+    backend: projections.toolSources.backend,
+  });
+  dispatcher.registerResource({
+    resource: llmSyncResources.toolGroups,
+    backend: projections.toolGroups.backend,
+  });
+  dispatcher.registerResource({
+    resource: llmSyncResources.permissions,
+    backend: projections.permissions.backend,
+  });
+  dispatcher.registerResource({
+    resource: llmSyncResources.routing,
+    backend: projections.routing.backend,
+  });
+
+  const server: RuntimeServer = createRuntimeServer(
+    buildServerOptions(options, {
+      authenticator,
+      dispatcher,
+      serverVersion,
+      shutdownTimeoutMs,
+      report,
+      delivery,
+    }),
+  );
+
+  const pluginHost = new PluginHost({
+    hostVersion: options.hostVersion ?? serverVersion,
+    dataRoot: join(dataDir, 'plugins'),
+    ...(options.pluginServices !== undefined ? { services: options.pluginServices } : {}),
+    onError: (error: unknown, pluginId: string) => report(error, `plugin:${pluginId}`),
+  });
+
+  await gateway.recover();
+
+  const llm: DaemonLlmServices = {
+    secrets,
+    configStore,
+    grants,
+    permissions,
+    workspaces,
+    taskStore,
+    taskQueue: gateway.queue,
+    providerRegistry,
+    toolRegistry,
+    pluginTools,
+    mcp,
+    webTools,
+    gateway,
+    projections,
+    settingsRouter,
+    getRoutingConfig: () => routingConfig,
+  };
+
+  const stop = createStopController({
+    server,
+    dispatcher,
+    settingsRouter,
+    gateway,
+    projections,
+    pluginHost,
+    delivery,
+    shutdownTimeoutMs,
+    report,
+  });
+
+  return {
+    dataDir,
+    sequencer,
+    delivery,
+    pluginHost,
+    llm,
+    start: () => server.start(),
+    stop,
+    address: () => server.address(),
+    registerResource<TArgs, TSnapshot, TDelta, TLive, TPage extends SyncPageRequest>(
+      registration: RegisterResourceOptions<TArgs, TSnapshot, TDelta, TLive, TPage>,
+    ): void {
+      dispatcher.registerResource(registration);
+    },
+    registerTransaction<TArgs, TIntent>(
+      registration: RegisterTransactionOptions<TArgs, TIntent>,
+    ): void {
+      dispatcher.registerTransaction(registration);
+    },
+  };
+}

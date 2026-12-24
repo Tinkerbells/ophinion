@@ -16,16 +16,26 @@
     "./llm": {
       "types": "./dist/llm/index.d.ts",
       "import": "./dist/llm/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "import": "./dist/runtime/index.js"
     }
   },
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "start": "node dist/runtime/main.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.3",
+    "@ophinion/plugin-host": "workspace:*",
     "@ophinion/protocol": "workspace:*",
     "ajv": "8.20.0",
-    "html-to-text": "10.0.1"
+    "html-to-text": "10.0.1",
+    "ws": "8.23.4"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2"
   }
 }

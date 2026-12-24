@@ -60,6 +60,18 @@
     "./llm/schemas": {
       "types": "./dist/llm/schemas.d.ts",
       "import": "./dist/llm/schemas.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "import": "./dist/runtime/index.js"
+    },
+    "./runtime/descriptor": {
+      "types": "./dist/runtime/descriptor.d.ts",
+      "import": "./dist/runtime/descriptor.js"
+    },
+    "./runtime/schemas": {
+      "types": "./dist/runtime/schemas.d.ts",
+      "import": "./dist/runtime/schemas.js"
     }
   },
   "scripts": {
