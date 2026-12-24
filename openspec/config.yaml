@@ -1,0 +1,46 @@
+schema: spec-driven
+
+context: |
+  Language: Russian
+  All artifacts must be written in Russian.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Product: Ophinion — personal learning environment built on evidence-based learning practices.
+  Direction source of truth: docs/direction.md. Read it before proposing or implementing anything.
+  Proposals must stay inside the v1 scope of docs/direction.md or explicitly propose amending it.
+
+  Specs describe observable behavior and constraints only; libraries, internal symbols, and
+  step-by-step implementation belong in design.md or tasks.md.
+
+  Plugin-first: the core owns the learning loop, attempts journal, recurrence queue, secrets,
+  and storage; first-party and third-party plugins use the same contract; core records, plugins propose.
+
+  Client state direction: MobX observable models and view models; the daemon is the source of
+  truth over WebSocket subscriptions (transactions, sync ids, delta packets, gap recovery).
+
+  UI layer MUST follow .agents/skills/cross-platform-design-system/SKILL.md:
+  React Native + Expo for web/desktop/iOS/Android; tokens -> semantic primitives -> layout/density
+  -> platform behavior; screens use primitives only; no visual Platform.OS forks.
+
+rules:
+  proposal:
+    - Reference the relevant section of docs/direction.md.
+    - Explicitly state what is out of scope.
+  specs:
+    - Describe observable behavior only; no libraries, internal symbols, or step-by-step implementation.
+  design:
+    - For UI work, follow .agents/skills/cross-platform-design-system/SKILL.md and name the primitives and tokens used.
+  tasks:
+    - For UI tasks, include verification of compact and wide layouts and pointer/touch sizing.
+
+operations:
+  apply:
+    guidance:
+      - Commit changes with conventional commits; commit only verified work.
+      - Run the checks defined in package.json before marking a task complete.
+  archive:
+    guidance:
+      - Summarize what shipped before archiving.
+
+skillsScope: project
+

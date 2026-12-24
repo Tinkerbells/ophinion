@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "system-design": {
+      "commit": "55956ed581988154a0c870f61d29b5bd9ffe81b2",
+      "computedHash": "7a0bc94d67430c4551f4d73649d50ca279f689bce23606720b548b52f52bbd0b",
+      "skillPath": "system-design/SKILL.md",
+      "source": "wondelai/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
