@@ -69,9 +69,9 @@ There is no separate "extensions" category for in-house features.
   capabilities happens only after explicit consent. This is a deliberate price for rich UI and
   a native stack.
 - **Heavy and sensitive things are core services behind an explicit capability:** LLM gateway with
-  budgets, document extraction, vector search. Model tool calling and harness-native tools run
-  under explicit user consent and declared permission policies; tool access is never enabled
-  silently.
+  budgets, browser automation broker/host, document extraction, vector search. Model tool calling,
+  core and plugin tools exposed over an internal MCP endpoint, and harness-native tools run under
+  explicit user consent and declared permission policies; tool access is never enabled silently.
 - **A plugin extends the loop, it is not a separate product:** chat that does not turn into a concept
   or a question dilutes the product.
 
@@ -109,8 +109,9 @@ while product screens and panels may come from plugins.
 - Single user, local daemon, thin cross-platform clients.
 - AI access: a core LLM gateway with user-configured providers (model APIs, local inference and
   CLI agent harnesses), budgets, routing and durable tasks. Models can call tools through the
-  gateway — built-in web search and page reading, user-configured MCP tools (for example browser
-  automation) and harness-native tools — under user-chosen permission policies and core
+  gateway — built-in web search and page reading, built-in browser automation through a browser
+  broker/host, core and plugin tools exposed over an internal MCP endpoint, user-configured MCP
+  tools and harness-native tools — under explicit user-chosen permission policies and core
   workspaces; tools are never enabled without explicit consent.
 - Goals, materials (textbooks, documents, web pages), chat → concept graph with prerequisites;
   manual graph editing.
@@ -125,8 +126,8 @@ while product screens and panels may come from plugins.
 ## Out of v1
 
 - Code execution for learning exercises, runners, sandboxes, an editor and console inside the app;
-  the app runs no user or exercise code itself. Model tool use is limited to granted web, MCP and
-  harness tools under explicit permission policies.
+  the app runs no user or exercise code itself. Model tool use is limited to granted web,
+  browser, MCP, core/plugin and harness tools under explicit permission policies.
 - Marketplace, registry, signing of third parties.
 - Multi-user, sharing, social features.
 - Offline sync (protocol direction only).
