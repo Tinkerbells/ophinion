@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Provide a single daemon-owned gateway so the user can configure model APIs, local inference and agent harnesses, and let models call granted web, browser, core/plugin, MCP and harness tools through a per-task internal MCP endpoint and permission flow while running bounded, cost-controlled tasks with structured results and synced settings.
+Provide a single daemon-owned gateway so the user can configure model APIs, local inference and agent harnesses, and let models call granted web, core/plugin, MCP and harness tools through a per-task internal MCP endpoint and permission flow while running bounded, cost-controlled tasks with structured results and synced settings.
 
 ## ADDED Requirements
 
@@ -60,7 +60,7 @@ The system SHALL report each configured provider's status (`ready`, `unauthentic
 
 ### Requirement: Provider capabilities and matching
 
-Every provider configuration MUST declare which task capabilities it supports, such as structured output, streaming, vision, model tool calling, harness tool use, core/internal MCP tool use, browser or web access and usage or cost reporting. A task declares its required capabilities, and the gateway SHALL route it only to an enabled provider and model that satisfy all requirements; when none matches it MUST fail with `no_compatible_provider` without contacting a provider.
+Every provider configuration MUST declare which task capabilities it supports, such as structured output, streaming, vision, model tool calling, harness tool use, core/internal MCP tool use, web access and usage or cost reporting. A task declares its required capabilities, and the gateway SHALL route it only to an enabled provider and model that satisfy all requirements; when none matches it MUST fail with `no_compatible_provider` without contacting a provider.
 
 #### Scenario: Route to a capable provider
 
@@ -69,7 +69,7 @@ Every provider configuration MUST declare which task capabilities it supports, s
 
 #### Scenario: Tool-requiring task matches a capable provider
 
-- **WHEN** a task requires web, browser or model tool calling and an enabled provider supports tool calling (or harness tool use) with the required granted tool sources
+- **WHEN** a task requires web or model tool calling and an enabled provider supports tool calling (or harness tool use) with the required granted tool sources
 - **THEN** the gateway routes the task to that provider
 
 #### Scenario: No compatible provider
@@ -263,11 +263,6 @@ The gateway SHALL expose granted tools to models supporting tool calling. Each m
 - **WHEN** a model-API task with web tools granted emits a web search or page reading tool call
 - **THEN** the gateway executes the tool, returns a bounded result and continues the task loop
 
-#### Scenario: Model calls a built-in browser tool
-
-- **WHEN** a model-API task with browser tools granted emits a `browser_new_tab` or `browser_snapshot` tool call
-- **THEN** the gateway executes it through the browser broker and returns the bounded result to the loop
-
 #### Scenario: Model calls an MCP tool
 
 - **WHEN** a model-API task with a granted MCP server emits a tool call discovered from that server
@@ -343,7 +338,7 @@ The user SHALL be able to configure, enable, disable and remove MCP servers over
 
 ### Requirement: Tool permissions and consent
 
-Tools are disabled by default. Enabling tools requires an `llm.tools` caller grant, a daemon tool group, and explicit grants per tool source: web/network, browser (elevated for `browser_evaluate`), MCP server/tool, core/plugin tools, and a harness tier (`no_tools`, `workspace`, `host`) with separate grants. `host` requires explicit consent; tasks MUST NOT exceed route policy and revocation cancels active tasks. Unenforceable tiers MUST NOT be advertised; provider policy can only narrow grants.
+Tools are disabled by default. Enabling tools requires an `llm.tools` caller grant, a daemon tool group, and explicit grants per tool source: web/network, MCP server/tool, core/plugin tools, and a harness tier (`no_tools`, `workspace`, `host`) with separate grants. `host` requires explicit consent; tasks MUST NOT exceed route policy and revocation cancels active tasks. Unenforceable tiers MUST NOT be advertised; provider policy can only narrow grants.
 
 #### Scenario: Tools disabled by default
 
@@ -354,11 +349,6 @@ Tools are disabled by default. Enabling tools requires an `llm.tools` caller gra
 
 - **WHEN** a task requires web tools and the route lacks a network or web grant
 - **THEN** the task fails with `unauthorized` or `no_compatible_provider` and no network request occurs
-
-#### Scenario: Browser grant required
-
-- **WHEN** a task requests browser tools and the route lacks a browser grant or the browser group is disabled
-- **THEN** the browser tools are not offered and no browser host or tab is created
 
 #### Scenario: MCP server consent required
 
@@ -382,8 +372,8 @@ Tools are disabled by default. Enabling tools requires an `llm.tools` caller gra
 
 #### Scenario: Grant revocation cancels active tasks
 
-- **WHEN** the user revokes a tool, MCP, browser or host grant while a task using it is running
-- **THEN** the gateway cancels the task and terminates its tool call, browser command, harness process tree or MCP call
+- **WHEN** the user revokes a tool, MCP or host grant while a task using it is running
+- **THEN** the gateway cancels the task and terminates its tool call, harness process tree or MCP call
 
 ### Requirement: Tool policy and permission prompts
 
@@ -445,7 +435,7 @@ The daemon SHALL own a core tool catalog with metadata and safe wire names mappe
 
 #### Scenario: Tool group filtering
 
-- **WHEN** the browser or plugin tool group is disabled in daemon settings
+- **WHEN** the core, plugin or MCP tool group is disabled in daemon settings
 - **THEN** those tools are absent from the catalog offered both to models and to harnesses over the internal MCP endpoint
 
 #### Scenario: Tool endpoint failure does not break daemon
@@ -498,7 +488,7 @@ The daemon SHALL provision a bounded core-owned workspace per tool-enabled harne
 
 #### Scenario: Harness uses core tools over internal MCP
 
-- **WHEN** a harness task is granted browser or plugin tools and its adapter supports MCP server configuration
+- **WHEN** a harness task is granted core or plugin tools and its adapter supports MCP server configuration
 - **THEN** the adapter attaches the task-scoped internal MCP endpoint and the harness can call only granted tools through it
 
 #### Scenario: Harness permission request flows through gateway
@@ -513,16 +503,16 @@ The daemon SHALL provision a bounded core-owned workspace per tool-enabled harne
 
 ### Requirement: Tool loop bounds and observability
 
-The gateway MUST bound every tool loop by a maximum tool-call count, per-tool timeout, task deadline and task budget. Reaching the count limit MUST stop the task with `llm_tool_limit`; oversized tool results MUST be bounded before reaching the model; cancellation and deadline MUST terminate in-flight tools, browser commands, harness process trees and MCP calls. Tool-call events MUST record source, tool name, category, duration and status, and MUST NOT log arguments or results by default.
+The gateway MUST bound every tool loop by a maximum tool-call count, per-tool timeout, task deadline and task budget. Reaching the count limit MUST stop the task with `llm_tool_limit`; oversized tool results MUST be bounded before reaching the model; cancellation and deadline MUST terminate in-flight tools, harness process trees and MCP calls. Tool-call events MUST record source, tool name, category, duration and status, and MUST NOT log arguments or results by default.
 
 #### Scenario: Tool call limit reached
 
 - **WHEN** a model loop or harness exceeds the task's maximum tool calls
-- **THEN** the gateway terminates active tools, browser commands or the harness process tree and fails the task with `llm_tool_limit`
+- **THEN** the gateway terminates active tools or the harness process tree and fails the task with `llm_tool_limit`
 
 #### Scenario: Oversized tool result
 
-- **WHEN** a web, browser, MCP, core/plugin or harness tool returns more bytes than the configured result cap
+- **WHEN** a web, MCP, core/plugin or harness tool returns more bytes than the configured result cap
 - **THEN** the result is truncated or rejected with an explicit bounded marker before reaching the model
 
 #### Scenario: Tool events are bounded and private
@@ -565,7 +555,7 @@ Each task record MUST include provider, model, attempt count, duration, tool-cal
 
 ### Requirement: Client settings through sync
 
-Clients SHALL receive provider metadata/status, non-secret configuration, MCP servers, browser host status, tool catalog, tool groups, permission policy, pending permission requests and routing through daemon sync slices, and submit configuration, consent, refresh, permission response, cancellation and task-status requests through the daemon. Changes MUST propagate without polling; clients and plugins MUST NOT contact providers, browser hosts or MCP servers directly or read secrets.
+Clients SHALL receive provider metadata/status, non-secret configuration, MCP servers, tool catalog, tool groups, permission policy, pending permission requests and routing through daemon sync slices, and submit configuration, consent, refresh, permission response, cancellation and task-status requests through the daemon. Changes MUST propagate without polling; clients and plugins MUST NOT contact providers or MCP servers directly or read secrets.
 
 #### Scenario: Settings update reaches another client
 
@@ -576,11 +566,6 @@ Clients SHALL receive provider metadata/status, non-secret configuration, MCP se
 
 - **WHEN** one client triggers a permission request and another client observes the permissions slice
 - **THEN** the second client sees the pending request and its response resolves the request for the waiting task
-
-#### Scenario: Browser host status is synced
-
-- **WHEN** a browser host connects or disconnects
-- **THEN** clients observing the tool sources slice see the host list and status update without polling
 
 #### Scenario: Secret presence is synced without the value
 
@@ -613,7 +598,7 @@ Core learning operations MUST remain usable when no provider is configured, the 
 
 ### Requirement: Queue bounds and shutdown
 
-Pending tasks, concurrency, completed-task retention and retry timers MUST be bounded; a full queue MUST fail new tasks with `queue_full`. Graceful shutdown MUST stop accepting tasks, terminate harness process trees, MCP servers, active tools and browser contexts, release pending permission requests, clean or retain workspaces, and leave no orphan processes.
+Pending tasks, concurrency, completed-task retention and retry timers MUST be bounded; a full queue MUST fail new tasks with `queue_full`. Graceful shutdown MUST stop accepting tasks, terminate harness process trees, MCP servers and active tools, release pending permission requests, clean or retain workspaces, and leave no orphan processes.
 
 #### Scenario: Queue full
 
@@ -622,8 +607,8 @@ Pending tasks, concurrency, completed-task retention and retry timers MUST be bo
 
 #### Scenario: Graceful shutdown cleans up processes
 
-- **WHEN** the daemon shuts down while a harness task, MCP tool call or browser command is running
-- **THEN** harness process trees, MCP servers, active tools and browser contexts are terminated, pending permission requests are released, workspaces are cleaned or retained per policy and no orphan process remains
+- **WHEN** the daemon shuts down while a harness task or MCP tool call is running
+- **THEN** harness process trees, MCP servers and active tools are terminated, pending permission requests are released, workspaces are cleaned or retained per policy and no orphan process remains
 
 ### Requirement: Built-in provider families
 
