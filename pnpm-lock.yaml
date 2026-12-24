@@ -194,6 +194,9 @@ importers:
       '@types/node':
         specifier: 22.20.5
         version: 22.20.5
+      '@types/semver':
+        specifier: 7.8.0
+        version: 7.8.0
       eslint:
         specifier: ^10.17.0
         version: 10.17.0
@@ -236,9 +239,26 @@ importers:
         specifier: workspace:*
         version: link:../protocol
 
-  packages/plugin-host: {}
+  packages/plugin-host:
+    dependencies:
+      '@ophinion/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
+      '@ophinion/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      semver:
+        specifier: 7.8.6
+        version: 7.8.6
 
-  packages/plugin-sdk: {}
+  packages/plugin-sdk:
+    dependencies:
+      '@ophinion/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
 
   packages/protocol:
     dependencies:
@@ -600,6 +620,9 @@ packages:
 
   '@types/node@22.20.5':
     resolution: {integrity: sha512-U2+DNr+wSjpsTS/wZGYHq7GcwfuSmKiKvoPvK22zwTlRhU91yOniN4qRR5KhIjvif7ysw/dz/hKmfDH0Ris4aA==}
+
+  '@types/semver@7.8.0':
+    resolution: {integrity: sha512-1mAINjtQCXXeLkJ9ehXkwOcBpqtLxiVtKhpUf83DdRNdQKV0iXZpaHYqRr7nj+wvxuJzoAmAwXI+sCNMv1CzLQ==}
 
   '@typescript-eslint/eslint-plugin@8.77.0':
     resolution: {integrity: sha512-qmuBlHsAtV301V38eoukXa5A61kTrAk3RCl0CDdoHryCo3z0Sq0+o8KqtYoLFSX5BtSYprI8BabtDa9CYXjyLA==}
@@ -1712,6 +1735,8 @@ snapshots:
   '@types/node@22.20.5':
     dependencies:
       undici-types: 6.21.0
+
+  '@types/semver@7.8.0': {}
 
   '@typescript-eslint/eslint-plugin@8.77.0(@typescript-eslint/parser@8.77.0(eslint@10.17.0)(typescript@6.0.3))(eslint@10.17.0)(typescript@6.0.3)':
     dependencies:

@@ -3,5 +3,20 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Plugin installation, lifecycle, and runtime on the daemon"
+  "description": "Plugin installation, lifecycle, and runtime on the daemon",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@ophinion/plugin-sdk": "workspace:*",
+    "@ophinion/protocol": "workspace:*",
+    "semver": "7.8.6"
+  }
 }
