@@ -3,5 +3,27 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Client state layer: MobX models, view models, and WebSocket sync"
+  "description": "Client state layer: MobX models, view models, and WebSocket sync",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./sync": {
+      "types": "./dist/sync/index.d.ts",
+      "import": "./dist/sync/index.js"
+    },
+    "./mobx": {
+      "types": "./dist/mobx/index.d.ts",
+      "import": "./dist/mobx/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@ophinion/protocol": "workspace:*",
+    "mobx": "7.1.8"
+  }
 }

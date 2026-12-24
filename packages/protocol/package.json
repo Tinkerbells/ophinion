@@ -3,5 +3,38 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Shared wire protocol for the daemon, clients, and plugins"
+  "description": "Shared wire protocol for the daemon, clients, and plugins",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./sync": {
+      "types": "./dist/sync/index.d.ts",
+      "import": "./dist/sync/index.js"
+    },
+    "./sync/descriptor": {
+      "types": "./dist/sync/descriptor.d.ts",
+      "import": "./dist/sync/descriptor.js"
+    },
+    "./sync/errors": {
+      "types": "./dist/sync/errors.d.ts",
+      "import": "./dist/sync/errors.js"
+    },
+    "./sync/schemas": {
+      "types": "./dist/sync/schemas.d.ts",
+      "import": "./dist/sync/schemas.js"
+    },
+    "./sync/transaction": {
+      "types": "./dist/sync/transaction.d.ts",
+      "import": "./dist/sync/transaction.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
 }
