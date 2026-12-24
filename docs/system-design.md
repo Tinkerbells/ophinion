@@ -50,13 +50,13 @@ seconds, external dependency, money. It is moved out of the synchronous measurem
 
 ## 3. Components and boundaries
 
-| Block       | Owns                                                                                                                                            | Does not do                                 |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| Daemon core | evidence journal, mastery state, repetition queue, daily plan, graph and its integrity, secrets and LLM access, storage, transport, plugin host | draw UI, dictate exercise appearance        |
-| Plugin      | proposes: generation, sources, exercise types, session modes, statistics, chat                                                                  | write to the journal and scheduler directly |
-| Client      | MobX models, view models, subscriptions to state slices, UI through the design system                                                           | store truth, call LLM directly              |
-| LLM gateway | calls, budgets, timeouts, retries, cost accounting                                                                                              | know the learning domain                    |
-| Plugin host | installation, versions, capabilities, lifecycle                                                                                                 | isolate a plugin as untrusted code          |
+| Block       | Owns                                                                                                                                                                                               | Does not do                                 |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Daemon core | evidence journal, mastery state, repetition queue, daily plan, graph and its integrity, secrets and LLM access, storage, transport, plugin host                                                    | draw UI, dictate exercise appearance        |
+| Plugin      | proposes: generation, sources, exercise types, session modes, statistics, chat                                                                                                                     | write to the journal and scheduler directly |
+| Client      | MobX models, view models, subscriptions to state slices, UI through the design system                                                                                                              | store truth, call LLM directly              |
+| LLM gateway | calls, provider and harness adapters, model tool-calling loop, built-in web tools, MCP tool sources, budgets, timeouts, retries, cost accounting, permission policies, workspaces, tool-call audit | know the learning domain                    |
+| Plugin host | installation, versions, capabilities, lifecycle                                                                                                                                                    | isolate a plugin as untrusted code          |
 
 Boundary rule: **a plugin proposes, the core records**. Any state change goes through a core
 transaction; disabling a plugin never leaves the core inconsistent.
@@ -94,25 +94,34 @@ transaction; disabling a plugin never leaves the core inconsistent.
 
 - The synchronous session path contains only the core and local data. Program generation, document
   extraction, answer grading, and LLM calls are tasks in the gateway queue.
+- Model tool calls run in the gateway tool loop against granted tool sources (built-in web search
+  and page reading, configured MCP servers and, for harnesses, native tools); harnesses run their
+  own tool loops under a declared permission policy in a core-provisioned workspace. Every run is
+  bounded by tool-call count, time and budget, and shutdown cancels calls and terminates harness
+  and MCP processes and workspaces.
 - The task queue lives in the daemon and survives restart (a task is either completed or retried;
   a write side effect is idempotent by transaction id).
 - Every LLM call has a budget and timeout; budget exhaustion is an explicit error to the user,
   not a silent "no answer".
 - **Stepwise degradation:** no network/LLM → manual graph, questions, and repetitions work, generation
   waits; a plugin failed or is disabled → its panels and tasks are unavailable, the core and other plugins
-  work; a client disconnects → the session continues in another client, progress is not lost.
+  work; a tool source unavailable or a tool not granted → the affected task fails with an explicit
+  reason while the rest of the loop works; a client disconnects → the session continues in another
+  client, progress is not lost.
 
 ## 7. Reliability and recovery
 
-| Failure                        | What happens                                    | Recovery                                                                                            |
-| ------------------------------ | ----------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Daemon crash                   | an unfinished transaction is not committed      | start from snapshot and journal tail; clients reconnect from the last sync id                       |
-| WebSocket disconnect           | the client sees stale data                      | reconnect and delta by sync id; on a large gap — snapshot                                           |
-| LLM unavailable / error        | tasks don't fail, they wait/retry within budget | the loop works in manual mode; the user sees the reason                                             |
-| Plugin throws during a request | the error is contained at the plugin boundary   | the core and other plugins work; the plugin is marked failing                                       |
-| Incompatible client version    | handshake rejects or restricts capabilities     | update the client; the daemon does not corrupt data                                                 |
-| Disk loss                      | local store is lost                             | restore from the latest backup; degrade to the last RPO                                             |
-| Upgrade with migration         | risk of data corruption                         | snapshot before migration, forward-only migration, rollback = restore snapshot and previous version |
+| Failure                            | What happens                                                      | Recovery                                                                                            |
+| ---------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Daemon crash                       | an unfinished transaction is not committed                        | start from snapshot and journal tail; clients reconnect from the last sync id                       |
+| WebSocket disconnect               | the client sees stale data                                        | reconnect and delta by sync id; on a large gap — snapshot                                           |
+| LLM unavailable / error            | tasks don't fail, they wait/retry within budget                   | the loop works in manual mode; the user sees the reason                                             |
+| Tool source timeout or crash       | tool call fails with a bounded error; server process is restarted | the task continues or fails explicitly; the daemon stays healthy                                    |
+| Tool-using provider exceeds budget | task stops and its tool calls are cancelled                       | the loop works in manual mode; the user sees the reason                                             |
+| Plugin throws during a request     | the error is contained at the plugin boundary                     | the core and other plugins work; the plugin is marked failing                                       |
+| Incompatible client version        | handshake rejects or restricts capabilities                       | update the client; the daemon does not corrupt data                                                 |
+| Disk loss                          | local store is lost                                               | restore from the latest backup; degrade to the last RPO                                             |
+| Upgrade with migration             | risk of data corruption                                           | snapshot before migration, forward-only migration, rollback = restore snapshot and previous version |
 
 Availability is not expressed in "nines": this is a local app. Health is measured by whether
 the loop is available without network and whether recorded attempts are lost.
@@ -120,7 +129,8 @@ the loop is available without network and whether recorded attempts are lost.
 ## 8. Observability
 
 - Structured daemon logs: transactions and their rejections, plugin start/stop, LLM calls
-  (duration, outcome, cost), recovery after restart, migrations.
+  (duration, outcome, cost), tool-call events (source, name, category, duration, status; arguments
+  and results excluded by default), recovery after restart, migrations.
 - Local metrics: journal size, startup time, task queue depth and age, LLM errors,
   disconnect and sync-id recovery counts, rejected transaction count.
 - Alerts only where the user can still act: the queue grows and stalls,
@@ -146,6 +156,9 @@ the loop is available without network and whether recorded attempts are lost.
   don't create these bottlenecks.
 - No microservices or message broker: the task queue is part of the daemon.
 - No plugin sandbox: the model is trusted plugins with explicit consent.
+- No embedded IDE, terminal, console, or arbitrary shell UI inside the app; the app runs no user
+  or exercise code itself. Model tools come from granted web tools, configured MCP servers and
+  harness-native tooling under explicit permission policies.
 - No background sync across devices or offline mode (protocol direction only).
 - No SLA promises on LLM providers; degradation is mandatory, guarantees apply only to the core.
 

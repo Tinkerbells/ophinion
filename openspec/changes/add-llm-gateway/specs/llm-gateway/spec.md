@@ -1,0 +1,532 @@
+# Spec Delta
+
+## Purpose
+
+Provide a single daemon-owned gateway so the user can configure model APIs, local inference and agent harnesses, and let models call granted tools while running bounded, cost-controlled tasks with structured results and synced settings.
+
+## ADDED Requirements
+
+### Requirement: Configurable providers
+
+The system SHALL let the user add, edit, enable, disable and remove provider configurations for model APIs (OpenAI-compatible HTTP endpoints, Anthropic API, Ollama) and headless CLI or ACP harnesses (Claude Code, Codex, Oh My Pi, Pi, generic ACP). Each configuration carries non-secret settings, write-only secret settings and a declared capability set, and MUST be validated before it can serve tasks.
+
+#### Scenario: Configure a local model endpoint
+
+- **WHEN** the user saves a valid Ollama endpoint configuration and enables it
+- **THEN** the configuration appears as an enabled provider with a model catalog and without requiring a secret
+
+#### Scenario: Configure a headless harness
+
+- **WHEN** the user saves a valid command and settings for a supported harness and enables it
+- **THEN** the harness appears in the provider list and can receive tasks
+
+#### Scenario: Reject invalid provider settings
+
+- **WHEN** the user saves a configuration with a missing required field or a malformed endpoint or command
+- **THEN** the save is rejected with a field-specific error and any previous valid configuration remains unchanged
+
+### Requirement: Secret isolation
+
+Provider and MCP server secrets MUST be stored only inside the daemon and MUST NOT appear in client sync snapshots, task results, errors, audit records or logs. Clients and callers SHALL observe only whether a secret is set, never its value.
+
+#### Scenario: Secret value never leaves the daemon
+
+- **WHEN** the user stores an API key for a provider or an MCP server and a client reads settings through sync
+- **THEN** the snapshot reports that the secret is set and contains no secret value
+
+#### Scenario: Secrets are redacted from failures and logs
+
+- **WHEN** a provider or MCP call fails and the gateway logs the outcome or returns an error to a caller
+- **THEN** the secret, authorization header and raw response body are absent from the error, log and task record
+
+### Requirement: Provider status and catalog
+
+The system SHALL report each configured provider's status (`ready`, `unauthenticated`, `not_installed`, `unreachable`, `disabled`), a bounded diagnostic and its available models, options, permission modes and tool-calling capabilities. Status and catalog refresh SHALL run only on explicit user action or bounded background refresh and MUST NOT install, update or start interactive sign-in flows.
+
+#### Scenario: Missing harness executable
+
+- **WHEN** the configured harness command cannot be found on explicit status check
+- **THEN** the provider reports `not_installed` with a bounded diagnostic and no installation is attempted
+
+#### Scenario: Missing credentials or unreachable service
+
+- **WHEN** a provider requires credentials that are not set or its local endpoint cannot be reached
+- **THEN** the provider reports `unauthenticated` or `unreachable` respectively
+
+#### Scenario: Catalog refresh failure preserves last known catalog
+
+- **WHEN** a catalog refresh fails after a previous successful discovery
+- **THEN** the provider reports the refresh failure and keeps the last known catalog marked stale rather than showing an empty catalog
+
+### Requirement: Provider capabilities and matching
+
+Every provider configuration MUST declare which task capabilities it supports, such as structured output, streaming, vision, model tool calling, harness tool use, browser or web access and usage or cost reporting. A task declares its required capabilities, and the gateway SHALL route it only to an enabled provider and model that satisfy all requirements; when none matches it MUST fail with `no_compatible_provider` without contacting a provider.
+
+#### Scenario: Route to a capable provider
+
+- **WHEN** a task requires structured output and vision and exactly one enabled configuration declares both
+- **THEN** the gateway routes the task to that configuration
+
+#### Scenario: Tool-requiring task matches a capable provider
+
+- **WHEN** a task requires web or model tool calling and an enabled provider supports tool calling with a granted web tool source
+- **THEN** the gateway routes the task to that provider
+
+#### Scenario: No compatible provider
+
+- **WHEN** a task requires tool calling and no enabled provider and model supports tool calling with the required granted tools
+- **THEN** the task fails with `no_compatible_provider` and no provider is called
+
+### Requirement: Routing by purpose
+
+The user SHALL configure a default provider and model and optional per-purpose provider and model overrides, tool policies and fallback chains. Routing changes MUST be validated when saved and affect new tasks only; a running task keeps the provider, model, tools and permissions chosen at start. A fallback SHALL be attempted only when the primary fails before producing output or a tool call and a fallback is configured.
+
+#### Scenario: Per-purpose override
+
+- **WHEN** the default route is provider A and the configured `grading` purpose route is provider B
+- **THEN** a `grading` task uses provider B
+
+#### Scenario: Fallback before output or tool use
+
+- **WHEN** the primary provider fails transiently before producing output or making a tool call and a fallback is configured
+- **THEN** the task attempts the fallback and records both attempts
+
+#### Scenario: No fallback after partial output
+
+- **WHEN** the primary provider has already streamed output or issued a tool call before failing
+- **THEN** the gateway does not call a fallback and reports the failure for the task
+
+#### Scenario: No configured provider
+
+- **WHEN** no enabled provider is configured and a task is submitted
+- **THEN** the task fails with `provider_not_configured`
+
+### Requirement: Authorized task submission
+
+Only callers granted `llm.generate` by the user MAY submit tasks; submissions without that grant MUST fail with `unauthorized`. A task requesting tools MUST also have an `llm.tools` grant. A submission declares purpose, inputs, optional schema, required capabilities, required tools, optional workspace, budget, deadline and idempotency key; malformed submissions MUST be rejected before queueing.
+
+#### Scenario: Granted caller submits a task
+
+- **WHEN** a caller with an active `llm.generate` grant submits a valid task with a budget and deadline
+- **THEN** the gateway accepts it and returns a task identifier and queued status
+
+#### Scenario: Ungranted caller is refused
+
+- **WHEN** a caller without an active `llm.generate` grant submits a task
+- **THEN** the submission is refused with `unauthorized` and nothing is queued
+
+#### Scenario: Tool task without tool grant is refused
+
+- **WHEN** a caller with `llm.generate` but without `llm.tools` submits a task requiring web or MCP tools
+- **THEN** the submission is refused with `unauthorized` before routing or queueing
+
+#### Scenario: Malformed submission
+
+- **WHEN** a submission has a missing input, a non-positive deadline or an invalid budget
+- **THEN** it is rejected with `invalid_request` before any provider is contacted
+
+### Requirement: Durable task lifecycle
+
+Accepted tasks SHALL move through `queued`, `running`, `succeeded`, `failed` and `cancelled` states and their records MUST persist across daemon restarts. On restart, unfinished tasks MUST resume according to the retry policy or fail explicitly; completed results SHALL remain retrievable within retention bounds.
+
+#### Scenario: Queued task survives restart
+
+- **WHEN** the daemon restarts while a task is queued
+- **THEN** the task remains known and is scheduled after startup without resubmission
+
+#### Scenario: Interrupted running task is recovered explicitly
+
+- **WHEN** the daemon restarts while a task is running and the task has retry attempts remaining
+- **THEN** the task is retried in a fresh ephemeral workspace or fails with an explicit interrupted error when attempts are exhausted
+
+#### Scenario: Completed task retention is bounded
+
+- **WHEN** the number of completed tasks exceeds the configured retention cap
+- **THEN** the oldest completed records are evicted while active tasks remain intact
+
+### Requirement: Idempotent submission
+
+Repeated submissions with the same caller scope, idempotency key and identical payload MUST return the same task and outcome without invoking a provider twice. Reusing the same key with a different payload MUST fail with `conflict`. Different callers MAY use the same idempotency key independently.
+
+#### Scenario: Duplicate submission while running
+
+- **WHEN** the same caller submits an identical task with the same idempotency key while the first task is still running
+- **THEN** the gateway returns the existing task identifier and does not start a second provider call
+
+#### Scenario: Idempotency key conflict
+
+- **WHEN** the same caller reuses an idempotency key with a different payload
+- **THEN** the submission fails with `conflict`
+
+#### Scenario: Same key from different callers
+
+- **WHEN** two different callers submit tasks with the same idempotency key
+- **THEN** the gateway treats them as independent submissions
+
+### Requirement: Task budgets and timeouts
+
+Every task MUST carry a wall-clock deadline and token or cost limits. The gateway MUST enforce those limits with bounded concurrency and support cancellation. Exceeding a limit or cancelling MUST terminate the provider call, active tool executions, MCP calls and harness process trees, and report `llm_timeout`, `llm_budget_exhausted` or `llm_cancelled`; output MUST NOT be silently truncated as success. A task requesting a cost budget MUST route only to a provider that reports or prices cost.
+
+#### Scenario: Deadline terminates a harness and its tools
+
+- **WHEN** a running harness provider exceeds the task deadline
+- **THEN** the gateway terminates the harness process tree and its child tools and reports `llm_timeout`
+
+#### Scenario: Deadline cancels an in-flight tool
+
+- **WHEN** a model-API task exceeds its deadline during a web or MCP tool call
+- **THEN** the gateway cancels the tool call and reports `llm_timeout`
+
+#### Scenario: Budget exhaustion is explicit
+
+- **WHEN** a provider call or tool loop would exceed the task token or cost limit
+- **THEN** the task stops and fails with `llm_budget_exhausted` rather than returning truncated output as success
+
+#### Scenario: Cancellation
+
+- **WHEN** an authorized caller cancels a queued or running task
+- **THEN** the task becomes `cancelled` and a running provider, tool or harness invocation is terminated
+
+#### Scenario: Cost budget requires cost reporting
+
+- **WHEN** a task declares a cost budget and the only compatible provider does not report or price cost
+- **THEN** the task is rejected with `no_compatible_provider` rather than running without a cost bound
+
+### Requirement: Spending cap
+
+The user SHALL configure a spending cap over a period. When recorded cost reaches the cap, the gateway MUST stop scheduling new provider calls and reject or fail queued tasks with `llm_budget_exhausted` until the period resets or the cap is raised. Calls whose provider reports no cost and have no configured pricing MUST be marked unknown and MUST NOT be counted as zero cost.
+
+#### Scenario: Cap reached
+
+- **WHEN** recorded spending for the current period reaches the configured cap and a new task arrives
+- **THEN** the gateway refuses to schedule a provider call and the task fails with `llm_budget_exhausted`
+
+#### Scenario: Cap reset
+
+- **WHEN** the spending period rolls over or the user raises the cap
+- **THEN** new tasks may be scheduled again
+
+#### Scenario: Unknown cost is not zero
+
+- **WHEN** a task completes on a provider that reports no cost and has no configured pricing
+- **THEN** its cost is marked unknown in the task record and is not reported as zero spent cost
+
+### Requirement: Bounded retry policy
+
+The gateway MUST retry only transient failures (rate limits, timeouts, network errors, provider server errors) with bounded exponential backoff and bounded attempts within the task deadline. Authentication failures, invalid requests, schema failures and policy refusals MUST NOT be retried automatically. A retry in an ephemeral workspace starts fresh and MUST NOT replay tool calls from the failed attempt; a shared workspace keeps existing files.
+
+#### Scenario: Transient failure then success
+
+- **WHEN** a provider returns a rate-limit response on the first attempt and succeeds on the next within the deadline and attempt cap
+- **THEN** the task succeeds and records both attempts
+
+#### Scenario: Non-transient failure stops immediately
+
+- **WHEN** a provider rejects credentials or the request as invalid
+- **THEN** the task fails after one attempt with the corresponding non-retryable error
+
+#### Scenario: Attempt cap and backoff
+
+- **WHEN** transient failures continue until the attempt cap or deadline is reached
+- **THEN** retries stop at the bound and the task fails with the last transient error
+
+#### Scenario: Tool calls are not replayed on retry
+
+- **WHEN** a task fails after executing tool calls and is retried
+- **THEN** the gateway does not replay the previous attempt's tool calls automatically
+
+### Requirement: Structured output validation
+
+When a task requests a response schema, a successful result MUST conform to that schema. The gateway MUST validate output independently of the provider and MAY perform bounded repair attempts within the remaining budget and deadline; if no valid output is produced, the task MUST fail with `llm_invalid_output` and invalid output MUST NOT be returned as success.
+
+#### Scenario: Valid structured result
+
+- **WHEN** a provider returns output matching the requested response schema
+- **THEN** the task succeeds with the validated structured result
+
+#### Scenario: Invalid output is repaired
+
+- **WHEN** a provider returns output that fails schema validation and the task has remaining budget and an attempt available
+- **THEN** the gateway requests a bounded repair and succeeds if the repaired output validates
+
+#### Scenario: Repair exhausted
+
+- **WHEN** output remains invalid after the allowed repair attempts or remaining budget
+- **THEN** the task fails with `llm_invalid_output`
+
+### Requirement: Model tool calling
+
+The gateway SHALL expose granted tools to models supporting tool calling. During a task, a model tool call MUST be validated, authorized, executed through the tool runtime and answered with a bounded result before the loop continues. A tool call MUST NOT execute when the task has no matching grant. Harness providers execute their own tool loop and MAY reach gateway-exposed tools through a bridge where supported.
+
+#### Scenario: Model calls a built-in web tool
+
+- **WHEN** a model-API task with web tools granted emits a web search or page reading tool call
+- **THEN** the gateway executes the tool, returns a bounded result and continues the task loop
+
+#### Scenario: Model calls an MCP tool
+
+- **WHEN** a model-API task with a granted MCP server emits a tool call discovered from that server
+- **THEN** the gateway calls the MCP server with the validated arguments and returns the bounded result
+
+#### Scenario: Tool call is not granted
+
+- **WHEN** a model emits a tool call that is not allowed by the task or route grants
+- **THEN** the gateway does not execute the tool and returns a structured permission error to the loop
+
+#### Scenario: Model does not support tool calling
+
+- **WHEN** a provider or model cannot use tool calling and a task requires tools
+- **THEN** that provider is not matched and the task fails with `no_compatible_provider` or routes to a capable one
+
+### Requirement: Built-in web tools
+
+The gateway SHALL provide built-in web search and page reading tools for authorized tools tasks. Search MUST use a user-configured search backend; page reading MUST fetch and extract bounded text over HTTP without executing page scripts. Both tools MUST require a web/network grant, enforce time and byte limits, and reject loopback, private and link-local destinations unless explicitly allowed.
+
+#### Scenario: Web search returns results
+
+- **WHEN** a model calls web search with a query and a search backend is configured and granted
+- **THEN** the gateway returns a bounded list of results with titles, URLs and snippets
+
+#### Scenario: Page reading extracts text
+
+- **WHEN** a model calls page reading for an allowed public URL
+- **THEN** the gateway returns bounded extracted page text and metadata
+
+#### Scenario: Internal destination blocked
+
+- **WHEN** a model requests page reading or search against a loopback, private or link-local address without explicit permission
+- **THEN** the call is rejected with a structured error and no internal request is made
+
+#### Scenario: Web tool timeout or oversized page
+
+- **WHEN** a web tool call exceeds its time limit or the page exceeds the byte limit
+- **THEN** the call fails or returns bounded truncated content with the limit recorded
+
+### Requirement: MCP tool sources
+
+The user SHALL be able to configure, enable, disable and remove MCP servers over stdio or HTTP with daemon-stored secrets. The gateway MUST discover each server's tools, expose non-secret configuration, status and tool catalog to settings, and call granted tools with bounded time and result size. It MUST NOT install MCP servers automatically, MUST preserve the last known catalog when refresh fails, and MUST clean up spawned server processes on close or shutdown.
+
+#### Scenario: Discover MCP tools
+
+- **WHEN** the user saves a valid MCP server configuration and refreshes its catalog
+- **THEN** the server reports ready status and its tools appear available for routing and grants
+
+#### Scenario: Call a granted MCP tool
+
+- **WHEN** an authorized model task calls a tool discovered from an enabled and granted MCP server
+- **THEN** the gateway sends the call to the server within limits and returns a bounded result
+
+#### Scenario: Disabled MCP server is not routable
+
+- **WHEN** an MCP server is disabled or removed
+- **THEN** its tools are not offered to models and tasks requiring only those tools fail with `no_compatible_provider`
+
+#### Scenario: MCP server crash or timeout
+
+- **WHEN** an MCP server process exits unexpectedly or a tool call times out
+- **THEN** the call fails with a bounded structured error, the server status is updated and the daemon continues
+
+### Requirement: Tool permissions and consent
+
+Tools are disabled by default. Enabling tools requires an `llm.tools` caller grant plus explicit grants for each tool source: web/network for built-in web tools, each MCP server or tool category, and a harness tier (`no_tools`, `workspace`, `host`) with separate network or browser grants. `host` requires explicit consent; tasks MUST NOT exceed route policy; revocation cancels active tasks; unenforceable tiers MUST NOT be advertised.
+
+#### Scenario: Tools disabled by default
+
+- **WHEN** a route has no tool grants and a task requests web tools
+- **THEN** the task fails before any provider or tool is invoked
+
+#### Scenario: Web grant required
+
+- **WHEN** a task requires web tools and the route lacks a network or web grant
+- **THEN** the task fails with `unauthorized` or `no_compatible_provider` and no network request occurs
+
+#### Scenario: MCP server consent required
+
+- **WHEN** a task requires a tool from an MCP server that is not granted for the route
+- **THEN** the tool is not offered to the model and the task fails before routing or tool execution
+
+#### Scenario: Host tier requires consent
+
+- **WHEN** a user selects the `host` tier for a harness without granting host access
+- **THEN** the configuration is rejected or the tier remains unavailable and host-tier tasks are refused
+
+#### Scenario: Grant revocation cancels active tasks
+
+- **WHEN** the user revokes a tool, MCP or browser grant while a task using it is running
+- **THEN** the gateway cancels the task and terminates its tool call or harness process tree
+
+### Requirement: Harness workspaces and native tools
+
+The daemon SHALL provision a core-owned workspace for each tool-enabled harness task outside user projects and daemon data. Ephemeral workspaces are destroyed after the task; callers may request a shared workspace within their scope. Harness tools run with the workspace as cwd and a cleaned environment without daemon secrets. Workspace size and file count are bounded, stale workspaces are removed on startup, and `workspace` or `host` tiers govern confinement.
+
+#### Scenario: Fresh workspace per harness task
+
+- **WHEN** two ephemeral tool-enabled harness tasks run one after another
+- **THEN** the second starts with an empty workspace and cannot see the first task's files
+
+#### Scenario: Workspace tier file access
+
+- **WHEN** a harness runs in the `workspace` tier and a tool attempts to read or write outside the workspace
+- **THEN** the harness permission mode denies the operation and the denial is reported as a tool error
+
+#### Scenario: Shared workspace reuse
+
+- **WHEN** a caller requests a shared workspace identifier for two related tasks within its scope
+- **THEN** both tasks use the same core-owned workspace until retention expires
+
+#### Scenario: Workspace quota or cleanup
+
+- **WHEN** harness tools exceed the workspace size or file-count quota, or the task ends or the daemon shuts down
+- **THEN** the task stops with `workspace_limit` if exceeded and the workspace is cleaned or retained according to policy
+
+### Requirement: Tool loop bounds and observability
+
+The gateway MUST bound every tool loop by a maximum tool-call count, per-tool timeout, task deadline and task budget. Reaching the count limit MUST stop the task with `llm_tool_limit`; oversized tool results MUST be bounded before reaching the model; cancellation and deadline MUST terminate in-flight tools and harness process trees. Tool-call events MUST record source, tool name, category, duration and status, and MUST NOT log arguments or results by default.
+
+#### Scenario: Tool call limit reached
+
+- **WHEN** a model loop or harness exceeds the task's maximum tool calls
+- **THEN** the gateway terminates active tools or the harness process tree and fails the task with `llm_tool_limit`
+
+#### Scenario: Oversized tool result
+
+- **WHEN** a web, MCP or harness tool returns more bytes than the configured result cap
+- **THEN** the result is truncated or rejected with an explicit bounded marker before reaching the model
+
+#### Scenario: Tool events are bounded and private
+
+- **WHEN** tool calls carry large arguments or results
+- **THEN** the gateway keeps bounded event metadata with source, name, category, duration and status and omits arguments and results from logs
+
+### Requirement: Structured errors and privacy
+
+The gateway MUST return failures as structured errors with a stable code, a separate message, explicit retryability and bounded details. Secrets, raw provider bodies, stack traces, host paths and tool arguments or results MUST NOT be exposed; unexpected internal failures MUST be logged and returned as generic `internal`. Structured logs MUST include task, provider, model, duration, usage, tool summary and outcome and omit prompts, messages, results and tool arguments by default.
+
+#### Scenario: Provider authentication failure
+
+- **WHEN** a provider returns an authentication error
+- **THEN** the caller receives a non-retryable `llm_auth_failed` error without the raw provider body
+
+#### Scenario: Unexpected internal failure
+
+- **WHEN** an unexpected exception occurs inside the gateway
+- **THEN** it is logged with internal context and the caller receives a generic `internal` error without stack traces or paths
+
+#### Scenario: Privacy-preserving logs
+
+- **WHEN** a task completes with tool calls and the gateway emits structured logs
+- **THEN** the log contains provider, model, duration, usage, tool summary and outcome and omits prompts, messages, results, tool arguments and secrets
+
+### Requirement: Usage and cost accounting
+
+Each task record MUST include provider, model, attempt count, duration, tool-call summary and reported token usage and cost; when a provider reports no usage or cost and no pricing is configured, the record MUST mark it unknown. The gateway SHALL expose per-task and period aggregate usage and cost through daemon views and synced settings and status data.
+
+#### Scenario: Known cost is aggregated
+
+- **WHEN** tasks complete with reported usage or configured pricing within a period
+- **THEN** the per-task records and the period aggregate include those values
+
+#### Scenario: Unknown usage is marked
+
+- **WHEN** a provider completes without reporting usage or cost and no pricing is configured
+- **THEN** the task record marks usage or cost as unknown instead of zero
+
+### Requirement: Client settings through sync
+
+Clients SHALL receive provider metadata, status, non-secret configuration, MCP servers, tool catalog, permission policy, non-secret workspace settings and routing through daemon sync slices and SHALL submit configuration, consent, test, refresh, cancellation and task-status requests through the daemon. Changes MUST propagate to other connected clients without polling; clients and plugins MUST NOT contact providers or MCP servers directly or read secrets.
+
+#### Scenario: Settings update reaches another client
+
+- **WHEN** one client changes routing or grants a tool source
+- **THEN** another connected client observing the settings slices sees the change without polling
+
+#### Scenario: Secret presence is synced without the value
+
+- **WHEN** one client stores a secret for a provider or MCP server
+- **THEN** other clients see the secret marked as set and receive no secret value
+
+#### Scenario: Provider or MCP failure does not break sync
+
+- **WHEN** a provider or MCP server is unreachable while clients sync settings and unrelated slices
+- **THEN** settings and unrelated slices continue to sync and the source reports its failed status
+
+### Requirement: Degradation without LLM or tools
+
+Core learning operations MUST remain usable when no provider is configured, the network is unavailable, tools are not granted or providers fail; LLM tasks MUST fail or wait within budget with an explicit reason and bounded retries. A task or tool failure MUST NOT block unrelated daemon requests or sync traffic.
+
+#### Scenario: No provider configured
+
+- **WHEN** a task is submitted before any provider is configured
+- **THEN** it fails with `provider_not_configured` and other daemon operations remain available
+
+#### Scenario: Tool source unavailable
+
+- **WHEN** a task requires a tool whose MCP server or web backend is unavailable
+- **THEN** the task fails with an explicit error or the tool returns a structured error to the loop while other tasks and sync continue
+
+#### Scenario: Offline provider degrades explicitly
+
+- **WHEN** the network is unavailable and a task is submitted with a deadline
+- **THEN** the gateway retries only within the deadline and reports an explicit timeout or unavailable error while sync and core requests continue
+
+### Requirement: Queue bounds and shutdown
+
+Pending tasks, concurrency, completed-task retention and retry timers MUST be bounded. When the queue is full, new tasks MUST fail with `queue_full` instead of growing without bound. Graceful shutdown MUST stop accepting tasks, terminate harness process trees, MCP server processes, active tool calls and ephemeral workspaces, cancel or safely resume unfinished tasks according to persistence, and leave no orphan processes.
+
+#### Scenario: Queue full
+
+- **WHEN** the pending task queue is at its configured cap and a new task is submitted
+- **THEN** the submission fails with `queue_full` and existing tasks are unaffected
+
+#### Scenario: Graceful shutdown cleans up processes
+
+- **WHEN** the daemon shuts down while a harness task or MCP tool call is running
+- **THEN** harness process trees, MCP servers and active tools are terminated, workspaces are cleaned or retained per policy and no orphan process remains
+
+### Requirement: Built-in provider families
+
+Built-in adapters SHALL support OpenAI-compatible HTTP, Anthropic HTTP, Ollama, headless CLI harnesses (Claude Code, Codex, Oh My Pi, Pi) and generic ACP agents. They MUST discover models, tools and permission modes where supported, map usage and errors into the gateway taxonomy, support model tool calling where the model and adapter support it, and run harnesses non-interactively with the selected workspace, permission tier and tool grants.
+
+#### Scenario: Ollama local inference
+
+- **WHEN** a reachable Ollama endpoint is configured and a task is routed to it
+- **THEN** the adapter discovers local models and completes the task without requiring an API key
+
+#### Scenario: OpenAI-compatible structured and tool request
+
+- **WHEN** a task with a response schema or tool calls is routed to a compatible HTTP endpoint and model
+- **THEN** the adapter maps schema and tool definitions, returns tool calls to the gateway loop and maps reported usage
+
+#### Scenario: Anthropic tool use
+
+- **WHEN** an Anthropic model task declares tools
+- **THEN** the adapter maps tool definitions to the Anthropic tool format and returns tool-use blocks to the gateway loop
+
+#### Scenario: Headless harness invocation
+
+- **WHEN** a task is routed to a configured Claude Code, Codex, Oh My Pi or Pi harness
+- **THEN** the adapter runs it non-interactively with the selected workspace, permission tier and tool grants, applies a cleaned environment and terminates its process tree when cancelled or timed out
+
+#### Scenario: Generic ACP agent
+
+- **WHEN** a task is routed to a configured generic ACP agent
+- **THEN** the adapter performs the agent protocol handshake, sends the prompt, allows only granted permission requests and maps the final result or error
+
+#### Scenario: Harness executable missing
+
+- **WHEN** a configured harness command is absent when the provider is checked
+- **THEN** the provider reports `not_installed` and no task can be routed to it
+
+### Requirement: Provider registration seam
+
+New provider types SHALL be registerable through the same contract as built-ins and become configurable and routable without changing the gateway. Registering a duplicate provider type identifier MUST fail with `conflict`. Registration through the plugin host is outside this capability, but the seam MUST be usable and testable with an in-process provider.
+
+#### Scenario: Registered provider serves a task
+
+- **WHEN** a test provider type is registered with its configuration schema, capabilities and client, and configured by the user
+- **THEN** it appears in the provider list and completes routed tasks like a built-in provider
+
+#### Scenario: Duplicate provider type
+
+- **WHEN** a provider type is registered with an identifier that is already registered
+- **THEN** registration fails with `conflict` and the original provider remains usable
