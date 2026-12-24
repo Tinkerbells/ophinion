@@ -3,6 +3,7 @@
 ## Direction
 
 - Product direction and scope: `docs/direction.md`. Read it before proposing or implementing anything.
+- System design: `docs/system-design.md` (component boundaries, scale estimates, sync, reliability, upgrades).
 - Stay inside v1 scope. Out-of-scope work requires explicitly proposing an amendment to `docs/direction.md`.
 
 ## Planning and specs

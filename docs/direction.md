@@ -131,6 +131,7 @@ UI-слой строится строго по скиллу
 ## Ориентиры
 
 - [OpenSpec](https://openspec.dev/) — планирование и живые спецификации.
+- [Системный дизайн](system-design.md) — требования, границы компонентов, оценки, надёжность и обновление.
 - [cross-platform-design-system](../.agents/skills/cross-platform-design-system/SKILL.md) — правила UI-слоя.
 - [MobX](https://mobx.js.org/) — состояние клиента.
 - [mobx-view-model](https://github.com/js2me/mobx-view-model) — view-model для React + MobX.

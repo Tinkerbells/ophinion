@@ -3,6 +3,7 @@
 Personal learning environment built on evidence-based learning practices, with a plugin-first core and a cross-platform UI.
 
 - Direction and scope: [`docs/direction.md`](docs/direction.md)
+- System design (requirements, components, scale, reliability): [`docs/system-design.md`](docs/system-design.md)
 - Planning and specs: [OpenSpec](https://openspec.dev/) in [`openspec/`](openspec/)
 - Agent instructions: [`AGENTS.md`](AGENTS.md)
 - UI rules: [`.agents/skills/cross-platform-design-system/SKILL.md`](.agents/skills/cross-platform-design-system/SKILL.md)

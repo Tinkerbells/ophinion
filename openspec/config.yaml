@@ -7,6 +7,7 @@ context: |
 
   Product: Ophinion — personal learning environment built on evidence-based learning practices.
   Direction source of truth: docs/direction.md. Read it before proposing or implementing anything.
+  System design (component boundaries, scale estimates, sync, reliability, upgrades): docs/system-design.md.
   Proposals must stay inside the v1 scope of docs/direction.md or explicitly propose amending it.
 
   Specs describe observable behavior and constraints only; libraries, internal symbols, and
