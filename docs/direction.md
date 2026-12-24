@@ -91,6 +91,20 @@ The UI layer follows the
 Rule of thumb: a good interface is part of the product, so UI primitives belong to the core,
 while product screens and panels may come from plugins.
 
+### Application shell
+
+The primary frame is a familiar AI workspace: a collapsible leading sidebar with new session,
+search, session history and navigation; a flexible central workspace that hosts the active learning
+session (transcript and bottom composer) and other learning screens; and an optional trailing
+context pane on wide viewports. Compact viewports show one active pane, with the sidebar and
+context pane presented as overlays.
+
+The shell is core, not a plugin; product screens and plugin panels fill its regions through the
+public slot contract. Model and reasoning selection belongs to the session composer or top bar and
+binds to the active session rather than a global default. The shell serves the learning loop:
+a chat session is a working surface, not a separate product, and must still lead to concepts,
+questions, evidence and repetitions.
+
 ## Client and synchronization
 
 - Client state is **MobX**: observable models, computed values, view models for screens
@@ -119,6 +133,9 @@ while product screens and panels may come from plugins.
 - Sessions: recall, explain, code-reading (quizzes on code comprehension — predicting output or
   execution order, without running code), optional multiple choice.
 - Spaced repetition, re-explanation for poorly understood material, daily plan.
+- Application shell: collapsible sidebar with navigation, search and session history; central
+  session workspace with transcript, bottom composer and per-session model selection; optional
+  trailing context pane on wide viewports; compact viewports use overlays.
 - First-party plugins on the shared contract: program generation, material sources, exercise types,
   session modes, statistics, chat.
 - Change planning via OpenSpec: proposal → spec → tasks → implementation → archive.
