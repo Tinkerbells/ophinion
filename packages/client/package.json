@@ -1,0 +1,7 @@
+{
+  "name": "@ophinion/client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Client state layer: MobX models, view models, and WebSocket sync"
+}

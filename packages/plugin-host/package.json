@@ -1,0 +1,7 @@
+{
+  "name": "@ophinion/plugin-host",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Plugin installation, lifecycle, and runtime on the daemon"
+}

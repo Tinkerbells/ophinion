@@ -1,0 +1,7 @@
+{
+  "name": "@ophinion/daemon",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local daemon: learning loop core, plugin host, LLM gateway, storage"
+}

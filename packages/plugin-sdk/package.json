@@ -1,0 +1,7 @@
+{
+  "name": "@ophinion/plugin-sdk",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Plugin contract and client/server APIs"
+}

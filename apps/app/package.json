@@ -1,0 +1,7 @@
+{
+  "name": "@ophinion/app",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cross-platform Expo + React Native client (web, iOS, Android, desktop wrapper)"
+}
