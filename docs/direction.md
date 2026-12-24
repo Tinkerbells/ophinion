@@ -1,139 +1,145 @@
-# Ophinion — направление
+# Ophinion — direction
 
-> Что строим, для кого и по каким правилам. Документ описывает только направление:
-> детали реализации (схемы, структуры данных, API, конкретные библиотеки) сюда не пишутся —
-> они появляются в OpenSpec-изменениях (`openspec/changes/*/design.md`).
-> Это источник истины по объёму: всё, что ему противоречит, требует явного пересмотра документа.
+> What we are building, for whom, and by which rules. This document describes direction only:
+> implementation details (schemas, data structures, APIs, specific libraries) don't belong here —
+> they appear in OpenSpec changes (`openspec/changes/*/design.md`).
+> This is the source of truth for scope: anything that contradicts it needs an explicit revision
+> of this document.
 >
-> Планирование и спецификации: [OpenSpec](https://openspec.dev/) (`openspec/`).
+> Planning and specs: [OpenSpec](https://openspec.dev/) (`openspec/`).
 
-## Суть
+## The essence
 
-Ophinion — персональная среда обучения, построенная на доказательных практиках:
-извлечение из памяти, интервальное повторение, интерливинг, mastery learning с пререквизитами,
-разобранные примеры и самообъяснение. Не библиотека контента, не заметки и не чат-обёртка:
-тренажёр, который ведёт от цели к удержанию знания и показывает, что учить дальше.
+Ophinion is a personal learning environment built on evidence-based practices:
+retrieval practice, spaced repetition, interleaving, mastery learning with prerequisites,
+worked examples, and self-explanation. Not a content library, not notes, not a chat wrapper:
+a trainer that takes you from a goal to retained knowledge and shows what to study next.
 
-## Инвариант: одна петля обучения
+## Invariant: one learning loop
 
-**цель → граф понятий с пререквизитами → диагностика → сессия (объяснение → вопрос → фидбек) →
-зафиксированное доказательство → интервальное повторение → пересчёт фронта.**
+**goal → concept graph with prerequisites → diagnostics → session (explanation → question → feedback) →
+recorded evidence → spaced repetition → frontier recalculation.**
 
-Всё, что не входит в эту петлю, — кандидат на плагин или на вырезание из v1.
-Три входа — материал, описание цели, чат — не отдельные подсистемы, а разные способы
-создать или дополнить одну и ту же петлю.
+Anything outside this loop is a candidate for a plugin or for cutting from v1.
+The three entry points — material, goal description, chat — are not separate subsystems but
+different ways to create or extend the same loop.
 
-## Для кого и зачем (сценарии v1)
+## For whom and why (v1 scenarios)
 
-1. Подготовка к собеседованию на frontend-разработчика: быстро освежить базу и закрыть пробелы;
-   диагностика вырезает то, что уже знаешь; вопросы опираются на реальные собеседования,
-   а не только на LLM-генерацию.
-2. Подготовка к собеседованию на backend с нуля: строгие пререквизиты, подача «как спрашивают».
-3. Гуманитарные науки (философия, экономика, история литературы): вход — учебник,
-   длинные объяснения и свободные ответы, много междисциплинарных связей.
-4. Маркетинг, бизнес и подобное: свободный чат как основной вход, из которого рождаются
-   понятия и вопросы.
+1. Preparing for a frontend developer interview: quickly refresh the fundamentals and close gaps;
+   diagnostics cut out what you already know; questions draw on real interviews,
+   not only LLM generation.
+2. Preparing for a backend interview from scratch: strict prerequisites, presented "as it is asked".
+3. Humanities (philosophy, economics, literary history): input is a textbook,
+   long explanations and free-form answers, many interdisciplinary links.
+4. Marketing, business, and similar: free chat as the primary input from which
+   concepts and questions are born.
 
-## Принципы обучения, которые продукт обязан отражать
+## Learning principles the product must embody
 
-- **Retrieval practice:** узел закрывается воспроизведением, а не перечитыванием.
-- **Spacing:** интервал повторения зависит от исхода попытки, а не от календаря.
-- **Interleaving:** дневная очередь смешивает темы.
-- **Mastery + пререквизиты:** узел открывается после освоения предков; диагностика снимает уже известное.
-- **Worked example → fading:** новичку сначала показывают разбор, затем оставляют опору, затем просят сделать самому.
-- **Step-based feedback и self-explanation:** оценивается шаг рассуждения, «почему» спрашивается отдельно.
-- **Честность об эффектах:** продукт обещает удержание и адресность, а не «2σ-магию».
+- **Retrieval practice:** a node is closed by reproducing it, not by rereading.
+- **Spacing:** the repetition interval depends on the outcome of an attempt, not on the calendar.
+- **Interleaving:** the daily queue mixes topics.
+- **Mastery + prerequisites:** a node opens after its ancestors are mastered; diagnostics remove
+  what is already known.
+- **Worked example → fading:** a novice first sees a worked example, then keeps a scaffold, then is asked
+  to do it alone.
+- **Step-based feedback and self-explanation:** a reasoning step is graded, "why" is asked separately.
+- **Honesty about effects:** the product promises retention and targeting, not "2σ magic".
 
-Плохо понятый материал не получает больший интервал: он уходит в переобъяснение и проверку пререквизитов.
+Poorly understood material does not get a longer interval: it goes into re-explanation and
+prerequisite checks.
 
-## Плагин-первый
+## Plugin-first
 
-Приложение — пластилин: маленькое ядро плюс единый контракт плагинов. First-party и third-party
-фичи используют один и тот же интерфейс; first-party отличаются только поставкой и подписью.
-Отдельной категории «расширений» для своих нет.
+The app is clay: a small core plus one plugin contract. First-party and third-party
+features use the same interface; first-party differs only in distribution and signing.
+There is no separate "extensions" category for in-house features.
 
-- **Ядро владеет инвариантом петли:** журнал доказательств, состояние освоения, очередь повторения,
-  дневной план, граф и его целостность, секреты и доступ к LLM, хранилище, транспорт, хост плагинов.
-- **Плагин предлагает, ядро записывает.** Плагин не переписывает историю и не подменяет планировщик молча.
-- **С выключенными всеми плагинами приложение остаётся рабочим тренажёром:**
-  граф руками, вопросы руками, повторения, статистика по попыткам.
-- **Три среды плагина:** общая часть (контракт), серверная (демон), клиентская (нативные компоненты
-  React Native в каждом подключённом клиенте). Плагин не отдаёт в клиент абстрактное описание UI,
-  а регистрирует настоящие компоненты; собирать приложение под каждый плагин не нужно.
-- **Модель доверия:** плагины доверенные, не в песочнице. Установка и обновление, требующее новых
-  возможностей, — только после явного согласия. Это осознанная цена за богатый UI и нативный стек.
-- **Тяжёлое и чувствительное — сервисы ядра за явной возможностью:** LLM-шлюз с бюджетами,
-  извлечение документов, векторный поиск. Исполнения кода в v1 нет.
-- **Плагин — способ расширить петлю, а не отдельный продукт:** чат без превращения его в понятие
-  или вопрос размывает продукт.
+- **The core owns the loop invariant:** evidence journal, mastery state, repetition queue,
+  daily plan, the graph and its integrity, secrets and LLM access, storage, transport, plugin host.
+- **A plugin proposes, the core records.** A plugin does not rewrite history or silently replace
+  the scheduler.
+- **With all plugins disabled, the app remains a working trainer:**
+  manual graph, manual questions, repetitions, attempt statistics.
+- **Three plugin environments:** shared part (contract), server side (daemon), client side (native
+  React Native components in each connected client). A plugin does not ship an abstract UI description;
+  it registers real components; no per-plugin build of the app is needed.
+- **Trust model:** plugins are trusted, not sandboxed. Installing or updating one that requires new
+  capabilities happens only after explicit consent. This is a deliberate price for rich UI and
+  a native stack.
+- **Heavy and sensitive things are core services behind an explicit capability:** LLM gateway with
+  budgets, document extraction, vector search. Code execution is not in v1.
+- **A plugin extends the loop, it is not a separate product:** chat that does not turn into a concept
+  or a question dilutes the product.
 
-## UI-направление
+## UI direction
 
-Один код на React Native + Expo: web, iOS, Android и desktop-обёртка вокруг web-сборки.
-UI-слой строится строго по скиллу
-[`cross-platform-design-system`](../.agents/skills/cross-platform-design-system/SKILL.md):
+One codebase in React Native + Expo: web, iOS, Android, and a desktop wrapper around the web build.
+The UI layer follows the
+[`cross-platform-design-system`](../.agents/skills/cross-platform-design-system/SKILL.md) skill:
 
-- токены и темы → семантические примитивы → layout/density → платформенное поведение;
-- экраны собирают layout из примитивов и не стилизуют сырые кнопки, инпуты, модалки и пилюли;
-- плотность (touch/pointer) и адаптивность (compact/wide) живут в провайдерах, а не в экранах;
-- внешний вид не форкается по платформам; различается только поведение (platform-файлы);
-- дизайн-система — часть ядра, а не плагин; плагины рисуют через те же примитивы;
-- дрейф от системы ловится линтом, контраст — тестами.
+- tokens and themes → semantic primitives → layout/density → platform behavior;
+- screens assemble layouts from primitives and do not style raw buttons, inputs, modals, or pills;
+- density (touch/pointer) and adaptivity (compact/wide) live in providers, not in screens;
+- appearance is not forked per platform; only behavior differs (platform files);
+- the design system is part of the core, not a plugin; plugins draw through the same primitives;
+- drift from the system is caught by a lint, contrast by tests.
 
-Правило выбора: хороший интерфейс — часть продукта, поэтому UI-примитивы принадлежат ядру,
-а продуктовые экраны и панели могут приходить плагинами.
+Rule of thumb: a good interface is part of the product, so UI primitives belong to the core,
+while product screens and panels may come from plugins.
 
-## Клиент и синхронизация
+## Client and synchronization
 
-- Состояние клиента — **MobX**: наблюдаемые модели, вычисляемые значения, view-model для экранов
-  (ориентир — [mobx-view-model](https://github.com/js2me/mobx-view-model)).
-- Транспорт — **WebSocket**. Демон — источник истины; клиент подписывается на нужные срезы состояния
-  и получает изменения потоком, а не опрашивает сервер.
-- Направление синхронизации повторяет идеи Linear Sync Engine
-  ([разбор](https://github.com/wzhudev/reverse-linear-sync-engine)): наблюдаемые модели, транзакции
-  клиента с монотонным sync id, дельта-пакеты от сервера, восстановление пропусков, оптимистичные
-  изменения с возможностью отката.
-- Клиентская часть плагинов использует тот же слой состояния и подписок, а не собственный транспорт.
-- Готовность к офлайн-режиму закладывается в модель синхронизации, но сам офлайн-синк не входит в v1.
+- Client state is **MobX**: observable models, computed values, view models for screens
+  (reference — [mobx-view-model](https://github.com/js2me/mobx-view-model)).
+- Transport is **WebSocket**. The daemon is the source of truth; the client subscribes to the slices
+  of state it needs and receives changes as a stream instead of polling.
+- The sync direction follows the ideas of the Linear Sync Engine
+  ([analysis](https://github.com/wzhudev/reverse-linear-sync-engine)): observable models, client
+  transactions with a monotonic sync id, delta packets from the server, gap recovery, optimistic
+  changes with rollback.
+- Plugin client code uses the same state and subscription layer, not its own transport.
+- Readiness for offline mode is built into the sync model, but offline sync itself is out of v1.
 
-## Объём v1
+## v1 scope
 
-- Один пользователь, локальный демон, тонкие кроссплатформенные клиенты.
-- Цели, материалы (учебники, документы, веб-страницы), чат → граф понятий с пререквизитами;
-  ручная правка графа.
-- Диагностика (placement) и статусы освоения, отличимые от «просто посмотрел».
-- Сессии: recall, explain, code-reading (квизы на понимание кода — предсказание вывода или порядка
-  выполнения, без запуска кода), опционально выбор вариантов.
-- Интервальное повторение, переобъяснение для плохо понятого, дневной план.
-- First-party плагины на общем контракте: генерация программы, источники материалов, виды упражнений,
-  режимы сессий, статистика, чат.
-- Планирование изменений через OpenSpec: предложение → спецификация → задачи → реализация → архив.
+- Single user, local daemon, thin cross-platform clients.
+- Goals, materials (textbooks, documents, web pages), chat → concept graph with prerequisites;
+  manual graph editing.
+- Diagnostics (placement) and mastery states distinguishable from "just looked at it".
+- Sessions: recall, explain, code-reading (quizzes on code comprehension — predicting output or
+  execution order, without running code), optional multiple choice.
+- Spaced repetition, re-explanation for poorly understood material, daily plan.
+- First-party plugins on the shared contract: program generation, material sources, exercise types,
+  session modes, statistics, chat.
+- Change planning via OpenSpec: proposal → spec → tasks → implementation → archive.
 
-## Вне v1
+## Out of v1
 
-- Исполнение кода, раннеры, песочницы, редактор и консоль внутри приложения.
-- Маркетплейс, реестр и подпись третьих сторон.
-- Мультипользовательность, шаринг, социальные функции.
-- Офлайн-синк (только направление протокола).
-- Персонализация сверх выбранной модели интервалов.
-- Книги и immersive reading, видео и YouTube.
-- Партнёры и IM, relay, E2EE, QR-pairing, push-уведомления.
-- Песочница для плагинов: модель — доверенные плагины с явным согласием.
+- Code execution, runners, sandboxes, an editor and console inside the app.
+- Marketplace, registry, signing of third parties.
+- Multi-user, sharing, social features.
+- Offline sync (protocol direction only).
+- Personalization beyond the chosen interval model.
+- Books and immersive reading, video and YouTube.
+- Partners and IM, relay, E2EE, QR pairing, push notifications.
+- Plugin sandboxing: the model is trusted plugins with explicit consent.
 
-## Как принимаем решения
+## How we make decisions
 
-- Этот документ — источник истины по направлению и объёму.
-- Изменения планируются в OpenSpec (`openspec/`); спецификация описывает наблюдаемое поведение
-  без деталей реализации, технические решения — в `design.md` изменения.
-- Любая UI-работа обязана следовать скиллу `cross-platform-design-system`.
-- Выход за границы v1 — только через явное изменение этого документа.
+- This document is the source of truth for direction and scope.
+- Changes are planned in OpenSpec (`openspec/`); a spec describes observable behavior
+  without implementation details, technical decisions live in the change's `design.md`.
+- Any UI work must follow the `cross-platform-design-system` skill.
+- Going beyond v1 is possible only through an explicit revision of this document.
 
-## Ориентиры
+## References
 
-- [OpenSpec](https://openspec.dev/) — планирование и живые спецификации.
-- [Системный дизайн](system-design.md) — требования, границы компонентов, оценки, надёжность и обновление.
-- [cross-platform-design-system](../.agents/skills/cross-platform-design-system/SKILL.md) — правила UI-слоя.
-- [MobX](https://mobx.js.org/) — состояние клиента.
-- [mobx-view-model](https://github.com/js2me/mobx-view-model) — view-model для React + MobX.
-- [reverse-linear-sync-engine](https://github.com/wzhudev/reverse-linear-sync-engine) — разбор синхронизации Linear.
-- Paseo — ориентир по plugin-first архитектуре и кроссплатформенному UI (Apache-2.0).
+- [OpenSpec](https://openspec.dev/) — planning and living specs.
+- [System design](system-design.md) — requirements, component boundaries, estimates, reliability, upgrades.
+- [cross-platform-design-system](../.agents/skills/cross-platform-design-system/SKILL.md) — UI layer rules.
+- [MobX](https://mobx.js.org/) — client state.
+- [mobx-view-model](https://github.com/js2me/mobx-view-model) — view models for React + MobX.
+- [reverse-linear-sync-engine](https://github.com/wzhudev/reverse-linear-sync-engine) — Linear sync analysis.
+- Paseo — reference for plugin-first architecture and cross-platform UI (Apache-2.0).

@@ -1,8 +1,8 @@
 schema: spec-driven
 
 context: |
-  Language: Russian
-  All artifacts must be written in Russian.
+  Language: English
+  All artifacts must be written in English.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
 
   Product: Ophinion — personal learning environment built on evidence-based learning practices.
@@ -44,4 +44,3 @@ operations:
       - Summarize what shipped before archiving.
 
 skillsScope: project
-

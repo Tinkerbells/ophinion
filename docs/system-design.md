@@ -1,158 +1,158 @@
-# Ophinion — системный дизайн
+# Ophinion — system design
 
-> Системный дизайн на уровне направления: требования, границы компонентов, оценки масштаба,
-> надёжность и обновление. Детали реализации (схемы, API, конкретные механизмы) сюда не
-> пишутся — они живут в OpenSpec-изменениях (`openspec/changes/*/design.md`) и `tasks.md`.
-> Объём и цель продукта — `docs/direction.md`; при расхождении прав `direction.md`.
+> System design at the direction level: requirements, component boundaries, scale estimates,
+> reliability, and upgrades. Implementation details (schemas, APIs, specific mechanisms) don't
+> belong here — they live in OpenSpec changes (`openspec/changes/*/design.md`) and `tasks.md`.
+> Product scope and goal — `docs/direction.md`; if they disagree, `direction.md` wins.
 
-## 1. Требования
+## 1. Requirements
 
-**Функциональные (из v1 `direction.md`):**
+**Functional (from v1 `direction.md`):**
 
-- одна петля обучения: цель → граф понятий с пререквизитами → диагностика → сессия → доказательство → повторение → фронт;
-- материал, описание цели и чат — входы в ту же петлю;
-- плагин-первый: ядро владеет петлёй, first- и third-party плагины на одном контракте;
-- клиенты: React Native + Expo (web, iOS, Android, desktop), состояние — MobX, транспорт — WebSocket;
-- с выключенными всеми плагинами приложение остаётся рабочим тренажёром.
+- one learning loop: goal → concept graph with prerequisites → diagnostics → session → evidence → repetition → frontier;
+- material, goal description, and chat are entry points into the same loop;
+- plugin-first: the core owns the loop, first- and third-party plugins share one contract;
+- clients: React Native + Expo (web, iOS, Android, desktop), state — MobX, transport — WebSocket;
+- with all plugins disabled, the app remains a working trainer.
 
-**Нефункциональные:**
+**Non-functional:**
 
-- **Один пользователь, локальный демон, тонкие клиенты.** Демон — единственный источник истины.
-- **Нет распределённых писателей.** Конфликты клиентских правок разрешаются в одном месте, не в сети.
-- **Работа без сети и без LLM.** Ядро (граф, вопросы, попытки, повторения, статистика) доступно
-  без внешних вызовов; LLM-функции деградируют, а не блокируют петлю.
-- **Доверенные плагины без песочницы.** Плагин получает доступ только через ядро; установка
-  и обновление с новыми возможностями — после явного согласия.
-- **Кроссплатформенность без форков внешнего вида.** Различается поведение, не дизайн.
-- **Данные переживают падение процесса и обновление версии.** История не переписывается плагинами.
+- **Single user, local daemon, thin clients.** The daemon is the single source of truth.
+- **No distributed writers.** Client conflicts are resolved in one place, not over the network.
+- **Works without network and without LLM.** The core (graph, questions, attempts, repetition, statistics)
+  is available without external calls; LLM features degrade instead of blocking the loop.
+- **Trusted plugins without a sandbox.** A plugin gets access only through the core; installing
+  or updating one with new capabilities happens after explicit consent.
+- **Cross-platform without visual forks.** Behavior differs, not the design.
+- **Data survives process crashes and version upgrades.** History is never rewritten by plugins.
 
-## 2. Масштаб и оценки
+## 2. Scale and estimates
 
-Размерность — один пользователь. Узкое место не QPS, а размер истории и число обращений к LLM.
+Dimension — one user. The bottleneck is not QPS but history size and the number of LLM calls.
 
-Допущения (проверять на пилоте, не считать гарантией):
+Assumptions (verify in the pilot, don't treat as guarantees):
 
-- 30 сессий в день, до 100 попыток в день в пике; запись попытки с метаданными ~2 КБ;
-- граф — до 5 000 понятий, ~1 КБ на понятие;
-- 1–3 LLM-вызова на попытку, каждый 1–5 с; пик — единицы одновременных вызовов;
-- 1–3 подключённых клиента на демон.
+- 30 sessions per day, up to 100 attempts per day at peak; an attempt record with metadata ~2 KB;
+- graph — up to 5,000 concepts, ~1 KB per concept;
+- 1–3 LLM calls per attempt, each 1–5 s; peak — a few concurrent calls;
+- 1–3 clients connected to the daemon.
 
-| Что | Прикидка | Вывод |
-|-----|----------|-------|
-| Журнал попыток | 100 × 2 КБ = 200 КБ/день → ~75 МБ/год | один локальный store, без шардирования |
-| Граф понятий | 5 000 × 1 КБ ≈ 5 МБ | целиком в памяти демона |
-| LLM-вызовы | до 300/день → среднее ~0.003 QPS, пик — единицы параллельных | ограниченный пул и бюджеты в шлюзе |
-| Дельта синхронизации | ~1900 байт/событие × 100 событий/день, на 1–3 клиента | WebSocket без сжатия и кешей |
-| Материалы (учебники, файлы) | доминируют по объёму, пользовательские | вне ядра; источники поставляют плагины |
+| Item | Estimate | Conclusion |
+|------|----------|------------|
+| Attempt journal | 100 × 2 KB = 200 KB/day → ~75 MB/year | one local store, no sharding |
+| Concept graph | 5,000 × 1 KB ≈ 5 MB | fully in daemon memory |
+| LLM calls | up to 300/day → ~0.003 QPS average, peak a few parallel | bounded pool and budgets in the gateway |
+| Sync delta | ~1900 bytes/event × 100 events/day, to 1–3 clients | WebSocket without compression or caches |
+| Materials (textbooks, files) | dominate by volume, user-owned | outside the core; supplied by plugins |
 
-Тяжёлая единица работы — не запрос, а **LLM-генерация** (программа, извлечение, разбор ответа):
-секунды, внешняя зависимость, деньги. Она выносится из синхронного пути измерения и сессии.
+The heavy unit of work is not a request but **LLM generation** (program, extraction, answer grading):
+seconds, external dependency, money. It is moved out of the synchronous measurement and session path.
 
-## 3. Компоненты и границы
+## 3. Components and boundaries
 
-| Блок | Владеет | Не делает |
-|------|---------|-----------|
-| Ядро демона | журнал доказательств, состояние освоения, очередь повторения, дневной план, граф и его целостность, секреты и доступ к LLM, хранилище, транспорт, хост плагинов | не рисует UI, не диктует вид упражнений |
-| Плагин | предлагает: генерацию, источники, виды упражнений, режимы сессий, статистику, чат | не пишет в журнал и планировщик напрямую |
-| Клиент | MobX-модели, view-model, подписки на срезы состояния, UI через дизайн-систему | не хранит истину, не вызывает LLM напрямую |
-| Шлюз LLM | вызовы, бюджеты, таймауты, повторы, учёт расходов | не знает домена обучения |
-| Хост плагинов | установка, версии, возможности, жизненный цикл | не изолирует плагин как недоверенный код |
+| Block | Owns | Does not do |
+|-------|------|-------------|
+| Daemon core | evidence journal, mastery state, repetition queue, daily plan, graph and its integrity, secrets and LLM access, storage, transport, plugin host | draw UI, dictate exercise appearance |
+| Plugin | proposes: generation, sources, exercise types, session modes, statistics, chat | write to the journal and scheduler directly |
+| Client | MobX models, view models, subscriptions to state slices, UI through the design system | store truth, call LLM directly |
+| LLM gateway | calls, budgets, timeouts, retries, cost accounting | know the learning domain |
+| Plugin host | installation, versions, capabilities, lifecycle | isolate a plugin as untrusted code |
 
-Правило границ: **плагин предлагает — ядро записывает**. Любое изменение состояния проходит
-через транзакцию ядра; выключение плагина не оставляет ядро в неконсистентном состоянии.
+Boundary rule: **a plugin proposes, the core records**. Any state change goes through a core
+transaction; disabling a plugin never leaves the core inconsistent.
 
-## 4. Данные и состояние
+## 4. Data and state
 
-- **Журнал — источник истины.** Попытки, фидбек, правки графа и ответы пользователя — append-only
-  события. Всё остальное (освоение, очередь, план, статистика) — производные, пересчитываемые
-  из журнала.
-- **Один писатель — демон.** Клиент отправляет намерение (транзакцию), демон валидирует
-  и фиксирует. Это убирает распределённую консистентность и гонки кешей.
-- **Кеш — не отдельный слой, а производное состояние в памяти демона.** Инвалидация не нужна:
-  после записи производные пересчитываются из изменившегося префикса журнала; при старте —
-  из снапшота плюс хвост журнала.
-- **Снапшоты и компакция** — ускоряют старт и восстановление; журнал остаётся источником истины.
-- **Миграции состояния** — только вперёд, с обязательным снапшотом до миграции; демон не стартует
-  на непонятной версии данных вместо угадывания.
-- **Бэкап** — экспорт снапшота и журнала. Цель: потеря не более последних незабэкапленных
-  транзакций; восстановление — на новой машине из бэкапа. Числа RPO/RTO — уточняются в пилоте.
+- **The journal is the source of truth.** Attempts, feedback, graph edits, and user answers are
+  append-only events. Everything else (mastery, queue, plan, statistics) is derived and recomputable
+  from the journal.
+- **One writer — the daemon.** A client sends an intent (transaction), the daemon validates
+  and records it. This removes distributed consistency and cache races.
+- **The cache is not a separate layer but derived state in daemon memory.** No invalidation needed:
+  after a write, derived state is recomputed from the changed prefix of the journal; on startup —
+  from a snapshot plus the journal tail.
+- **Snapshots and compaction** speed up startup and recovery; the journal remains the source of truth.
+- **State migrations** are forward-only, with a mandatory snapshot before migration; the daemon refuses
+  to start on data it does not understand instead of guessing.
+- **Backup** is an export of snapshot and journal. Target: losing no more than the last unbacked-up
+  transactions; recovery — on a new machine from backup. Exact RPO/RTO numbers are refined in the pilot.
 
-## 5. Синхронизация клиента и демона
+## 5. Client–daemon synchronization
 
-- Клиент подписывается на **срезы** состояния и получает поток изменений; опроса нет.
-- Изменения клиента — транзакции с монотонным локальным идентификатором; демон отвечает
-  подтверждением или отклонением с причиной.
-- Демон ведёт монотонный **sync id**; клиент помнит последний применённый. При пропуске
-  (разрыв, переподключение) клиент сообщает id и получает дельту, а при слишком большом
-  разрыве — снапшот и сброс локального состояния.
-- Оптимистичные изменения клиента откатываются при отклонении транзакции; UI обязан показывать
-  состояние «не подтверждено» и «отклонено».
-- Офлайн-синк в v1 не входит, но модель событий и sync id проектируются так, чтобы его можно
-  было добавить без смены источника истины.
+- A client subscribes to **slices** of state and receives a stream of changes; no polling.
+- Client changes are transactions with a monotonic local id; the daemon responds with
+  an acknowledgement or a rejection with a reason.
+- The daemon maintains a monotonic **sync id**; the client remembers the last applied one. On a gap
+  (disconnect, reconnect) the client reports its id and receives a delta, and on too large
+  a gap — a snapshot and a reset of local state.
+- Optimistic client changes roll back when a transaction is rejected; the UI must show
+  "unconfirmed" and "rejected" states.
+- Offline sync is out of v1, but the event model and sync id are designed so it can be added
+  without changing the source of truth.
 
-## 6. Асинхронная работа и деградация
+## 6. Asynchronous work and degradation
 
-- В синхронном пути сессии — только ядро и локальные данные. Генерация программы, извлечение
-  документов, разбор ответа и обращение к LLM — задачи в очереди шлюза.
-- Очередь задач живёт в демоне, переживает перезапуск (задача либо завершена, либо повторена;
-  побочный эффект записи — идемпотентен по идентификатору транзакции).
-- Бюджет и таймаут у LLM-вызова обязательны; исчерпание бюджета — явная ошибка пользователю,
-  а не молчаливое «нет ответа».
-- **Деградация по шагам:** нет сети/LLM → ручной граф, вопросы и повторения работают, генерация
-  ждёт; плагин упал или выключен → его панели и задачи недоступны, ядро и остальные плагины
-  работают; клиент отключился → сессия продолжается в другом клиенте, прогресс не теряется.
+- The synchronous session path contains only the core and local data. Program generation, document
+  extraction, answer grading, and LLM calls are tasks in the gateway queue.
+- The task queue lives in the daemon and survives restart (a task is either completed or retried;
+  a write side effect is idempotent by transaction id).
+- Every LLM call has a budget and timeout; budget exhaustion is an explicit error to the user,
+  not a silent "no answer".
+- **Stepwise degradation:** no network/LLM → manual graph, questions, and repetitions work, generation
+  waits; a plugin failed or is disabled → its panels and tasks are unavailable, the core and other plugins
+  work; a client disconnects → the session continues in another client, progress is not lost.
 
-## 7. Надёжность и восстановление
+## 7. Reliability and recovery
 
-| Сбой | Что происходит | Восстановление |
-|------|----------------|----------------|
-| Падение демона | незавершённая транзакция не зафиксирована | старт из снапшота и хвоста журнала; клиенты переподключаются с последнего sync id |
-| Разрыв WebSocket | клиент видит устаревшие данные | переподключение и дельта по sync id; при большом разрыве — снапшот |
-| LLM недоступен / ошибка | задачи не падают, а ждут/повторяются в пределах бюджета | петля работает в ручном режиме; пользователь видит причину |
-| Плагин падает при запросе | ошибка локализуется на границе плагина | ядро и другие плагины работают; плагин помечается сбойным |
-| Несовместимая версия клиента | handshake отклоняет или ограничивает возможности | обновление клиента; демон не ломает данные |
-| Потеря диска | теряется локальный store | восстановление из последнего бэкапа; деградация до последнего RPO |
-| Обновление с миграцией | риск порчи данных | снапшот до миграции, миграция только вперёд, откат — возврат к снапшоту и предыдущей версии |
+| Failure | What happens | Recovery |
+|---------|--------------|----------|
+| Daemon crash | an unfinished transaction is not committed | start from snapshot and journal tail; clients reconnect from the last sync id |
+| WebSocket disconnect | the client sees stale data | reconnect and delta by sync id; on a large gap — snapshot |
+| LLM unavailable / error | tasks don't fail, they wait/retry within budget | the loop works in manual mode; the user sees the reason |
+| Plugin throws during a request | the error is contained at the plugin boundary | the core and other plugins work; the plugin is marked failing |
+| Incompatible client version | handshake rejects or restricts capabilities | update the client; the daemon does not corrupt data |
+| Disk loss | local store is lost | restore from the latest backup; degrade to the last RPO |
+| Upgrade with migration | risk of data corruption | snapshot before migration, forward-only migration, rollback = restore snapshot and previous version |
 
-Доступность не выражается «девятками»: это локальное приложение. Здоровье измеряется тем,
-доступна ли петля без сети и не потеряны ли зафиксированные попытки.
+Availability is not expressed in "nines": this is a local app. Health is measured by whether
+the loop is available without network and whether recorded attempts are lost.
 
-## 8. Наблюдаемость
+## 8. Observability
 
-- Структурные логи демона: транзакции и их отклонения, запуск/остановка плагинов, вызовы LLM
-  (длительность, исход, расход), восстановление после перезапуска, миграции.
-- Метрики локальные: размер журнала, время старта, глубина и возраст очереди задач, ошибки LLM,
-  число разрывов и восстановлений по sync id, число отклонённых транзакций.
-- Алерты нужны там, где пользователь ещё может успеть: очередь растёт и не двигается,
-  расход LLM приближается к бюджету, журнал не пишется, синхронизация не восстанавливается
-  дольше разумного порога. Реакция: остановить приём новых задач, показать причину,
-  предложить ручной режим.
-- Трассировка одного цикла «вопрос → ответ → запись → пересчёт фронта» по идентификатору
-  транзакции; этого достаточно для отладки регрессий планировщика.
+- Structured daemon logs: transactions and their rejections, plugin start/stop, LLM calls
+  (duration, outcome, cost), recovery after restart, migrations.
+- Local metrics: journal size, startup time, task queue depth and age, LLM errors,
+  disconnect and sync-id recovery counts, rejected transaction count.
+- Alerts only where the user can still act: the queue grows and stalls,
+  LLM spend approaches the budget, the journal stops writing, sync fails to recover
+  beyond a reasonable threshold. Response: stop accepting new tasks, show the reason,
+  offer manual mode.
+- Traces of one "question → answer → write → frontier recalculation" cycle by transaction id;
+  enough to debug scheduler regressions.
 
-## 9. Обновление и миграция
+## 9. Upgrade and migration
 
-- Демон и клиенты обновляются независимо; протокол версионируется, несовместимые пары
-  отклоняются на handshake с понятным сообщением.
-- Плагины объявляют совместимость с версией контракта и список возможностей; новое обновление
-  с расширением возможностей требует согласия пользователя.
-- Схема состояния демона мигрирует только вперёд; демон проверяет версию данных до старта,
-  отказывается работать на более новой версии, чем знает.
-- Сломанное обновление откатывается к снапшоту до миграции; журнал не переписывается.
+- Daemon and clients upgrade independently; the protocol is versioned, incompatible pairs
+  are rejected at handshake with a clear message.
+- Plugins declare contract version compatibility and a list of capabilities; an update
+  that expands capabilities requires user consent.
+- The daemon state schema migrates forward only; the daemon checks the data version before
+  starting and refuses to work on a newer version than it knows.
+- A broken upgrade rolls back to the pre-migration snapshot; the journal is never rewritten.
 
-## 10. Что сознательно не делаем
+## 10. Deliberately not doing
 
-- Нет реплик, шардирования, распределённого кеша и CDN — один писатель и локальные данные
-  не создают этих узких мест.
-- Нет микросервисов и брокера очередей: очередь задач — часть демона.
-- Нет песочницы плагинов: модель — доверенные плагины с явным согласием.
-- Нет фоновой синхронизации между устройствами и офлайн-режима (только направление протокола).
-- Нет обещаний SLA на LLM-провайдеров; деградация обязательна, гарантия — только на ядро.
+- No replicas, sharding, distributed cache, or CDN — a single writer and local data
+  don't create these bottlenecks.
+- No microservices or message broker: the task queue is part of the daemon.
+- No plugin sandbox: the model is trusted plugins with explicit consent.
+- No background sync across devices or offline mode (protocol direction only).
+- No SLA promises on LLM providers; degradation is mandatory, guarantees apply only to the core.
 
-## 11. Что проверить на пилоте
+## 11. What to verify in the pilot
 
-- Реальный размер записи попытки и объём журнала за месяц сессий.
-- Фактическое число и длительность LLM-вызовов на сессию, поведение при таймаутах и отказах.
-- Восстановление после убийства процесса посреди транзакции и посреди задачи генерации.
-- Восстановление клиента после пропуска дельт и после долгого офлайна (снапшот).
-- Обновление плагина с новыми возможностями: согласие, отказ, выключение.
+- Actual attempt record size and journal volume over a month of sessions.
+- Actual number and duration of LLM calls per session, behavior on timeouts and failures.
+- Recovery after killing the process mid-transaction and mid-generation task.
+- Client recovery after missed deltas and after a long offline period (snapshot).
+- Plugin update with new capabilities: consent, refusal, disable.
