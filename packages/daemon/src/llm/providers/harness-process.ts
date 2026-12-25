@@ -985,6 +985,7 @@ export interface HarnessProbeResult {
 
 export type HarnessCanonicalEvent =
   | { type: 'output'; delta: string; truncated?: boolean }
+  | { type: 'reasoning'; delta: string; truncated?: boolean }
   | {
       type: 'tool_call_started';
       callId: string;

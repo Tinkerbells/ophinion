@@ -49,6 +49,7 @@ const CLAUDE_BASE_ARGS = [
   '--input-format',
   'stream-json',
   '--verbose',
+  '--include-partial-messages',
 ] as const;
 
 const CLAUDE_MINIMUM_MCP_VERSION = '1.0.0';
@@ -87,7 +88,8 @@ function interpretClaudeAuth(result: HarnessRunResult): 'authenticated' | 'unaut
 function claudeCapabilities(config: ClaudeCodeAdapterConfig): ProviderCapabilities {
   return {
     structuredOutput: false,
-    streaming: false,
+    streaming: true,
+    reasoningStream: true,
     vision: false,
     toolCalling: false,
     harnessTools: true,
@@ -228,6 +230,7 @@ export function createClaudeCodeAdapter(config: ClaudeCodeAdapterConfig = {}): H
     let usage: TaskUsage = emptyTaskUsage();
     let explicitError: LlmErrorEnvelope | null = null;
     let generatedCallId = 0;
+    let partialTextSeen = false;
 
     const handlePermissionEvent = async (
       wireName: string,
@@ -275,6 +278,7 @@ export function createClaudeCodeAdapter(config: ClaudeCodeAdapterConfig = {}): H
       for (const block of content) {
         if (!isRecord(block)) continue;
         if (block.type === 'text' && typeof block.text === 'string') {
+          if (partialTextSeen) continue;
           const delta = boundOutputDelta(block.text);
           outputParts.push(delta.delta);
           collector.push({
@@ -303,6 +307,7 @@ export function createClaudeCodeAdapter(config: ClaudeCodeAdapterConfig = {}): H
           });
         }
       }
+      partialTextSeen = false;
     };
 
     const handleUser = (event: JsonObject, control: HarnessStreamControl): void => {
@@ -331,9 +336,49 @@ export function createClaudeCodeAdapter(config: ClaudeCodeAdapterConfig = {}): H
       }
     };
 
+    const handleStreamEvent = (event: JsonObject): void => {
+      const streamEvent = isRecord(event.event) ? event.event : undefined;
+      if (!streamEvent) return;
+      const streamType = firstString(streamEvent, 'type');
+      if (streamType === 'message_start') {
+        partialTextSeen = false;
+        return;
+      }
+      if (streamType !== 'content_block_delta') return;
+      const delta = isRecord(streamEvent.delta) ? streamEvent.delta : undefined;
+      if (!delta) return;
+      if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
+        partialTextSeen = true;
+        const bounded = boundOutputDelta(delta.text);
+        outputParts.push(bounded.delta);
+        collector.push({
+          type: 'output',
+          delta: bounded.delta,
+          ...(bounded.truncated ? { truncated: true } : {}),
+        });
+        return;
+      }
+      if (
+        delta.type === 'thinking_delta' &&
+        typeof delta.thinking === 'string' &&
+        delta.thinking.length > 0
+      ) {
+        const bounded = boundOutputDelta(delta.thinking);
+        collector.push({
+          type: 'reasoning',
+          delta: bounded.delta,
+          ...(bounded.truncated ? { truncated: true } : {}),
+        });
+      }
+    };
+
     // eslint-disable-next-line sonarjs/cognitive-complexity -- stream-json event dispatch
     const onEvent = (event: JsonObject, control: HarnessStreamControl): void | Promise<void> => {
       const type = firstString(event, 'type');
+      if (type === 'stream_event') {
+        handleStreamEvent(event);
+        return;
+      }
       if (type === 'assistant') {
         handleAssistant(event, control);
         return;

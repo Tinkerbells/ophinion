@@ -1,5 +1,5 @@
-import { defineSyncCollection } from '../sync/descriptor.js';
-import type { SyncCollectionDescriptor } from '../sync/descriptor.js';
+import { defineSyncCollection, defineSyncStream } from '../sync/descriptor.js';
+import type { SyncCollectionDescriptor, SyncStreamDescriptor } from '../sync/descriptor.js';
 import type {
   LlmRecoveryStatus,
   LlmSyncArgs,
@@ -7,6 +7,9 @@ import type {
   PermissionSyncMeta,
   ProviderConfigSnapshot,
   RoutingConfig,
+  TaskContentDelta,
+  TaskContentSnapshot,
+  TaskContentSyncArgs,
   ToolGroupState,
   ToolGroupsMeta,
   ToolSourceSnapshot,
@@ -81,6 +84,23 @@ export const LlmRecoveryResource: SyncCollectionDescriptor<
   itemId: () => 'status',
 });
 
+export const LlmTaskContentResource: SyncStreamDescriptor<
+  'llm.taskContent',
+  TaskContentSyncArgs,
+  TaskContentSnapshot,
+  TaskContentDelta,
+  TaskContentDelta
+> = defineSyncStream<
+  'llm.taskContent',
+  TaskContentSyncArgs,
+  TaskContentSnapshot,
+  TaskContentDelta,
+  TaskContentDelta
+>({
+  prefix: 'llm.taskContent',
+  key: ({ taskId }) => taskId,
+});
+
 export const llmSyncResources = {
   providers: LlmProvidersResource,
   toolSources: LlmToolSourcesResource,
@@ -88,4 +108,5 @@ export const llmSyncResources = {
   permissions: LlmPermissionsResource,
   routing: LlmRoutingResource,
   recovery: LlmRecoveryResource,
+  taskContent: LlmTaskContentResource,
 } as const;

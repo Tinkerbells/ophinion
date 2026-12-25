@@ -576,12 +576,23 @@ describe('harness adapter contract', () => {
       'pi',
       'acp',
     ]);
+    const expected = {
+      'claude-code': { streaming: true, reasoningStream: true },
+      codex: { streaming: false, reasoningStream: false },
+      omp: { streaming: true, reasoningStream: false },
+      pi: { streaming: true, reasoningStream: true },
+      acp: { streaming: true, reasoningStream: true },
+    } as const;
     for (const adapter of adapters) {
       const capabilities = adapter.capabilities();
       expect(capabilities.harnessTools).toBe(true);
       expect(capabilities.permissionTiers).toEqual(['no_tools', 'workspace']);
       expect(capabilities.toolCategories).toContain('mcp');
       expect(capabilities.usageReporting).toBe(true);
+      const expectation = expected[adapter.type as keyof typeof expected];
+      expect(capabilities.streaming).toBe(expectation.streaming);
+      if (expectation.reasoningStream) expect(capabilities.reasoningStream).toBe(true);
+      else expect(capabilities).not.toHaveProperty('reasoningStream');
     }
   });
 });

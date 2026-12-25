@@ -188,9 +188,11 @@ function resolveOmpMode(config: OmpAdapterConfig): OmpMode {
 }
 
 function ompCapabilities(config: OmpAdapterConfig): ProviderCapabilities {
+  // Both the JSONL no_tools path and workspace rpc/headless paths emit text deltas; hidden
+  // thinking blocks stay hidden in both paths, so no reasoningStream capability is advertised.
   return {
     structuredOutput: false,
-    streaming: false,
+    streaming: true,
     vision: false,
     toolCalling: false,
     harnessTools: true,
@@ -716,19 +718,47 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
       });
     }
 
+    let currentAssistantHadTextDelta = false;
+    const pushOutputText = (text: string): void => {
+      if (text.length === 0) return;
+      const delta = boundOutputDelta(text);
+      outputParts.push(delta.delta);
+      collector.push({
+        type: 'output',
+        delta: delta.delta,
+        ...(delta.truncated ? { truncated: true } : {}),
+      });
+    };
     const onEvent = (event: JsonObject, control: HarnessStreamControl): void | Promise<void> => {
       const type = firstString(event, 'type') ?? '';
       if (type === 'output' || type === 'text_delta' || type === 'assistant_delta') {
-        const text = firstString(event, 'text', 'delta') ?? '';
+        pushOutputText(firstString(event, 'text', 'delta') ?? '');
+        return;
+      }
+      if (type === 'message_start') {
+        const message = isRecord(event.message) ? event.message : undefined;
+        if (message?.role === 'assistant') currentAssistantHadTextDelta = false;
+        return;
+      }
+      if (type === 'message_update') {
+        // Only displayable text deltas are exposed; thinking_delta stays hidden.
+        const stream = isRecord(event.assistantMessageEvent)
+          ? event.assistantMessageEvent
+          : undefined;
+        if (stream?.type !== 'text_delta') return;
+        const text = firstString(stream, 'delta') ?? '';
         if (text.length > 0) {
-          const delta = boundOutputDelta(text);
-          outputParts.push(delta.delta);
-          collector.push({
-            type: 'output',
-            delta: delta.delta,
-            ...(delta.truncated ? { truncated: true } : {}),
-          });
+          currentAssistantHadTextDelta = true;
+          pushOutputText(text);
         }
+        return;
+      }
+      if (type === 'message_end') {
+        const message = isRecord(event.message) ? event.message : undefined;
+        if (message?.role !== 'assistant') return;
+        const text = extractAssistantText(message);
+        if (text.length > 0 && !currentAssistantHadTextDelta) pushOutputText(text);
+        currentAssistantHadTextDelta = false;
         return;
       }
       if (type === 'tool_call_started' || type === 'tool_start') {

@@ -2,7 +2,13 @@
 // startup, so it must never import zod or any other runtime module. Wire schemas live in
 // ./schemas.ts; error helpers live in ./errors.ts.
 
-import type { SyncCollectionDelta, SyncCollectionSnapshot } from '../sync/descriptor.js';
+import type {
+  SyncCollectionDelta,
+  SyncCollectionSnapshot,
+  SyncRequest,
+  SyncResponsePayload,
+  SyncUpdatePayload,
+} from '../sync/descriptor.js';
 
 export const LLM_ID_MAX_LENGTH = 128;
 export const LLM_LABEL_MAX_LENGTH = 128;
@@ -92,6 +98,9 @@ export const TASK_STATUSES = [
   'cancelled',
 ] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export const TASK_CONTENT_KINDS = ['text', 'reasoning'] as const;
+export type TaskContentKind = (typeof TASK_CONTENT_KINDS)[number];
 
 export const MCP_TRANSPORTS = ['stdio', 'http'] as const;
 export type McpTransport = (typeof MCP_TRANSPORTS)[number];
@@ -194,6 +203,8 @@ export interface ProviderConsents {
 export interface ProviderCapabilities {
   structuredOutput: boolean;
   streaming: boolean;
+  /** True when the provider stream carries displayable reasoning; absent or false means none. */
+  reasoningStream?: boolean;
   vision: boolean;
   toolCalling: boolean;
   harnessTools: boolean;
@@ -542,6 +553,34 @@ export interface TaskCancelResponse {
   cancelled: boolean;
 }
 
+/** Ephemeral snapshot of a task's live assistant content and displayable reasoning. */
+export interface TaskContentSnapshot {
+  attempt: number;
+  segment: number;
+  seq: number;
+  text: string;
+  reasoning: string;
+  status: TaskStatus;
+  truncated: boolean;
+}
+
+/** One ordered increment of assistant text or displayable reasoning. */
+export interface TaskContentDelta {
+  attempt: number;
+  segment: number;
+  seq: number;
+  kind: TaskContentKind;
+  delta: string;
+}
+
+export interface TaskContentSyncArgs {
+  taskId: string;
+}
+
+export type TaskContentSyncRequest = SyncRequest<TaskContentSyncArgs>;
+export type TaskContentSyncResponse = SyncResponsePayload<TaskContentSnapshot, TaskContentDelta>;
+export type TaskContentSyncUpdate = SyncUpdatePayload<TaskContentDelta>;
+
 export interface Route {
   configId: string;
   model?: string;
@@ -800,6 +839,8 @@ export type LlmRoutingSnapshot = SyncCollectionSnapshot<RoutingConfig>;
 export type LlmRoutingDelta = SyncCollectionDelta<RoutingConfig>;
 export type LlmRecoverySnapshot = SyncCollectionSnapshot<LlmRecoveryStatus>;
 export type LlmRecoveryDelta = SyncCollectionDelta<LlmRecoveryStatus>;
+export type LlmTaskContentSnapshot = TaskContentSnapshot;
+export type LlmTaskContentDelta = TaskContentDelta;
 
 // ---------------------------------------------------------------------------
 // Errors

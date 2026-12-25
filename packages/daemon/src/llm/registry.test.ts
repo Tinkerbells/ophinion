@@ -588,6 +588,19 @@ describe('Provider capability derivation', () => {
     expect(disabledTools.webTools).toBe(false);
     expect(disabledTools.toolCategories).toEqual([]);
     expect(disabledTools.structuredOutput).toBe(true);
+
+    const reasoning = deriveProviderCapabilities({
+      ...base,
+      streaming: true,
+      reasoningStream: true,
+    });
+    expect(reasoning.reasoningStream).toBe(true);
+    expect(
+      deriveProviderCapabilities({ ...base, streaming: true, reasoningStream: false }),
+    ).not.toHaveProperty('reasoningStream');
+    expect(
+      deriveProviderCapabilities({ ...base, streaming: false, reasoningStream: true }),
+    ).not.toHaveProperty('reasoningStream');
   });
 
   test('registry capabilities use adapter output, cached catalog and config policy', async () => {

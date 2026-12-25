@@ -4,6 +4,7 @@ import { createOpenAiCompatibleAdapter } from './openai-compatible.js';
 import { createAnthropicAdapter } from './anthropic.js';
 import { createOllamaAdapter } from './ollama.js';
 import {
+  buildModelApiCapabilities,
   buildUsage,
   httpError,
   iterateNdjson,
@@ -12,12 +13,14 @@ import {
   parseToolArgumentsValue,
   providerError,
   readResponseText,
+  readReasoningStreamSetting,
   redactSecrets,
   sanitizeDiagnostic,
   type FetchInit,
   type FetchLike,
   type FetchResponseLike,
   type ProviderAdapter,
+  type ProviderEvent,
   type ProviderRequest,
   type ProviderRuntimeDeps,
 } from './types.js';
@@ -31,6 +34,7 @@ interface AdapterSpec {
   baseUrl: string;
   catalogBody: unknown;
   chatBody(inputTokens: number, outputTokens: number): unknown;
+  reasoningStream: boolean;
 }
 
 const SPECS: AdapterSpec[] = [
@@ -40,6 +44,7 @@ const SPECS: AdapterSpec[] = [
     makeAdapter: createOpenAiCompatibleAdapter,
     baseUrl: 'https://openai.contract/v1',
     catalogBody: { data: [{ id: 'contract-model' }] },
+    reasoningStream: false,
     chatBody: (input, output) => ({
       choices: [
         {
@@ -57,6 +62,7 @@ const SPECS: AdapterSpec[] = [
     makeAdapter: createAnthropicAdapter,
     baseUrl: 'https://anthropic.contract',
     catalogBody: { data: [{ id: 'contract-model' }] },
+    reasoningStream: true,
     chatBody: (input, output) => ({
       content: [{ type: 'text', text: '{"ok":true}' }],
       stop_reason: 'end_turn',
@@ -69,6 +75,7 @@ const SPECS: AdapterSpec[] = [
     makeAdapter: createOllamaAdapter,
     baseUrl: 'https://ollama.contract',
     catalogBody: { models: [{ name: 'contract-model' }] },
+    reasoningStream: true,
     chatBody: (input, output) => ({
       message: { role: 'assistant', content: '{"ok":true}' },
       done: true,
@@ -164,6 +171,7 @@ describe.each(SPECS)('$name adapter contract', (spec) => {
     expect(capabilities).toEqual({
       structuredOutput: true,
       streaming: true,
+      ...(spec.reasoningStream ? { reasoningStream: true } : {}),
       vision: true,
       toolCalling: true,
       harnessTools: false,
@@ -478,5 +486,51 @@ describe('provider adapter helpers', () => {
     for (const value of Object.values(error.envelope.details ?? {})) {
       if (typeof value === 'string') expect(value.length).toBeLessThanOrEqual(256);
     }
+  });
+});
+
+describe('provider reasoning stream contract', () => {
+  it('keeps reasoning capability optional and honors the boolean setting override', () => {
+    const base = {
+      toolCalling: true,
+      structuredOutput: true,
+      vision: false,
+      streaming: true,
+      usageReporting: true,
+      costReporting: false,
+      modelDiscovery: true,
+    };
+    expect(buildModelApiCapabilities(base)).not.toHaveProperty('reasoningStream');
+    expect(buildModelApiCapabilities({ ...base, reasoningStream: false })).not.toHaveProperty(
+      'reasoningStream',
+    );
+    expect(buildModelApiCapabilities({ ...base, reasoningStream: true }).reasoningStream).toBe(
+      true,
+    );
+    expect(
+      buildModelApiCapabilities({ ...base, streaming: false, reasoningStream: true }),
+    ).not.toHaveProperty('reasoningStream');
+
+    const config: ProviderConfig = {
+      id: 'reasoning-provider',
+      type: 'test-provider',
+      label: 'Reasoning Provider',
+      enabled: true,
+      settings: {},
+      tools: { enabled: false, disabledTools: [] },
+    };
+    expect(readReasoningStreamSetting(config)).toBe(false);
+    expect(
+      readReasoningStreamSetting({
+        ...config,
+        settings: { supportsReasoningStream: true },
+      }),
+    ).toBe(true);
+    expect(
+      readReasoningStreamSetting({ ...config, settings: { supportsReasoningStream: false } }, true),
+    ).toBe(false);
+
+    const event: ProviderEvent = { type: 'reasoning_delta', text: 'thinking' };
+    expect(event).toEqual({ type: 'reasoning_delta', text: 'thinking' });
   });
 });

@@ -41,6 +41,7 @@ import {
   readJsonBody,
   readModelCapabilityDefaults,
   readPricing,
+  readReasoningStreamSetting,
   readSecret,
   readStreamingSetting,
   readStringSetting,
@@ -82,6 +83,7 @@ interface PreparedRequest {
   pricing: ModelPricing | undefined;
   defaults: ModelCapabilityDefaults;
   streaming: boolean;
+  reasoningStream: boolean;
   structuredMode: StructuredOutputMode;
 }
 
@@ -109,13 +111,16 @@ async function prepare(
   setHeader(headers, 'Content-Type', 'application/json');
   const apiKey = await readSecret(deps, config, SECRET_FIELD);
   if (apiKey !== undefined) setHeader(headers, 'Authorization', `Bearer ${apiKey}`);
+  const streaming = readStreamingSetting(config);
   return {
     headers,
     secrets: sanitizeSecrets([apiKey]),
     baseUrl,
     pricing: readPricing(config),
     defaults: readModelCapabilityDefaults(config, CAPABILITY_DEFAULTS),
-    streaming: readStreamingSetting(config),
+    streaming,
+    // Reasoning fields are provider-specific extensions, so displayable reasoning is opt-in.
+    reasoningStream: streaming && readReasoningStreamSetting(config, false),
     structuredMode: readStructuredOutputMode(config),
   };
 }
@@ -380,6 +385,7 @@ function parseStreamingDelta(
 
 interface OpenAiStreamState {
   text: string;
+  reasoningEnabled: boolean;
   toolAccumulators: Map<number, ToolCallAccumulator>;
   usageState: { usage?: Record<string, unknown>; reportedCost?: unknown };
   finishReason?: ProviderResponse['finishReason'];
@@ -447,6 +453,16 @@ function applyToolCallDelta(
   });
 }
 
+function reasoningDeltaText(deltaRecord: Record<string, unknown>, providerLabel: string): string {
+  for (const key of ['reasoning_content', 'reasoning'] as const) {
+    const raw = deltaRecord[key];
+    if (raw === undefined || raw === null) continue;
+    const text = messageContentToText(raw, providerLabel);
+    if (text.length > 0) return text;
+  }
+  return '';
+}
+
 function applyStreamChoice(
   choice: Record<string, unknown>,
   state: OpenAiStreamState,
@@ -459,6 +475,10 @@ function applyStreamChoice(
   const delta = choice.delta;
   if (delta === undefined || delta === null) return;
   const deltaRecord = requireObject(delta, providerLabel, 'stream delta');
+  if (state.reasoningEnabled) {
+    const reasoning = reasoningDeltaText(deltaRecord, providerLabel);
+    if (reasoning.length > 0) emit({ type: 'reasoning_delta', text: reasoning });
+  }
   if (deltaRecord.content !== undefined && deltaRecord.content !== null) {
     const piece = messageContentToText(deltaRecord.content, providerLabel);
     if (piece.length > 0) {
@@ -515,6 +535,7 @@ async function consumeStream(
 ): Promise<ProviderResponse> {
   const state: OpenAiStreamState = {
     text: '',
+    reasoningEnabled: prepared.reasoningStream,
     toolAccumulators: new Map(),
     usageState: {},
     lastIndex: 0,
@@ -701,11 +722,13 @@ export function createOpenAiCompatibleAdapter(deps: ProviderRuntimeDeps): Provid
 
     capabilities(config: ProviderConfig): ProviderCapabilities {
       const defaults = readModelCapabilityDefaults(config, CAPABILITY_DEFAULTS);
+      const streaming = readStreamingSetting(config);
       return buildModelApiCapabilities({
         toolCalling: defaults.supportsTools,
         structuredOutput: defaults.supportsStructuredOutput,
         vision: defaults.supportsVision,
-        streaming: readStreamingSetting(config),
+        streaming,
+        reasoningStream: streaming && readReasoningStreamSetting(config, false),
         usageReporting: true,
         costReporting: readPricing(config) !== undefined,
         modelDiscovery: true,

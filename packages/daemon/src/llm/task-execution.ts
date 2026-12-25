@@ -12,6 +12,7 @@ import {
   type TaskRecord,
   type TaskUsage,
   type ToolCallSummary,
+  type TaskContentKind,
   type ToolCategory,
   type ToolCallsSummary,
   type ToolGrants,
@@ -72,6 +73,24 @@ export interface ProviderUsageDelta {
   usage: TaskUsage;
 }
 
+export interface TaskContentSegmentEvent {
+  type: 'segment_start';
+  taskId: string;
+  attempt: number;
+  segment: number;
+}
+
+export interface TaskContentDeltaEvent {
+  type: 'delta';
+  taskId: string;
+  attempt: number;
+  segment: number;
+  kind: TaskContentKind;
+  delta: string;
+}
+
+export type TaskContentEvent = TaskContentSegmentEvent | TaskContentDeltaEvent;
+
 export interface TaskExecutionOptions {
   record: TaskRecord;
   routeKey: string;
@@ -86,6 +105,9 @@ export interface TaskExecutionOptions {
   settleUsage: (delta: ProviderUsageDelta) => Promise<void>;
   /** Persists the cumulative task usage alongside incremental settlement. */
   persistUsage?: (usage: TaskRecord['usage']) => Promise<void>;
+  /** Observes ephemeral live assistant content tagged with attempt and provider-call segment. */
+  observeContent?: (event: TaskContentEvent) => void;
+  redact?: (text: string) => string;
 }
 
 export interface TaskExecutionFinalizeOptions {
@@ -201,9 +223,12 @@ export class TaskExecution implements GatewayActiveState {
   private readonly admitPeriod: () => Promise<void>;
   private readonly settleUsage: (delta: ProviderUsageDelta) => Promise<void>;
   private readonly persistUsage: ((usage: TaskRecord['usage']) => Promise<void>) | undefined;
+  private readonly observeContent: ((event: TaskContentEvent) => void) | undefined;
+  private readonly redact: (text: string) => string;
   private parentCleanup: (() => void) | null = null;
   private abortCleanup: (() => void) | null = null;
   private providerCallSequence = 0;
+  private contentSegment = 0;
 
   constructor(options: TaskExecutionOptions) {
     this.record = options.record;
@@ -218,6 +243,8 @@ export class TaskExecution implements GatewayActiveState {
     this.admitPeriod = options.admitPeriod;
     this.settleUsage = options.settleUsage;
     this.persistUsage = options.persistUsage;
+    this.observeContent = options.observeContent;
+    this.redact = options.redact ?? ((text) => text);
     this.signal = this.controller.signal;
     this.toolCalls = cloneToolSummary(options.record.toolCalls);
     this.permissionSummary = { ...options.record.permissionSummary };
@@ -408,7 +435,38 @@ export class TaskExecution implements GatewayActiveState {
     const afterAdmissionDeadline = tracker.checkDeadline();
     if (afterAdmissionDeadline) throw gatewayErrorFromEnvelope(afterAdmissionDeadline);
     this.providerCallSequence += 1;
+    this.contentSegment = this.providerCallSequence;
+    this.emitContentEvent({
+      type: 'segment_start',
+      taskId: this.taskId,
+      attempt: this.record.attempts,
+      segment: this.contentSegment,
+    });
     return `${phase}-${this.providerCallSequence}`;
+  }
+
+  /** Emits one redacted live content delta for the active provider-call segment. */
+  emitContentDelta(kind: TaskContentKind, delta: string): void {
+    if (delta.length === 0 || this.contentSegment === 0 || this.signal.aborted) return;
+    const redacted = this.redact(delta);
+    if (redacted.length === 0) return;
+    this.emitContentEvent({
+      type: 'delta',
+      taskId: this.taskId,
+      attempt: this.record.attempts,
+      segment: this.contentSegment,
+      kind,
+      delta: redacted,
+    });
+  }
+
+  private emitContentEvent(event: TaskContentEvent): void {
+    if (!this.observeContent) return;
+    try {
+      this.observeContent(event);
+    } catch (error) {
+      this.logger.error('llm.task.content_observer', error, { taskId: this.taskId });
+    }
   }
 
   async recordProviderUsage(

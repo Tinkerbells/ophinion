@@ -149,6 +149,7 @@ describe('claude-code adapter', () => {
         '--input-format',
         'stream-json',
         '--verbose',
+        '--include-partial-messages',
         '--model',
         'sonnet',
         '--permission-mode',
@@ -191,6 +192,87 @@ describe('claude-code adapter', () => {
       HarnessInvocationError,
     );
     expect(adapter.capabilities().permissionTiers).toContain('host');
+  });
+
+  test('advertises partial text and displayable reasoning capabilities', () => {
+    const capabilities = createClaudeCodeAdapter().capabilities();
+    expect(capabilities.streaming).toBe(true);
+    expect(capabilities.reasoningStream).toBe(true);
+  });
+
+  test('streams partial text and thinking deltas without duplicating completed assistant text', async () => {
+    const workdir = await mkdtemp(join(tmpdir(), 'ophinion-claude-partial-'));
+    try {
+      const port = new FakePort();
+      const live: HarnessCanonicalEvent[] = [];
+      port.onSpawn = (record) => {
+        queueMicrotask(() => {
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: { type: 'message_start', message: { role: 'assistant', content: [] } },
+          });
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'thinking_delta', thinking: 'weigh ' },
+            },
+          });
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              index: 1,
+              delta: { type: 'text_delta', text: 'Hel' },
+            },
+          });
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              index: 1,
+              delta: { type: 'text_delta', text: 'lo' },
+            },
+          });
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'thinking_delta', thinking: 'more' },
+            },
+          });
+          emitLine(record.child, {
+            type: 'assistant',
+            message: { content: [{ type: 'text', text: 'Hello' }] },
+          });
+          emitLine(record.child, { type: 'result', result: 'Hello' });
+          record.child.exit(0, null);
+        });
+      };
+      const result = await createClaudeCodeAdapter().run(
+        { ...fileFreeTask, cwd: workdir },
+        { port, onCanonicalEvent: (event) => live.push(event) },
+      );
+      expect(result.ok).toBe(true);
+      expect(result.final?.text).toBe('Hello');
+      expect(
+        live
+          .filter((event) => event.type === 'output' || event.type === 'reasoning')
+          .map((event) => [
+            event.type,
+            event.type === 'output' || event.type === 'reasoning' ? event.delta : '',
+          ]),
+      ).toEqual([
+        ['reasoning', 'weigh '],
+        ['output', 'Hel'],
+        ['output', 'lo'],
+        ['reasoning', 'more'],
+      ]);
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
   });
 
   test('probes version, auth state, missing executable and feature-gates capabilities', async () => {

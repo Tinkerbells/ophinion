@@ -13,7 +13,8 @@ import type {
   TaskUsage,
   ToolPolicy,
 } from '@ophinion/protocol/llm';
-import { LlmGateway, type LlmGatewayOptions } from './gateway.js';
+import { LlmGateway, type LlmGatewayOptions, type TaskContentEvent } from './gateway.js';
+import type { TaskContentDeltaEvent, TaskContentSegmentEvent } from './task-execution.js';
 import { GrantStore } from './grants.js';
 import { PermissionEngine } from './permissions.js';
 import { ProviderRegistry } from './registry.js';
@@ -23,7 +24,12 @@ import { createLlmSyncProjections } from './sync-projection.js';
 import { SyncSequencer } from '../sync/index.js';
 import { WorkspaceManager } from './workspace.js';
 import { providerError } from './providers/types.js';
-import type { ProviderClient, ProviderRequest, ProviderResponse } from './providers/types.js';
+import type {
+  GenerateOptions,
+  ProviderClient,
+  ProviderRequest,
+  ProviderResponse,
+} from './providers/types.js';
 import type {
   HarnessChild,
   HarnessReadable,
@@ -176,21 +182,29 @@ function coreTool(name: string, execute: ToolRegistration['execute']): ToolRegis
 }
 
 interface FakeProviderSetup {
-  handler: (request: ProviderRequest, attempt: number) => Promise<ProviderResponse>;
+  handler: (
+    request: ProviderRequest,
+    attempt: number,
+    options: GenerateOptions | undefined,
+  ) => Promise<ProviderResponse>;
   requests: ProviderRequest[];
   client: ProviderClient;
 }
 
 function makeClient(
-  handler: (request: ProviderRequest, attempt: number) => Promise<ProviderResponse>,
+  handler: (
+    request: ProviderRequest,
+    attempt: number,
+    options: GenerateOptions | undefined,
+  ) => Promise<ProviderResponse>,
 ): FakeProviderSetup {
   const requests: ProviderRequest[] = [];
   let attempts = 0;
   const client: ProviderClient = {
-    async generate(request) {
+    async generate(request, options) {
       attempts += 1;
       requests.push(request);
-      return handler(request, attempts);
+      return handler(request, attempts, options);
     },
   };
   return { handler, requests, client };
@@ -1554,12 +1568,13 @@ async function setupHarnessEnvironment(
       : (grants: GrantStore) => void;
     maxToolCalls?: number;
     models?: { id: string }[];
+    capabilities?: ProviderCapabilities;
     extraGateway?: Partial<LlmGatewayOptions>;
   } = {},
 ): Promise<TestEnvironment> {
   const env = await setupEnvironment({
     providerType: 'claude-code',
-    capabilities: HARNESS_CAPS,
+    capabilities: options.capabilities ?? HARNESS_CAPS,
     models: options.models ?? [{ id: 'claude-model' }],
     routing: {
       defaultRoute: {
@@ -1746,6 +1761,446 @@ describe('LlmGateway harness loop observation', () => {
       expect(cancelPort2.kills.some((kill) => kill.signal === 'SIGTERM')).toBe(true);
     } finally {
       await cancelEnv.cleanup();
+    }
+  });
+});
+
+function contentDeltas(events: readonly TaskContentEvent[]): TaskContentDeltaEvent[] {
+  return events.filter((event): event is TaskContentDeltaEvent => event.type === 'delta');
+}
+
+function contentSegments(events: readonly TaskContentEvent[]): TaskContentSegmentEvent[] {
+  return events.filter((event): event is TaskContentSegmentEvent => event.type === 'segment_start');
+}
+
+describe('LlmGateway streaming content observation', () => {
+  test('streams text and displayable reasoning with segment identity and redaction', async () => {
+    const secret = 'stream-secret-token';
+    const seen: TaskContentEvent[] = [];
+    const provider = makeClient(async (request, _attempt, options) => {
+      expect(request.stream).toBe(true);
+      expect(typeof options?.onEvent).toBe('function');
+      options?.onEvent?.({ type: 'reasoning_delta', text: `plan ${secret}` });
+      options?.onEvent?.({ type: 'output_delta', text: 'Hel' });
+      options?.onEvent?.({ type: 'output_delta', text: 'lo' });
+      return response('Hello');
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true, reasoningStream: true },
+      gatewayExtras: {
+        onTaskContent: (event) => seen.push(event),
+        redactionSecrets: [secret],
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('Hello');
+      const deltas = contentDeltas(seen);
+      expect(deltas.map((delta) => [delta.kind, delta.delta])).toEqual([
+        ['reasoning', 'plan [redacted]'],
+        ['text', 'Hel'],
+        ['text', 'lo'],
+      ]);
+      expect(deltas.every((delta) => delta.attempt === 1 && delta.segment === 1)).toBe(true);
+      expect(contentSegments(seen)).toEqual([
+        { type: 'segment_start', taskId: submitted.taskId, attempt: 1, segment: 1 },
+      ]);
+      expect(
+        deltas
+          .filter((delta) => delta.kind === 'text')
+          .map((delta) => delta.delta)
+          .join(''),
+      ).toBe(record.result?.text);
+      expect(JSON.stringify(record)).not.toContain(secret);
+      expect(JSON.stringify(env.logs)).not.toContain(secret);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('starts a new segment for each tool-loop continuation', async () => {
+    const seen: TaskContentEvent[] = [];
+    const provider = makeClient(async (request, attempt, options) => {
+      expect(request.stream).toBe(true);
+      if (attempt === 1) {
+        options?.onEvent?.({ type: 'output_delta', text: 'draft ' });
+        return response('', {
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'c1', name: 'core_echo', arguments: { text: 'x' } }],
+        });
+      }
+      options?.onEvent?.({ type: 'output_delta', text: 'final' });
+      return response('final');
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true },
+      gatewayExtras: { onTaskContent: (event) => seen.push(event) },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('final');
+      expect(contentSegments(seen).map((segment) => segment.segment)).toEqual([1, 2]);
+      const deltas = contentDeltas(seen);
+      expect(deltas.map((delta) => [delta.segment, delta.delta])).toEqual([
+        [1, 'draft '],
+        [2, 'final'],
+      ]);
+      const finalSegmentText = deltas
+        .filter((delta) => delta.segment === 2 && delta.kind === 'text')
+        .map((delta) => delta.delta)
+        .join('');
+      expect(finalSegmentText).toBe(record.result?.text);
+      expect(provider.requests).toHaveLength(2);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('starts a new segment for structured-output repair', async () => {
+    const schema: JsonSchema = {
+      type: 'object',
+      properties: { answer: { type: 'string' } },
+      required: ['answer'],
+      additionalProperties: false,
+    };
+    const seen: TaskContentEvent[] = [];
+    const provider = makeClient(async (request, attempt, options) => {
+      expect(request.stream).toBe(true);
+      if (attempt === 1) {
+        options?.onEvent?.({ type: 'output_delta', text: '{"answer":1}' });
+        return response('{"answer":1}');
+      }
+      options?.onEvent?.({ type: 'output_delta', text: '{"answer":"fixed"}' });
+      return response('{"answer":"fixed"}');
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true },
+      gatewayExtras: { onTaskContent: (event) => seen.push(event) },
+    });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ responseSchema: schema }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.structured).toEqual({ answer: 'fixed' });
+      expect(record.result?.text).toBe('{"answer":"fixed"}');
+      expect(contentSegments(seen).map((segment) => segment.segment)).toEqual([1, 2]);
+      const deltas = contentDeltas(seen);
+      expect(deltas.map((delta) => [delta.segment, delta.delta])).toEqual([
+        [1, '{"answer":1}'],
+        [2, '{"answer":"fixed"}'],
+      ]);
+      expect(
+        deltas
+          .filter((delta) => delta.segment === 2 && delta.kind === 'text')
+          .map((delta) => delta.delta)
+          .join(''),
+      ).toBe(record.result?.text);
+      expect(provider.requests).toHaveLength(2);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('starts a new segment for fallback and retry attempts', async () => {
+    const fallbackSeen: TaskContentEvent[] = [];
+    const primary = makeClient(async (_request, _attempt, options) => {
+      options?.onEvent?.({ type: 'output_delta', text: 'bad ' });
+      throw providerError('llm_unavailable', 'down', { retryable: true });
+    });
+    const fallback = makeClient(async (request, _attempt, options) => {
+      expect(request.model).toBe('model-b');
+      options?.onEvent?.({ type: 'output_delta', text: 'good' });
+      return response('good');
+    });
+    const fallbackEnv = await setupEnvironment({
+      client: primary.client,
+      capabilities: { ...CAPS, streaming: true },
+      extraProviders: [
+        {
+          id: 'p2',
+          type: 'test-fallback',
+          models: [{ id: 'model-b' }],
+          capabilities: { ...CAPS, streaming: true },
+        },
+      ],
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true }),
+          fallback: [{ configId: 'p2', model: 'model-b' }],
+        },
+        purposes: {},
+      },
+      clients: { p2: fallback.client },
+      retry: { maxAttempts: 1, initialBackoffMs: 100, jitterRatio: 0 },
+      gatewayExtras: { onTaskContent: (event) => fallbackSeen.push(event) },
+    });
+    try {
+      const submitted = await fallbackEnv.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => fallbackEnv.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await fallbackEnv.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('good');
+      expect(contentSegments(fallbackSeen).map((segment) => segment.segment)).toEqual([1, 2]);
+      expect(
+        contentDeltas(fallbackSeen).map((delta) => [delta.attempt, delta.segment, delta.delta]),
+      ).toEqual([
+        [1, 1, 'bad '],
+        [1, 2, 'good'],
+      ]);
+    } finally {
+      await fallbackEnv.cleanup();
+    }
+
+    const retrySeen: TaskContentEvent[] = [];
+    const retryProvider = makeClient(async (_request, attempt, options) => {
+      if (attempt === 1) {
+        options?.onEvent?.({ type: 'output_delta', text: 'first ' });
+        throw providerError('llm_unavailable', 'down', { retryable: true });
+      }
+      options?.onEvent?.({ type: 'output_delta', text: 'second' });
+      return response('second');
+    });
+    const retryEnv = await setupEnvironment({
+      client: retryProvider.client,
+      capabilities: { ...CAPS, streaming: true },
+      retry: { maxAttempts: 2, initialBackoffMs: 100, jitterRatio: 0 },
+      gatewayExtras: { onTaskContent: (event) => retrySeen.push(event) },
+    });
+    try {
+      const submitted = await retryEnv.gateway.submitTask('caller', submitRequest());
+      await waitFor(
+        () =>
+          retryEnv.gateway.queue.stats.retryTimers === 1 &&
+          retryEnv.taskStore.get(submitted.taskId)?.error?.code === 'llm_unavailable',
+        'retry backoff',
+      );
+      retryEnv.clock.now += 100;
+      expect(retryEnv.scheduler.runMin()).toBe(100);
+      await waitFor(() => retryEnv.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await retryEnv.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('second');
+      expect(record.attempts).toBe(2);
+      expect(
+        contentSegments(retrySeen).map((segment) => [segment.attempt, segment.segment]),
+      ).toEqual([
+        [1, 1],
+        [2, 1],
+      ]);
+      expect(
+        contentDeltas(retrySeen).map((delta) => [delta.attempt, delta.segment, delta.delta]),
+      ).toEqual([
+        [1, 1, 'first '],
+        [2, 1, 'second'],
+      ]);
+    } finally {
+      await retryEnv.cleanup();
+    }
+  });
+
+  test('reconciles empty terminal tool-loop turn with the final segment', async () => {
+    const seen: TaskContentEvent[] = [];
+    const provider = makeClient(async (request, attempt, options) => {
+      expect(request.stream).toBe(true);
+      if (attempt === 1) {
+        options?.onEvent?.({ type: 'output_delta', text: 'draft ' });
+        return response('draft ', {
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'c1', name: 'core_echo', arguments: { text: 'x' } }],
+        });
+      }
+      return response('');
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true },
+      gatewayExtras: { onTaskContent: (event) => seen.push(event) },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(contentSegments(seen).map((segment) => segment.segment)).toEqual([1, 2]);
+      const finalSegmentText = contentDeltas(seen)
+        .filter((delta) => delta.segment === 2 && delta.kind === 'text')
+        .map((delta) => delta.delta)
+        .join('');
+      expect(finalSegmentText).toBe('');
+      expect(record.result?.text).toBe(finalSegmentText);
+      expect(provider.requests).toHaveLength(2);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('keeps non-streaming providers final-only', async () => {
+    const seen: TaskContentEvent[] = [];
+    const provider = makeClient(async (request, _attempt, options) => {
+      expect(request.stream).toBeUndefined();
+      expect(options?.onEvent).toBeUndefined();
+      return response('plain');
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      gatewayExtras: { onTaskContent: (event) => seen.push(event) },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('plain');
+      expect(contentDeltas(seen)).toEqual([]);
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+describe('LlmGateway harness streaming observation', () => {
+  test('forwards live harness output and reasoning before completion', async () => {
+    const seen: TaskContentEvent[] = [];
+    const port = new FakePort();
+    let liveDeltasBeforeResult = 0;
+    port.onSpawn = (record) => {
+      queueMicrotask(() => {
+        emitLine(record.child, {
+          type: 'stream_event',
+          event: {
+            type: 'content_block_delta',
+            delta: { type: 'thinking_delta', thinking: 'plan ' },
+          },
+        });
+        emitLine(record.child, {
+          type: 'stream_event',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hi' } },
+        });
+        liveDeltasBeforeResult = contentDeltas(seen).length;
+        emitLine(record.child, { type: 'result', result: 'Hi' });
+        record.child.exit(0, null);
+      });
+    };
+    const env = await setupHarnessEnvironment(port, {
+      capabilities: { ...HARNESS_CAPS, streaming: true, reasoningStream: true },
+      extraGateway: { onTaskContent: (event) => seen.push(event) },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('Hi');
+      expect(liveDeltasBeforeResult).toBe(2);
+      expect(contentDeltas(seen).map((delta) => [delta.kind, delta.delta])).toEqual([
+        ['reasoning', 'plan '],
+        ['text', 'Hi'],
+      ]);
+      expect(contentDeltas(seen).every((delta) => delta.attempt === 1 && delta.segment === 1)).toBe(
+        true,
+      );
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('reconciles harness structured repair output with the final segment', async () => {
+    const schema: JsonSchema = {
+      type: 'object',
+      properties: { answer: { type: 'string' } },
+      required: ['answer'],
+      additionalProperties: false,
+    };
+    const seen: TaskContentEvent[] = [];
+    const port = new FakePort();
+    port.onSpawn = (record) => {
+      const isRepair = record.args.includes('--tools');
+      queueMicrotask(() => {
+        if (isRepair) {
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              delta: { type: 'text_delta', text: '{"answer":' },
+            },
+          });
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              delta: { type: 'text_delta', text: '"fixed"}' },
+            },
+          });
+          emitLine(record.child, { type: 'result', result: '{"answer":"fixed"}' });
+        } else {
+          emitLine(record.child, {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              delta: { type: 'text_delta', text: '{"answer":1}' },
+            },
+          });
+          emitLine(record.child, { type: 'result', result: '{"answer":1}' });
+        }
+        record.child.exit(0, null);
+      });
+    };
+    const env = await setupHarnessEnvironment(port, {
+      capabilities: { ...HARNESS_CAPS, streaming: true },
+      extraGateway: { onTaskContent: (event) => seen.push(event) },
+    });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ responseSchema: schema }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.structured).toEqual({ answer: 'fixed' });
+      expect(record.result?.text).toBe('{"answer":"fixed"}');
+      expect(contentSegments(seen).map((segment) => segment.segment)).toEqual([1, 2]);
+      const finalSegmentText = contentDeltas(seen)
+        .filter((delta) => delta.segment === 2 && delta.kind === 'text')
+        .map((delta) => delta.delta)
+        .join('');
+      expect(finalSegmentText).toBe('{"answer":"fixed"}');
+      expect(record.result?.text).toBe(finalSegmentText);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('does not forward harness deltas when the provider reports no streaming', async () => {
+    const seen: TaskContentEvent[] = [];
+    const port = new FakePort();
+    port.onSpawn = (record) => {
+      queueMicrotask(() => {
+        emitLine(record.child, {
+          type: 'stream_event',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'partial' } },
+        });
+        emitLine(record.child, { type: 'result', result: 'final-only' });
+        record.child.exit(0, null);
+      });
+    };
+    const env = await setupHarnessEnvironment(port, {
+      extraGateway: { onTaskContent: (event) => seen.push(event) },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('final-only');
+      expect(contentDeltas(seen)).toEqual([]);
+    } finally {
+      await env.cleanup();
     }
   });
 });

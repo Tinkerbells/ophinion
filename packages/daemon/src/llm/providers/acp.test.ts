@@ -209,6 +209,15 @@ class FakeAcpPeer {
           method: 'session/update',
           params: {
             sessionId: 'sess-1',
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'ACP thought' },
+          },
+        });
+        this.#send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
             sessionUpdate: 'agent_message_chunk',
             content: { type: 'text', text: 'ACP output' },
           },
@@ -323,6 +332,8 @@ describe('acp adapter', () => {
     expect(JSON.stringify(invocation.envOverrides ?? {})).not.toContain('mcp-token-acp');
     expect(invocation.stdin).toBeNull();
     expect(adapter.capabilities().structuredOutput).toBe(false);
+    expect(adapter.capabilities().streaming).toBe(true);
+    expect(adapter.capabilities().reasoningStream).toBe(true);
 
     const readyPort = new FakePort();
     readyPort.onSpawn = (record) => {
@@ -380,6 +391,7 @@ describe('acp adapter', () => {
     const events: HarnessCanonicalEvent[] = result.events;
     expect(events).toEqual(
       expect.arrayContaining([
+        expect.objectContaining({ type: 'reasoning', delta: 'ACP thought' }),
         expect.objectContaining({ type: 'output', delta: 'ACP output' }),
         expect.objectContaining({
           type: 'tool_call_started',

@@ -1113,6 +1113,7 @@ export function deriveProviderCapabilities(
   return {
     structuredOutput,
     streaming: base.streaming === true,
+    ...(base.streaming === true && base.reasoningStream === true ? { reasoningStream: true } : {}),
     vision,
     toolCalling,
     harnessTools,

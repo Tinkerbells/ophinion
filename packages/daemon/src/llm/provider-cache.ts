@@ -41,6 +41,7 @@ const STATUS_KEYS: Record<string, true> = { state: true, diagnostic: true };
 const CAPABILITY_KEYS: Record<string, true> = {
   structuredOutput: true,
   streaming: true,
+  reasoningStream: true,
   vision: true,
   toolCalling: true,
   harnessTools: true,
@@ -188,6 +189,9 @@ function parseCapabilities(raw: unknown): ProviderCapabilities | undefined {
     if (typeof raw[key] !== 'boolean') return undefined;
   }
   if (raw.webTools !== undefined && typeof raw.webTools !== 'boolean') return undefined;
+  if (raw.reasoningStream !== undefined && typeof raw.reasoningStream !== 'boolean') {
+    return undefined;
+  }
   const toolCategories = normalizeEnumList<ToolCategory>(raw.toolCategories, TOOL_CATEGORIES);
   const permissionTiers = normalizeEnumList<HarnessPermissionTier>(
     raw.permissionTiers,
@@ -197,6 +201,7 @@ function parseCapabilities(raw: unknown): ProviderCapabilities | undefined {
   const capabilities: ProviderCapabilities = {
     structuredOutput: raw.structuredOutput as boolean,
     streaming: raw.streaming as boolean,
+    ...(raw.reasoningStream === true ? { reasoningStream: true } : {}),
     vision: raw.vision as boolean,
     toolCalling: raw.toolCalling as boolean,
     harnessTools: raw.harnessTools as boolean,

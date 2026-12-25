@@ -43,6 +43,7 @@ import {
   readModelCapabilityDefaults,
   readPricing,
   readPositiveIntSetting,
+  readReasoningStreamSetting,
   readSecret,
   readStreamingSetting,
   readStringSetting,
@@ -85,6 +86,7 @@ interface PreparedRequest {
   pricing: ModelPricing | undefined;
   defaults: ModelCapabilityDefaults;
   streaming: boolean;
+  reasoningStream: boolean;
   maxTokens: number;
 }
 
@@ -115,13 +117,16 @@ async function prepare(
     readPositiveIntSetting(config, 'defaultMaxTokens') ??
     readPositiveIntSetting(config, 'maxOutputTokens') ??
     DEFAULT_MAX_TOKENS;
+  const streaming = readStreamingSetting(config);
   return {
     headers,
     secrets: sanitizeSecrets([apiKey]),
     baseUrl,
     pricing: readPricing(config),
     defaults: readModelCapabilityDefaults(config, CAPABILITY_DEFAULTS),
-    streaming: readStreamingSetting(config),
+    streaming,
+    // Native thinking_delta blocks are displayable reasoning unless disabled in settings.
+    reasoningStream: streaming && readReasoningStreamSetting(config, true),
     maxTokens,
   };
 }
@@ -404,6 +409,7 @@ function streamErrorForType(type: string): LlmProviderError {
 
 interface AnthropicStreamState {
   text: string;
+  reasoningEnabled: boolean;
   toolAccumulators: Map<number, ToolBlockAccumulator>;
   inputTokens: number | null;
   outputTokens: number | null;
@@ -451,6 +457,13 @@ function handleAnthropicBlockStart(
     emit({ type: 'output_delta', text: block.text });
     return;
   }
+  if (block.type === 'thinking' && state.reasoningEnabled) {
+    // Redacted thinking blocks and signature deltas stay hidden; only visible thinking streams.
+    if (typeof block.thinking === 'string' && block.thinking.length > 0) {
+      emit({ type: 'reasoning_delta', text: block.thinking });
+    }
+    return;
+  }
   if (block.type === 'tool_use') {
     state.toolAccumulators.set(index, createToolBlockAccumulator(block));
   }
@@ -493,6 +506,12 @@ function handleAnthropicBlockDelta(
     if (delta.text.length > 0) {
       state.text = appendBoundedText(state.text, delta.text);
       emit({ type: 'output_delta', text: delta.text });
+    }
+    return;
+  }
+  if (delta.type === 'thinking_delta') {
+    if (state.reasoningEnabled && typeof delta.thinking === 'string' && delta.thinking.length > 0) {
+      emit({ type: 'reasoning_delta', text: delta.thinking });
     }
     return;
   }
@@ -584,6 +603,7 @@ async function consumeStream(
 ): Promise<ProviderResponse> {
   const state: AnthropicStreamState = {
     text: '',
+    reasoningEnabled: prepared.reasoningStream,
     toolAccumulators: new Map(),
     inputTokens: null,
     outputTokens: null,
@@ -781,11 +801,13 @@ export function createAnthropicAdapter(deps: ProviderRuntimeDeps): ProviderAdapt
 
     capabilities(config: ProviderConfig): ProviderCapabilities {
       const defaults = readModelCapabilityDefaults(config, CAPABILITY_DEFAULTS);
+      const streaming = readStreamingSetting(config);
       return buildModelApiCapabilities({
         toolCalling: defaults.supportsTools,
         structuredOutput: defaults.supportsStructuredOutput,
         vision: defaults.supportsVision,
-        streaming: readStreamingSetting(config),
+        streaming,
+        reasoningStream: streaming && readReasoningStreamSetting(config, true),
         usageReporting: true,
         costReporting: readPricing(config) !== undefined,
         modelDiscovery: true,

@@ -361,6 +361,73 @@ describe('ProviderSnapshotCache persistence', () => {
     });
   });
 
+  test('round-trips reasoningStream and rejects malformed persisted capability values', async () => {
+    const entryBase = {
+      fingerprint: 'fingerprint',
+      status: { state: 'ready' as const },
+      capabilities: CAPABILITIES,
+      catalog: { models: [] },
+      checkedAt: '2026-12-25T10:00:00.000Z',
+    };
+    const dataDir = await tempDir();
+    const cache = new ProviderSnapshotCache({ dataDir });
+    await cache.load();
+    cache.put({
+      ...entryBase,
+      configId: 'cfg-reasoning',
+      capabilities: { ...CAPABILITIES, reasoningStream: true },
+    });
+    cache.put({
+      ...entryBase,
+      configId: 'cfg-absent',
+    });
+    await cache.flush();
+
+    const restored = new ProviderSnapshotCache({ dataDir });
+    await restored.load();
+    expect(restored.get('cfg-reasoning', 'fingerprint')?.capabilities.reasoningStream).toBe(true);
+    expect(restored.get('cfg-absent', 'fingerprint')?.capabilities).not.toHaveProperty(
+      'reasoningStream',
+    );
+
+    await writeFile(
+      restored.path,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            ...entryBase,
+            configId: 'cfg-bad',
+            capabilities: { ...CAPABILITIES, reasoningStream: 'yes' },
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const loadErrors: Array<{ error: unknown; context: string }> = [];
+    const malformed = new ProviderSnapshotCache({
+      dataDir,
+      errorReporter: (error, context) => loadErrors.push({ error, context }),
+    });
+    await malformed.load();
+    expect(malformed.size).toBe(0);
+    expect(loadErrors.some((entry) => entry.context === 'provider-cache:parse')).toBe(true);
+
+    const putErrors: Array<{ error: unknown; context: string }> = [];
+    const strict = new ProviderSnapshotCache({
+      dataDir: await tempDir(),
+      errorReporter: (error, context) => putErrors.push({ error, context }),
+    });
+    await strict.load();
+    strict.put({
+      ...entryBase,
+      configId: 'cfg-bad',
+      capabilities: { ...CAPABILITIES, reasoningStream: 'yes' } as never,
+    });
+    expect(strict.size).toBe(0);
+    expect(putErrors.some((entry) => entry.context === 'provider-cache:entry')).toBe(true);
+  });
+
   test('invalidates mismatched persisted entries for configured providers on startup', async () => {
     const dataDir = await tempDir();
     const cache = new ProviderSnapshotCache({ dataDir });

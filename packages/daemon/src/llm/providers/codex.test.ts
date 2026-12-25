@@ -235,6 +235,8 @@ describe('codex adapter', () => {
     expect(ready.version).toBe('0.50.0');
     expect(ready.capabilities.structuredOutput).toBe(true);
     expect(ready.capabilities.coreMcpTools).toBe(true);
+    expect(ready.capabilities.streaming).toBe(false);
+    expect(ready.capabilities).not.toHaveProperty('reasoningStream');
 
     const old = await adapter.probe({ port: makeProbePort('0.20.0', 0, 'Logged in') });
     expect(old.status.state).toBe('ready');

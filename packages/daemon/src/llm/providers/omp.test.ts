@@ -169,6 +169,8 @@ describe('omp adapter', () => {
     expect(() => noConsent.buildInvocation({ ...baseTask, tier: 'host' })).toThrow(
       HarnessInvocationError,
     );
+    expect(createOmpAdapter().capabilities().streaming).toBe(true);
+    expect(createOmpAdapter().capabilities()).not.toHaveProperty('reasoningStream');
   });
 
   test('probes status/auth and gates MCP capability on version', async () => {
@@ -474,6 +476,70 @@ function emitActualTurn(
     });
   }
 }
+
+describe('omp workspace rpc streaming', () => {
+  test('streams text deltas, suppresses duplicate full-message text and hides reasoning', async () => {
+    const port = new FakePort();
+    port.onSpawn = (record) => {
+      queueMicrotask(() => {
+        emitLine(record.child, {
+          type: 'message_start',
+          message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'hidden' }] },
+        });
+        emitLine(record.child, {
+          type: 'message_update',
+          assistantMessageEvent: {
+            type: 'thinking_delta',
+            contentIndex: 0,
+            delta: 'hidden reasoning',
+          },
+        });
+        emitLine(record.child, {
+          type: 'message_update',
+          assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'po' },
+        });
+        emitLine(record.child, {
+          type: 'message_update',
+          assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'ng' },
+        });
+        emitLine(record.child, {
+          type: 'message_end',
+          message: actualAssistantMessage('pong', { thinking: 'hidden reasoning' }),
+        });
+        emitLine(record.child, {
+          type: 'usage',
+          inputTokens: 10,
+          outputTokens: 2,
+          totalTokens: 12,
+        });
+        emitLine(record.child, { type: 'result', text: 'pong' });
+        record.child.exit(0, null);
+      });
+    };
+    const adapter = createOmpAdapter({ mode: 'rpc' });
+    expect(adapter.capabilities().streaming).toBe(true);
+    expect(adapter.capabilities()).not.toHaveProperty('reasoningStream');
+    const result = await adapter.run(
+      { ...baseTask, preapproved: [], mcpEndpoint: undefined },
+      { port },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.final?.text).toBe('pong');
+    expect(result.usage).toEqual({
+      inputTokens: 10,
+      outputTokens: 2,
+      totalTokens: 12,
+      costUsd: null,
+      costKnown: false,
+    });
+    expect(result.events.filter((event) => event.type === 'output')).toEqual([
+      { type: 'output', delta: 'po' },
+      { type: 'output', delta: 'ng' },
+    ]);
+    expect(result.events.some((event) => event.type === 'reasoning')).toBe(false);
+    expect(JSON.stringify(result.events)).not.toContain('hidden');
+  });
+});
 
 describe('omp no_tools CLI compatibility', () => {
   test('uses actual omp flags, stdin-only prompt, no session and no tools', () => {

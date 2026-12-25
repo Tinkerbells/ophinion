@@ -35,7 +35,9 @@ import {
 } from './task-execution.js';
 import type {
   CanonicalMessage,
+  GenerateOptions,
   ProviderClient,
+  ProviderEvent,
   ProviderRequest,
   ProviderResponse,
 } from './providers/types.js';
@@ -155,15 +157,18 @@ export class ModelToolLoop {
         ...(responseSchema !== undefined ? { responseSchema } : {}),
         ...(definitions.length > 0 ? { tools: definitions } : {}),
         ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        ...(capabilities.streaming ? { stream: true } : {}),
       };
       const response = await raceWithAbort(
-        client.generate(request, { signal }),
+        client.generate(request, this.generateOptions(signal)),
         signal,
         () => execution.abortError(),
         (error) => this.options.report('provider-late-error', error, record.id),
       );
       lastResponse = response;
-      if (response.text.length > 0) outputText = response.text;
+      if (response.toolCalls.length === 0 || response.text.length > 0) {
+        outputText = response.text;
+      }
       if (response.text.length > 0 || response.toolCalls.length > 0) {
         execution.markOutputEmitted();
       }
@@ -220,14 +225,20 @@ export class ModelToolLoop {
             ...(repairMaxOutputTokens !== undefined
               ? { maxOutputTokens: repairMaxOutputTokens }
               : {}),
+            ...(capabilities.streaming ? { stream: true } : {}),
           };
           const repaired = await raceWithAbort(
-            client.generate(repairRequest, { signal }),
+            client.generate(repairRequest, this.generateOptions(signal)),
             signal,
             () => execution.abortError(),
             (error) => this.options.report('provider-repair-late-error', error, record.id),
           );
           await execution.recordProviderUsage(tracker, repaired.usage, pricing, callId);
+          let repairedText = repaired.text;
+          if (repairedText.length === 0 && repaired.structured !== undefined) {
+            repairedText = JSON.stringify(repaired.structured);
+          }
+          if (repairedText.length > 0) outputText = repairedText;
           return repaired.structured !== undefined ? repaired.structured : repaired.text;
         },
       });
@@ -239,6 +250,24 @@ export class ModelToolLoop {
       usage: tracker.totals(),
     };
     return { result, usage: result.usage };
+  }
+
+  private generateOptions(signal: AbortSignal): GenerateOptions {
+    if (!this.options.capabilities.streaming) return { signal };
+    return {
+      signal,
+      onEvent: (event: ProviderEvent) => this.handleProviderEvent(event),
+    };
+  }
+
+  private handleProviderEvent(event: ProviderEvent): void {
+    if (event.type === 'output_delta') {
+      this.options.execution.emitContentDelta('text', event.text);
+      return;
+    }
+    if (event.type === 'reasoning_delta' && this.options.capabilities.reasoningStream === true) {
+      this.options.execution.emitContentDelta('reasoning', event.text);
+    }
   }
 
   private appendStructuredInstruction(

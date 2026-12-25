@@ -5,6 +5,7 @@ import * as errors from './errors.js';
 import * as llmIndex from './index.js';
 import * as resources from './resources.js';
 import * as schemas from './schemas.js';
+import type { SyncArgsOf, SyncDeltaOf, SyncLiveOf, SyncSnapshotOf } from '../sync/descriptor.js';
 import type {
   LlmSyncArgs,
   McpServerConfig,
@@ -14,6 +15,9 @@ import type {
   ProviderConfigSnapshot,
   ProviderStatus,
   RoutingConfig,
+  TaskContentDelta,
+  TaskContentSnapshot,
+  TaskContentSyncArgs,
   TaskRecord,
   TaskStatus,
   TaskSubmitRequest,
@@ -139,6 +143,26 @@ const routingConfig: RoutingConfig = {
   },
   spendingCap: { period: 'daily', capUsd: 5 },
 };
+
+const taskContentSnapshot: TaskContentSnapshot = {
+  attempt: 1,
+  segment: 2,
+  seq: 7,
+  text: 'Hello',
+  reasoning: 'Let me think.',
+  status: 'running',
+  truncated: false,
+};
+
+const taskContentDelta: TaskContentDelta = {
+  attempt: 1,
+  segment: 2,
+  seq: 8,
+  kind: 'reasoning',
+  delta: ' More.',
+};
+
+const taskContentArgs: TaskContentSyncArgs = { taskId: 'task-1' };
 
 const taskRecord: TaskRecord = {
   id: 'task-1',
@@ -351,6 +375,38 @@ describe('LLM structural schemas', () => {
       schemas.McpServerSnapshotSchema.parse({
         ...mcpSnapshot,
         secretPresence: { DOCS_TOKEN: 'sk-secret' },
+      }),
+    ).toThrow();
+  });
+
+  test('providers report optional displayable reasoning without breaking existing snapshots', () => {
+    expect(
+      schemas.ProviderConfigSnapshotSchema.parse(providerSnapshot).capabilities,
+    ).not.toHaveProperty('reasoningStream');
+    expect(
+      schemas.ProviderCapabilitiesSchema.parse({
+        ...providerSnapshot.capabilities,
+        reasoningStream: true,
+      }).reasoningStream,
+    ).toBe(true);
+    expect(
+      schemas.ProviderCapabilitiesSchema.parse({
+        ...providerSnapshot.capabilities,
+        reasoningStream: false,
+      }).reasoningStream,
+    ).toBe(false);
+    for (const reasoningStream of ['yes', 1, null, {}]) {
+      expect(() =>
+        schemas.ProviderCapabilitiesSchema.parse({
+          ...providerSnapshot.capabilities,
+          reasoningStream,
+        }),
+      ).toThrow();
+    }
+    expect(() =>
+      schemas.ProviderConfigSnapshotSchema.parse({
+        ...providerSnapshot,
+        capabilities: { ...providerSnapshot.capabilities, reasoningStream: 'yes' },
       }),
     ).toThrow();
   });
@@ -592,7 +648,7 @@ describe('LLM sync resources and package exports', () => {
     }
   });
 
-  test('resource descriptors cover all five LLM sync slices', () => {
+  test('resource descriptors cover every LLM sync slice', () => {
     expect(Object.keys(resources.llmSyncResources)).toEqual([
       'providers',
       'toolSources',
@@ -600,12 +656,33 @@ describe('LLM sync resources and package exports', () => {
       'permissions',
       'routing',
       'recovery',
+      'taskContent',
     ]);
     expect(resources.llmSyncResources.providers.requestType).toBe('llm.providers.sync.request');
     expect(resources.llmSyncResources.toolSources.updateType).toBe('llm.toolSources.update');
     expect(resources.llmSyncResources.toolGroups.responseType).toBe('llm.toolGroups.sync.response');
     expect(resources.llmSyncResources.permissions.requestType).toBe('llm.permissions.sync.request');
     expect(resources.llmSyncResources.routing.updateType).toBe('llm.routing.update');
+    expect(resources.llmSyncResources.taskContent).toMatchObject({
+      kind: 'stream',
+      prefix: 'llm.taskContent',
+      requestType: 'llm.taskContent.sync.request',
+      responseType: 'llm.taskContent.sync.response',
+      updateType: 'llm.taskContent.update',
+    });
+    expect(resources.llmSyncResources.taskContent.key(taskContentArgs)).toBe('task-1');
+    expectTypeOf<
+      SyncArgsOf<typeof resources.LlmTaskContentResource>
+    >().toEqualTypeOf<TaskContentSyncArgs>();
+    expectTypeOf<
+      SyncSnapshotOf<typeof resources.LlmTaskContentResource>
+    >().toEqualTypeOf<TaskContentSnapshot>();
+    expectTypeOf<
+      SyncDeltaOf<typeof resources.LlmTaskContentResource>
+    >().toEqualTypeOf<TaskContentDelta>();
+    expectTypeOf<
+      SyncLiveOf<typeof resources.LlmTaskContentResource>
+    >().toEqualTypeOf<TaskContentDelta>();
     expect(resources.llmSyncResources.providers.kind).toBe('collection');
     expect(resources.llmSyncResources.providers.key({})).toBe(resources.LLM_SYNC_GLOBAL_SCOPE);
     expect(resources.llmSyncResources.permissions.key({ callerId: 'plugin:notes' })).toBe(
@@ -626,6 +703,119 @@ describe('LLM sync resources and package exports', () => {
     expect(resources.llmSyncResources.routing.itemId(routingConfig)).toBe(
       resources.LLM_ROUTING_ITEM_ID,
     );
+  });
+
+  test('llm.taskContent stream schemas round-trip snapshot, delta and update frames', () => {
+    const request = {
+      type: 'llm.taskContent.sync.request',
+      requestId: 'r1',
+      args: taskContentArgs,
+      subscribe: {},
+      sync: { epoch: 'e1', afterSyncId: 4 },
+      page: { direction: 'after', cursor: 4, limit: 20 },
+    };
+    expect(schemas.LlmTaskContentSchemas.request.parse(request)).toEqual(request);
+    expect(
+      schemas.LlmTaskContentSchemas.request.safeParse({
+        ...request,
+        args: { taskId: '' },
+      }).success,
+    ).toBe(false);
+    expect(
+      schemas.LlmTaskContentSchemas.request.safeParse({
+        ...request,
+        sync: { epoch: 'e1', afterSyncId: -1 },
+      }).success,
+    ).toBe(false);
+    expect(
+      schemas.LlmTaskContentSchemas.request.safeParse({
+        ...request,
+        args: { taskId: 'task-1', callerId: 'plugin:notes' },
+      }).success,
+    ).toBe(true);
+
+    const snapshotResponse = {
+      type: 'llm.taskContent.sync.response',
+      payload: {
+        requestId: 'r1',
+        subscriptionId: 's1',
+        sync: { mode: 'snapshot', epoch: 'e1', headSyncId: 9, reason: 'no_cursor' },
+        snapshot: taskContentSnapshot,
+        error: null,
+      },
+    };
+    expect(schemas.LlmTaskContentSchemas.response.parse(snapshotResponse)).toEqual(
+      snapshotResponse,
+    );
+
+    const deltaResponse = {
+      type: 'llm.taskContent.sync.response',
+      payload: {
+        requestId: 'r2',
+        sync: { mode: 'changes', epoch: 'e1', headSyncId: 10 },
+        delta: taskContentDelta,
+        error: null,
+      },
+    };
+    expect(schemas.LlmTaskContentSchemas.response.parse(deltaResponse)).toEqual(deltaResponse);
+
+    const update = {
+      type: 'llm.taskContent.update',
+      payload: {
+        subscriptionId: 's1',
+        epoch: 'e1',
+        prevSyncId: 9,
+        syncId: 10,
+        event: taskContentDelta,
+      },
+    };
+    expect(schemas.LlmTaskContentSchemas.update.parse(update)).toEqual(update);
+
+    const invalidUpdates = [
+      { ...update, type: 'llm.taskContent.delta' },
+      { ...update, payload: { ...update.payload, syncId: -1 } },
+      { ...update, payload: { ...update.payload, prevSyncId: 1.5 } },
+      {
+        ...update,
+        payload: { ...update.payload, event: { ...taskContentDelta, kind: 'tool' } },
+      },
+      { ...update, payload: { ...update.payload, event: { ...taskContentDelta, seq: 0 } } },
+      {
+        ...update,
+        payload: { ...update.payload, event: { ...taskContentDelta, delta: undefined } },
+      },
+    ];
+    for (const invalid of invalidUpdates) {
+      expect(schemas.LlmTaskContentSchemas.update.safeParse(invalid).success).toBe(false);
+    }
+
+    const invalidResponses = [
+      {
+        ...snapshotResponse,
+        payload: {
+          ...snapshotResponse.payload,
+          snapshot: { ...taskContentSnapshot, status: 'paused' },
+        },
+      },
+      {
+        ...snapshotResponse,
+        payload: {
+          ...snapshotResponse.payload,
+          snapshot: { ...taskContentSnapshot, truncated: 'no' },
+        },
+      },
+      {
+        ...snapshotResponse,
+        payload: { ...snapshotResponse.payload, snapshot: { ...taskContentSnapshot, seq: -1 } },
+      },
+      {
+        ...deltaResponse,
+        payload: { ...deltaResponse.payload, delta: { ...taskContentDelta, kind: 'unknown' } },
+      },
+    ];
+    for (const invalid of invalidResponses) {
+      expect(schemas.LlmTaskContentSchemas.response.safeParse(invalid).success).toBe(false);
+    }
   });
 
   test('sync snapshot, delta and update schemas validate each resource', () => {

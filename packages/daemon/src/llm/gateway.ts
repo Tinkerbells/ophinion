@@ -104,9 +104,10 @@ import {
   TaskExecution,
   type AttemptPermissionRequest,
   type ProviderUsageDelta,
+  type TaskContentEvent,
 } from './task-execution.js';
 
-export type { GatewayActiveState } from './task-execution.js';
+export type { GatewayActiveState, TaskContentEvent } from './task-execution.js';
 
 export const DEFAULT_GATEWAY_MAX_TOOL_CALLS = 8;
 export const MAX_GATEWAY_TOOL_CALLS = 64;
@@ -159,6 +160,8 @@ export interface LlmGatewayOptions {
   onError?: (error: unknown, context: { operation: string; taskId?: string }) => void;
   onPermissionRequest?: (request: PermissionRequest) => void;
   onPermissionResolved?: (resolution: PermissionResolution) => void;
+  /** Observes ephemeral task content segment/delta events; never persisted or logged. */
+  onTaskContent?: (event: TaskContentEvent) => void;
   projections?: LlmSyncProjections;
   maxToolCalls?: number;
   toolTimeoutMs?: number;
@@ -2387,6 +2390,10 @@ export class LlmGateway {
         if (!executionRef) return;
         await this.updateRunContext(context, { usage }, executionRef, 'usage-update');
       },
+      ...(this.options.onTaskContent !== undefined
+        ? { observeContent: this.options.onTaskContent }
+        : {}),
+      redact: (text) => this.redact(text),
     });
     executionRef = execution;
     this.active.set(record.id, execution);

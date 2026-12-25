@@ -95,7 +95,8 @@ interface PendingRpc {
 function acpCapabilities(config: AcpAdapterConfig): ProviderCapabilities {
   return {
     structuredOutput: false,
-    streaming: false,
+    streaming: true,
+    reasoningStream: true,
     vision: false,
     toolCalling: false,
     harnessTools: true,
@@ -310,6 +311,18 @@ export function createAcpAdapter(config: AcpAdapterConfig = {}): HarnessAdapter 
           outputParts.push(delta.delta);
           collector.push({
             type: 'output',
+            delta: delta.delta,
+            ...(delta.truncated ? { truncated: true } : {}),
+          });
+        }
+        return;
+      }
+      if (update === 'agent_thought_chunk') {
+        const content = isRecord(params.content) ? params.content : undefined;
+        if (content && content.type === 'text' && typeof content.text === 'string') {
+          const delta = boundOutputDelta(content.text);
+          collector.push({
+            type: 'reasoning',
             delta: delta.delta,
             ...(delta.truncated ? { truncated: true } : {}),
           });

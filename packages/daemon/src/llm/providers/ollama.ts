@@ -41,6 +41,7 @@ import {
   readJsonBody,
   readModelCapabilityDefaults,
   readPricing,
+  readReasoningStreamSetting,
   readSecret,
   readStreamingSetting,
   readTimeoutSetting,
@@ -80,6 +81,7 @@ interface PreparedRequest {
   pricing: ModelPricing | undefined;
   defaults: ModelCapabilityDefaults;
   streaming: boolean;
+  reasoningStream: boolean;
 }
 
 interface CatalogCacheEntry {
@@ -97,13 +99,16 @@ async function prepare(
   setHeader(headers, 'Accept', 'application/json');
   const apiKey = await readSecret(deps, config, SECRET_FIELD);
   if (apiKey !== undefined) setHeader(headers, 'Authorization', `Bearer ${apiKey}`);
+  const streaming = readStreamingSetting(config);
   return {
     headers,
     secrets: sanitizeSecrets([apiKey]),
     baseUrl,
     pricing: readPricing(config),
     defaults: readModelCapabilityDefaults(config, CAPABILITY_DEFAULTS),
-    streaming: readStreamingSetting(config),
+    streaming,
+    // Native message.thinking chunks are displayable reasoning unless disabled in settings.
+    reasoningStream: streaming && readReasoningStreamSetting(config, true),
   };
 }
 
@@ -315,6 +320,7 @@ function resolveOllamaFinishReason(
 
 interface OllamaStreamState {
   text: string;
+  reasoningEnabled: boolean;
   toolCalls: ToolCall[];
   usageInput: unknown;
   usageOutput: unknown;
@@ -324,11 +330,28 @@ interface OllamaStreamState {
   sawDone: boolean;
 }
 
+function appendOllamaStreamReasoning(
+  message: Record<string, unknown>,
+  state: OllamaStreamState,
+  emit: (event: ProviderEvent) => void,
+): void {
+  if (!state.reasoningEnabled || message.thinking === undefined || message.thinking === null) {
+    return;
+  }
+  if (typeof message.thinking !== 'string') {
+    throw protocolError(LABEL, 'stream message thinking is not a string');
+  }
+  if (message.thinking.length > 0) {
+    emit({ type: 'reasoning_delta', text: message.thinking });
+  }
+}
+
 function appendOllamaStreamMessage(
   message: Record<string, unknown>,
   state: OllamaStreamState,
   emit: (event: ProviderEvent) => void,
 ): void {
+  appendOllamaStreamReasoning(message, state, emit);
   if (message.content !== undefined && message.content !== null) {
     if (typeof message.content !== 'string') {
       throw protocolError(LABEL, 'stream message content is not a string');
@@ -383,6 +406,7 @@ async function consumeStream(
 ): Promise<ProviderResponse> {
   const state: OllamaStreamState = {
     text: '',
+    reasoningEnabled: prepared.reasoningStream,
     toolCalls: [],
     usageInput: undefined,
     usageOutput: undefined,
@@ -606,11 +630,13 @@ export function createOllamaAdapter(deps: ProviderRuntimeDeps): ProviderAdapter 
         vision = cached.some((model) => model.supportsVision === true);
         structuredOutput = cached.some((model) => model.supportsStructuredOutput === true);
       }
+      const streaming = readStreamingSetting(config);
       return buildModelApiCapabilities({
         toolCalling,
         structuredOutput,
         vision,
-        streaming: readStreamingSetting(config),
+        streaming,
+        reasoningStream: streaming && readReasoningStreamSetting(config, true),
         usageReporting: true,
         costReporting: readPricing(config) !== undefined,
         modelDiscovery: true,

@@ -494,6 +494,138 @@ describe('Anthropic adapter', () => {
     expect(events.at(-1)?.type).toBe('usage');
   });
 
+  it('streams displayable thinking as reasoning and ignores signatures and redacted blocks', async () => {
+    const stream = sseEvents(
+      {
+        type: 'message_start',
+        message: { usage: { input_tokens: 4, output_tokens: 0 } },
+      },
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'thinking', thinking: '' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: 'weigh ' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: 'options' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'signature_delta', signature: 'opaque-signature' },
+      },
+      {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'redacted_thinking', data: 'REDACTED_MARKER' },
+      },
+      {
+        type: 'content_block_start',
+        index: 2,
+        content_block: { type: 'text', text: '' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 2,
+        delta: { type: 'text_delta', text: 'Answer' },
+      },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } },
+      { type: 'message_stop' },
+    );
+    const { fetch } = recordingFetch([makeStreamResponse(chunkString(stream, 31))]);
+    const adapter = createAnthropicAdapter(makeDeps(fetch));
+    const events: Array<Record<string, unknown>> = [];
+    const response = await adapter
+      .createClient(makeConfig())
+      .generate(baseRequest({ stream: true }), {
+        onEvent: (event) => events.push(event as unknown as Record<string, unknown>),
+      });
+    expect(response.text).toBe('Answer');
+    expect(
+      events
+        .filter((event) => event.type === 'reasoning_delta' || event.type === 'output_delta')
+        .map((event) => [event.type, event.text ?? event.delta]),
+    ).toEqual([
+      ['reasoning_delta', 'weigh '],
+      ['reasoning_delta', 'options'],
+      ['output_delta', 'Answer'],
+    ]);
+    expect(JSON.stringify(events)).not.toContain('REDACTED_MARKER');
+    expect(JSON.stringify(events)).not.toContain('opaque-signature');
+    expect(adapter.capabilities(makeConfig()).reasoningStream).toBe(true);
+
+    const noStream = createAnthropicAdapter(makeDeps(fetch));
+    const noStreamCaps = noStream.capabilities(makeConfig({ supportsStreaming: false }));
+    expect(noStreamCaps.streaming).toBe(false);
+    expect(noStreamCaps).not.toHaveProperty('reasoningStream');
+
+    const disabledReasoning = createAnthropicAdapter(makeDeps(fetch));
+    const disabledCaps = disabledReasoning.capabilities(
+      makeConfig({ supportsReasoningStream: false }),
+    );
+    expect(disabledCaps.streaming).toBe(true);
+    expect(disabledCaps).not.toHaveProperty('reasoningStream');
+  });
+
+  it('falls back to non-streaming JSON when a stream request returns JSON', async () => {
+    const { calls, fetch } = recordingFetch([
+      makeResponse({
+        content: [{ type: 'text', text: 'json reply' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 2, output_tokens: 1 },
+      }),
+    ]);
+    const adapter = createAnthropicAdapter(makeDeps(fetch));
+    const events: unknown[] = [];
+    const response = await adapter
+      .createClient(makeConfig())
+      .generate(baseRequest({ stream: true }), { onEvent: (event) => events.push(event) });
+    const body = JSON.parse(calls[0]?.init.body ?? '{}') as { stream: boolean };
+    expect(body.stream).toBe(true);
+    expect(response.text).toBe('json reply');
+    expect(events).toEqual([]);
+  });
+
+  it('streams structured JSON output with usage', async () => {
+    const stream = sseEvents(
+      { type: 'message_start', message: { usage: { input_tokens: 3, output_tokens: 0 } } },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: '{"ok":' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'true}' },
+      },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' },
+    );
+    const { fetch } = recordingFetch([makeStreamResponse(chunkString(stream, 29))]);
+    const adapter = createAnthropicAdapter(makeDeps(fetch));
+    const response = await adapter.createClient(makeConfig()).generate(
+      baseRequest({
+        stream: true,
+        responseSchema: {
+          type: 'object',
+          properties: { ok: { type: 'boolean' } },
+          required: ['ok'],
+        },
+      }),
+    );
+    expect(response.text).toBe('{"ok":true}');
+    expect(response.structured).toEqual({ ok: true });
+    expect(response.usage.inputTokens).toBe(3);
+    expect(response.usage.outputTokens).toBe(2);
+  });
+
   it('maps stream error events and truncated streams', async () => {
     const errorStream = sseEvents({
       type: 'error',

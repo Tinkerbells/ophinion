@@ -432,6 +432,76 @@ describe('Ollama adapter', () => {
     expect(events.at(-1)?.type).toBe('usage');
   });
 
+  it('streams thinking as displayable reasoning without changing answer text', async () => {
+    const stream = ndjson(
+      { message: { thinking: 'reason ' }, done: false },
+      { message: { thinking: 'more' }, done: false },
+      { message: { content: 'Hello' }, done: false },
+      { done: true, done_reason: 'stop', prompt_eval_count: 4, eval_count: 2 },
+    );
+    const chunks = chunkString(stream, 33);
+    const { fetch } = recordingFetch([
+      makeStreamResponse(chunks),
+      makeStreamResponse(chunks),
+      makeStreamResponse(chunks),
+    ]);
+    const adapter = createOllamaAdapter(makeDeps(fetch));
+    expect(adapter.capabilities(makeConfig()).reasoningStream).toBe(true);
+    const events: Array<Record<string, unknown>> = [];
+    const response = await adapter
+      .createClient(makeConfig())
+      .generate(baseRequest({ stream: true }), {
+        onEvent: (event) => events.push(event as unknown as Record<string, unknown>),
+      });
+    expect(response.text).toBe('Hello');
+    expect(
+      events
+        .filter((event) => event.type === 'reasoning_delta' || event.type === 'output_delta')
+        .map((event) => [event.type, event.text]),
+    ).toEqual([
+      ['reasoning_delta', 'reason '],
+      ['reasoning_delta', 'more'],
+      ['output_delta', 'Hello'],
+    ]);
+
+    const disabledAdapter = createOllamaAdapter(makeDeps(fetch));
+    const disabledConfig = makeConfig({ supportsReasoningStream: false });
+    expect(disabledAdapter.capabilities(disabledConfig)).not.toHaveProperty('reasoningStream');
+    const hiddenEvents: Array<Record<string, unknown>> = [];
+    const hidden = await disabledAdapter
+      .createClient(disabledConfig)
+      .generate(baseRequest({ stream: true }), {
+        onEvent: (event) => hiddenEvents.push(event as unknown as Record<string, unknown>),
+      });
+    expect(hidden.text).toBe('Hello');
+    expect(hiddenEvents.some((event) => event.type === 'reasoning_delta')).toBe(false);
+
+    expect(
+      createOllamaAdapter(makeDeps(fetch)).capabilities(makeConfig({ supportsStreaming: false })),
+    ).not.toHaveProperty('reasoningStream');
+  });
+
+  it('preserves streaming structured output with thinking deltas', async () => {
+    const stream = ndjson(
+      { message: { thinking: 'draft' }, done: false },
+      { message: { content: '{"ok":true}' }, done: false },
+      { done: true, done_reason: 'stop' },
+    );
+    const { fetch } = recordingFetch([makeStreamResponse([stream])]);
+    const adapter = createOllamaAdapter(makeDeps(fetch));
+    const response = await adapter.createClient(makeConfig()).generate(
+      baseRequest({
+        stream: true,
+        responseSchema: {
+          type: 'object',
+          properties: { ok: { type: 'boolean' } },
+          required: ['ok'],
+        },
+      }),
+    );
+    expect(response.structured).toEqual({ ok: true });
+  });
+
   it('handles JSON fallback for stream requests and malformed streams', async () => {
     const { calls, fetch } = recordingFetch([
       makeResponse({ message: { role: 'assistant', content: 'sync' }, done: true }),

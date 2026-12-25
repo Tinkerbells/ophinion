@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   VersionedRemovalSchema,
   defineSyncCollectionSchemas,
+  defineSyncStreamSchemas,
   versionedItemSchema,
 } from '../sync/schemas.js';
 import type { JsonObject, JsonValue, Route } from './descriptor.js';
@@ -54,6 +55,7 @@ import {
   MCP_SERVER_STATUSES,
   PERMISSION_ACTIONS,
   PROVIDER_STATUSES,
+  TASK_CONTENT_KINDS,
   TASK_STATUSES,
   TOOL_CATEGORIES,
   TOOL_GRANT_KINDS,
@@ -281,6 +283,7 @@ export const ProviderConfigMutationSchema = z.discriminatedUnion('action', [
 export const ProviderCapabilitiesSchema = z.object({
   structuredOutput: z.boolean(),
   streaming: z.boolean(),
+  reasoningStream: z.boolean().optional(),
   vision: z.boolean(),
   toolCalling: z.boolean(),
   harnessTools: z.boolean(),
@@ -745,6 +748,28 @@ export const TaskCancelResponseSchema = z.object({
   cancelled: z.boolean(),
 });
 
+export const TaskContentKindSchema = z.enum(TASK_CONTENT_KINDS);
+
+export const TaskContentSnapshotSchema = z.object({
+  attempt: z.number().int().nonnegative(),
+  segment: z.number().int().nonnegative(),
+  seq: z.number().int().nonnegative(),
+  text: z.string().max(LLM_TASK_RESULT_MAX_LENGTH),
+  reasoning: z.string().max(LLM_TASK_RESULT_MAX_LENGTH),
+  status: TaskStatusSchema,
+  truncated: z.boolean(),
+});
+
+export const TaskContentDeltaSchema = z.object({
+  attempt: z.number().int().nonnegative(),
+  segment: z.number().int().nonnegative(),
+  seq: z.number().int().positive(),
+  kind: TaskContentKindSchema,
+  delta: z.string().max(LLM_TASK_RESULT_MAX_LENGTH),
+});
+
+export const TaskContentSyncArgsSchema = z.object({ taskId: TaskIdSchema });
+
 export const PermissionSourceSchema = z.enum(['builtin-web', 'core', 'plugin', 'mcp', 'harness']);
 
 export const PermissionRequestSchema = z.object({
@@ -1016,6 +1041,14 @@ export const LlmRecoverySchemas = defineSyncCollectionSchemas({
   resource: llmSyncResources.recovery,
   args: LlmSyncArgsSchema,
   item: LlmRecoveryStatusSchema,
+});
+
+export const LlmTaskContentSchemas = defineSyncStreamSchemas({
+  resource: llmSyncResources.taskContent,
+  args: TaskContentSyncArgsSchema,
+  snapshot: TaskContentSnapshotSchema,
+  delta: TaskContentDeltaSchema,
+  live: TaskContentDeltaSchema,
 });
 
 function collectionPayloadSchemas<TItem extends z.ZodType, TMeta extends z.ZodType>(

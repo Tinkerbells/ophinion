@@ -124,6 +124,12 @@ const baseTask: HarnessRunTask = {
 const fileFreeTask: HarnessRunTask = { ...baseTask, mcpEndpoint: undefined };
 
 describe('pi adapter', () => {
+  test('advertises streaming text and displayable thought capabilities', () => {
+    const capabilities = createPiAdapter().capabilities();
+    expect(capabilities.streaming).toBe(true);
+    expect(capabilities.reasoningStream).toBe(true);
+  });
+
   test('maps headless/rpc modes, flags, preapprovals and config-file MCP attachment', async () => {
     const workdir = await mkdtemp(join(tmpdir(), 'ophinion-pi-'));
     try {
@@ -241,6 +247,11 @@ describe('pi adapter', () => {
         };
         queueMicrotask(() => {
           emitLine(record.child, { type: 'assistant_delta', text: 'partial' });
+          emitLine(record.child, { type: 'thinking_delta', delta: 'thought' });
+          emitLine(record.child, {
+            type: 'message_update',
+            assistantMessageEvent: { type: 'thinking_delta', delta: ' more' },
+          });
           emitLine(record.child, {
             type: 'tool_start',
             call_id: 'p1',
@@ -283,6 +294,8 @@ describe('pi adapter', () => {
       expect(events).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ type: 'output', delta: 'partial' }),
+          expect.objectContaining({ type: 'reasoning', delta: 'thought' }),
+          expect.objectContaining({ type: 'reasoning', delta: ' more' }),
           expect.objectContaining({
             type: 'tool_call_started',
             callId: 'p1',

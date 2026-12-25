@@ -435,10 +435,13 @@ function parseCapabilities(value: unknown, label: string): ProviderCapabilities 
   if (!permissionTiers.every((entry) => PERMISSION_TIER_SET.has(entry))) {
     invalid(label, 'permissionTiers are unknown');
   }
+  const streaming = requireBoolean(value.streaming, label, 'streaming');
+  const reasoningStream = optionalBoolean(value.reasoningStream, label, 'reasoningStream');
   const webTools = optionalBoolean(value.webTools, label, 'webTools');
   return {
     structuredOutput: requireBoolean(value.structuredOutput, label, 'structuredOutput'),
-    streaming: requireBoolean(value.streaming, label, 'streaming'),
+    streaming,
+    ...(streaming && reasoningStream === true ? { reasoningStream: true } : {}),
     vision: requireBoolean(value.vision, label, 'vision'),
     toolCalling: requireBoolean(value.toolCalling, label, 'toolCalling'),
     harnessTools: requireBoolean(value.harnessTools, label, 'harnessTools'),

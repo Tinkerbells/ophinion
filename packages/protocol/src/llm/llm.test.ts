@@ -6,6 +6,7 @@ import {
   LlmProvidersSchemas,
   LlmRecoverySchemas,
   LlmRecoveryStatusSchema,
+  LlmTaskContentSchemas,
   McpServerConfigSchema,
   PermissionRequestSchema,
   PermissionResponseSchema,
@@ -346,6 +347,7 @@ describe('LLM schemas', () => {
       'permissions',
       'routing',
       'recovery',
+      'taskContent',
     ]);
     expect(llmSyncResources.providers.requestType).toBe('llm.providers.sync.request');
     expect(LlmProvidersSchemas.request.shape.type.value).toBe('llm.providers.sync.request');
@@ -375,6 +377,11 @@ describe('LLM schemas', () => {
       }).admissionPaused,
     ).toBe(true);
     expect(LlmRecoverySchemas.request.shape.type.value).toBe('llm.recovery.sync.request');
+    expect(llmSyncResources.taskContent.kind).toBe('stream');
+    expect(llmSyncResources.taskContent.updateType).toBe('llm.taskContent.update');
+    expect(LlmTaskContentSchemas.request.shape.type.value).toBe('llm.taskContent.sync.request');
+    expect(LlmTaskContentSchemas.response.shape.type.value).toBe('llm.taskContent.sync.response');
+    expect(LlmTaskContentSchemas.update.shape.type.value).toBe('llm.taskContent.update');
   });
 
   test('task record schema round-trip', () => {

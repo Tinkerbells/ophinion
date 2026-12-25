@@ -544,6 +544,106 @@ describe('OpenAI-compatible adapter', () => {
     expect(events.at(-1)?.type).toBe('usage');
   });
 
+  it('streams opt-in reasoning fields separately from answer text', async () => {
+    const stream = sseData(
+      {
+        choices: [
+          {
+            index: 0,
+            delta: { role: 'assistant', reasoning_content: 'plan ' },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        choices: [{ index: 0, delta: { reasoning: 'more' }, finish_reason: null }],
+      },
+      {
+        choices: [{ index: 0, delta: { content: 'answer' }, finish_reason: 'stop' }],
+      },
+      { choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
+      '[DONE]',
+    );
+    const chunks = chunkString(stream, 37);
+    const { fetch } = recordingFetch([
+      makeStreamResponse(chunks),
+      makeStreamResponse(chunks),
+      makeStreamResponse(chunks),
+    ]);
+    const adapter = createOpenAiCompatibleAdapter(makeDeps(fetch));
+    const config = makeConfig({ supportsReasoningStream: true });
+    expect(adapter.capabilities(config).reasoningStream).toBe(true);
+    const events: Array<Record<string, unknown>> = [];
+    const response = await adapter.createClient(config).generate(baseRequest({ stream: true }), {
+      onEvent: (event) => events.push(event as unknown as Record<string, unknown>),
+    });
+    expect(response.text).toBe('answer');
+    expect(
+      events
+        .filter((event) => event.type === 'reasoning_delta' || event.type === 'output_delta')
+        .map((event) => [event.type, event.text]),
+    ).toEqual([
+      ['reasoning_delta', 'plan '],
+      ['reasoning_delta', 'more'],
+      ['output_delta', 'answer'],
+    ]);
+    expect(events.filter((event) => event.type === 'reasoning_delta')).toHaveLength(2);
+
+    const defaultAdapter = createOpenAiCompatibleAdapter(makeDeps(fetch));
+    expect(defaultAdapter.capabilities(makeConfig())).not.toHaveProperty('reasoningStream');
+    const hiddenEvents: Array<Record<string, unknown>> = [];
+    const hidden = await defaultAdapter
+      .createClient(makeConfig())
+      .generate(baseRequest({ stream: true }), {
+        onEvent: (event) => hiddenEvents.push(event as unknown as Record<string, unknown>),
+      });
+    expect(hidden.text).toBe('answer');
+    expect(hiddenEvents.some((event) => event.type === 'reasoning_delta')).toBe(false);
+
+    const disabled = createOpenAiCompatibleAdapter(makeDeps(fetch));
+    expect(disabled.capabilities(makeConfig({ supportsStreaming: false }))).not.toHaveProperty(
+      'reasoningStream',
+    );
+  });
+
+  it('preserves streaming structured output and tool calls with reasoning opt-in', async () => {
+    const stream = sseData(
+      {
+        choices: [
+          {
+            index: 0,
+            delta: { reasoning_content: 'check schema ' },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        choices: [{ index: 0, delta: { content: '{"ok":true}' }, finish_reason: 'stop' }],
+      },
+      '[DONE]',
+    );
+    const { fetch } = recordingFetch([makeStreamResponse(chunkString(stream, 23))]);
+    const adapter = createOpenAiCompatibleAdapter(makeDeps(fetch));
+    const events: Array<Record<string, unknown>> = [];
+    const response = await adapter
+      .createClient(makeConfig({ supportsReasoningStream: true }))
+      .generate(
+        baseRequest({
+          stream: true,
+          responseSchema: {
+            type: 'object',
+            properties: { ok: { type: 'boolean' } },
+            required: ['ok'],
+          },
+        }),
+        { onEvent: (event) => events.push(event as unknown as Record<string, unknown>) },
+      );
+    expect(response.text).toBe('{"ok":true}');
+    expect(response.structured).toEqual({ ok: true });
+    expect(events.some((event) => event.type === 'reasoning_delta')).toBe(true);
+    expect(events.some((event) => event.type === 'output_delta')).toBe(true);
+  });
+
   it('ignores stream requests when streaming is disabled', async () => {
     const { calls, fetch } = recordingFetch([
       makeResponse({

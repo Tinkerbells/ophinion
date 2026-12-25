@@ -401,6 +401,16 @@ export class HarnessExecution {
     if (execution.signal.aborted) abortHarnessFromParent();
     else execution.signal.addEventListener('abort', abortHarnessFromParent, { once: true });
     const onCanonicalEvent = (event: HarnessCanonicalEvent): void => {
+      if (event.type === 'output') {
+        if (capabilities.streaming === true) execution.emitContentDelta('text', event.delta);
+        return;
+      }
+      if (event.type === 'reasoning') {
+        if (capabilities.streaming === true && capabilities.reasoningStream === true) {
+          execution.emitContentDelta('reasoning', event.delta);
+        }
+        return;
+      }
       if (event.type === 'tool_call_finished' && execution.workspace && this.options.workspace) {
         const workspace = this.options.workspace;
         void workspace
@@ -594,6 +604,7 @@ export class HarnessExecution {
     if (execution.toolCalls.total > 0) execution.markToolCalled();
     await this.ensureWorkspaceQuota();
     let structured: JsonValue | undefined;
+    let repairedOutputText: string | undefined;
     if (record.request.responseSchema) {
       const initial = outcome.final.structured ?? outcome.final.text;
       structured = await validateStructuredOutput({
@@ -638,6 +649,11 @@ export class HarnessExecution {
             );
             repairSettled = true;
             await execution.recordProviderUsage(tracker, repaired.usage, pricing, callId);
+            let repairedText = repaired.final?.text ?? '';
+            if (repairedText.length === 0 && repaired.final?.structured !== undefined) {
+              repairedText = JSON.stringify(repaired.final.structured);
+            }
+            if (repairedText.length > 0) repairedOutputText = repairedText;
             return repaired.final?.structured !== undefined
               ? repaired.final.structured
               : (repaired.final?.text ?? '');
@@ -654,7 +670,7 @@ export class HarnessExecution {
         },
       });
     }
-    const text = finalResultText(outcome.final.text, structured);
+    const text = finalResultText(repairedOutputText ?? outcome.final.text, structured);
     const result: TaskResult = {
       text,
       ...(structured !== undefined ? { structured } : {}),

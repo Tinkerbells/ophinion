@@ -110,6 +110,7 @@ export interface ProviderResponse {
 
 export type ProviderEvent =
   | { type: 'output_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
   | {
       type: 'tool_call_delta';
       index: number;
@@ -532,6 +533,7 @@ export interface ModelApiCapabilityOptions {
   structuredOutput: boolean;
   vision: boolean;
   streaming: boolean;
+  reasoningStream?: boolean;
   usageReporting: boolean;
   costReporting: boolean;
   modelDiscovery: boolean;
@@ -544,6 +546,7 @@ export function buildModelApiCapabilities(
   return {
     structuredOutput: options.structuredOutput,
     streaming: options.streaming,
+    ...(options.streaming && options.reasoningStream === true ? { reasoningStream: true } : {}),
     vision: options.vision,
     toolCalling: options.toolCalling,
     harnessTools: false,
@@ -577,6 +580,10 @@ export function readModelCapabilityDefaults(
 
 export function readStreamingSetting(config: ProviderConfig, defaultValue = true): boolean {
   return readBooleanSetting(config, 'supportsStreaming') ?? defaultValue;
+}
+
+export function readReasoningStreamSetting(config: ProviderConfig, defaultValue = false): boolean {
+  return readBooleanSetting(config, 'supportsReasoningStream') ?? defaultValue;
 }
 
 export function readPricing(config: ProviderConfig): ModelPricing | undefined {

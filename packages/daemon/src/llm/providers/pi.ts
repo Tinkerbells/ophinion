@@ -60,7 +60,8 @@ function resolvePiMode(config: PiAdapterConfig): PiMode {
 function piCapabilities(config: PiAdapterConfig): ProviderCapabilities {
   return {
     structuredOutput: false,
-    streaming: false,
+    streaming: true,
+    reasoningStream: true,
     vision: false,
     toolCalling: false,
     harnessTools: true,
@@ -232,6 +233,25 @@ export function createPiAdapter(config: PiAdapterConfig = {}): HarnessAdapter {
     };
 
     const secrets = task.mcpEndpoint ? [task.mcpEndpoint.token] : [];
+    const pushTextDelta = (text: string): void => {
+      if (text.length === 0) return;
+      const delta = boundOutputDelta(text);
+      outputParts.push(delta.delta);
+      collector.push({
+        type: 'output',
+        delta: delta.delta,
+        ...(delta.truncated ? { truncated: true } : {}),
+      });
+    };
+    const pushReasoningDelta = (text: string): void => {
+      if (text.length === 0) return;
+      const delta = boundOutputDelta(text);
+      collector.push({
+        type: 'reasoning',
+        delta: delta.delta,
+        ...(delta.truncated ? { truncated: true } : {}),
+      });
+    };
     // eslint-disable-next-line sonarjs/cognitive-complexity -- pi event dispatch
     const onEvent = (event: JsonObject, control: HarnessStreamControl): void | Promise<void> => {
       const type = firstString(event, 'type') ?? '';
@@ -241,15 +261,33 @@ export function createPiAdapter(config: PiAdapterConfig = {}): HarnessAdapter {
         type === 'assistant_delta' ||
         type === 'text'
       ) {
-        const text = firstString(event, 'text', 'delta') ?? '';
-        if (text.length > 0) {
-          const delta = boundOutputDelta(text);
-          outputParts.push(delta.delta);
-          collector.push({
-            type: 'output',
-            delta: delta.delta,
-            ...(delta.truncated ? { truncated: true } : {}),
-          });
+        pushTextDelta(firstString(event, 'text', 'delta') ?? '');
+        return;
+      }
+      if (
+        type === 'thinking_delta' ||
+        type === 'thought_delta' ||
+        type === 'reasoning_delta' ||
+        type === 'thinking' ||
+        type === 'thought' ||
+        type === 'reasoning'
+      ) {
+        pushReasoningDelta(
+          firstString(event, 'text', 'delta', 'thinking', 'thought', 'reasoning') ?? '',
+        );
+        return;
+      }
+      if (type === 'message_update') {
+        const stream = isRecord(event.assistantMessageEvent)
+          ? event.assistantMessageEvent
+          : undefined;
+        const streamType = stream ? (firstString(stream, 'type') ?? '') : '';
+        if (streamType === 'text_delta') {
+          pushTextDelta(firstString(stream ?? {}, 'delta', 'text') ?? '');
+        } else if (streamType === 'thinking_delta' || streamType === 'thought_delta') {
+          pushReasoningDelta(
+            firstString(stream ?? {}, 'delta', 'thinking', 'thought', 'text') ?? '',
+          );
         }
         return;
       }
