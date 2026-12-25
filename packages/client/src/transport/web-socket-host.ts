@@ -1,6 +1,7 @@
 // New file (not derived from Paseo): WebSocket SyncHost adapter for the local daemon runtime.
 
 import {
+  RUNTIME_DAEMON_ID_MAX_LENGTH,
   RUNTIME_ERROR_TYPE,
   RUNTIME_HELLO_TYPE,
   RUNTIME_PROTOCOL_VERSION,
@@ -358,7 +359,7 @@ class HostSubscription<T extends { subscriptionId?: string }>
  * There is no offline queue.
  */
 export class WebSocketSyncHost implements SyncHost {
-  private readonly token: string;
+  readonly #token: string;
   private readonly clientId: string;
   private readonly createSocket: () => WebSocketLike;
   private readonly requestTimeoutMs: number;
@@ -372,6 +373,7 @@ export class WebSocketSyncHost implements SyncHost {
   private readonly bridge: HostSubscriptionBridge;
 
   private currentStatus: WebSocketSyncHostStatus = 'closed';
+  private currentDaemonId: string | null = null;
   private socket: WebSocketLike | null = null;
   private handshake: HandshakeState | null = null;
   private requestCounter = 0;
@@ -394,7 +396,7 @@ export class WebSocketSyncHost implements SyncHost {
     if (desktopBridge === undefined && options.url === undefined) {
       throw new TypeError('WebSocketSyncHost requires a url or a desktopBridge channel');
     }
-    this.token = options.token;
+    this.#token = options.token;
     this.clientId = options.clientId ?? createClientId();
     this.requestTimeoutMs = requestTimeoutMs;
     this.maxPendingRequests = maxPendingRequests;
@@ -433,6 +435,11 @@ export class WebSocketSyncHost implements SyncHost {
 
   get status(): WebSocketSyncHostStatus {
     return this.currentStatus;
+  }
+
+  /** Stable daemon identity from the current accepted welcome; null while not connected. */
+  get daemonId(): string | null {
+    return this.currentDaemonId;
   }
 
   addStatusListener(listener: WebSocketStatusListener): () => void {
@@ -566,6 +573,7 @@ export class WebSocketSyncHost implements SyncHost {
     this.rejectAllPending(disposedError);
     for (const subscription of this.subscriptions.values()) subscription.disposeSilently();
     this.subscriptions.clear();
+    this.currentDaemonId = null;
     this.setStatus('closed');
     this.statusListeners.clear();
   }
@@ -616,7 +624,7 @@ export class WebSocketSyncHost implements SyncHost {
       type: RUNTIME_HELLO_TYPE,
       requestId,
       clientId: this.clientId,
-      token: this.token,
+      token: this.#token,
       protocolVersion: RUNTIME_PROTOCOL_VERSION,
     };
     try {
@@ -736,6 +744,14 @@ export class WebSocketSyncHost implements SyncHost {
       );
       return;
     }
+    const rawDaemonId = 'daemonId' in payload ? payload.daemonId : undefined;
+    this.currentDaemonId =
+      typeof rawDaemonId === 'string' &&
+      rawDaemonId.length > 0 &&
+      rawDaemonId.length <= RUNTIME_DAEMON_ID_MAX_LENGTH &&
+      rawDaemonId.trim().length > 0
+        ? rawDaemonId
+        : null;
     this.clearHandshake();
     this.retryPolicy.reset();
     this.setStatus('connected');
@@ -799,6 +815,7 @@ export class WebSocketSyncHost implements SyncHost {
 
   private detachSocket(socket: WebSocketLike, closeSocket: boolean): void {
     if (this.socket === socket) this.socket = null;
+    this.currentDaemonId = null;
     this.clearHandshake();
     socket.onopen = null;
     socket.onmessage = null;

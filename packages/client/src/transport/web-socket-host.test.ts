@@ -237,6 +237,54 @@ describe('WebSocketSyncHost', () => {
     host.dispose();
   });
 
+  test('welcome exposes a stable optional daemonId and ignores malformed values safely', () => {
+    const first = createHarness();
+    const firstSocket = first.sockets[0]!;
+    firstSocket.open();
+    const firstHello = firstSocket.lastJson();
+    expect(first.host.daemonId).toBeNull();
+    firstSocket.emit({
+      type: RUNTIME_WELCOME_TYPE,
+      payload: {
+        requestId: firstHello.requestId,
+        protocolVersion: RUNTIME_PROTOCOL_VERSION,
+        serverVersion: '0.1.0',
+        connectionId: 'conn-1',
+        daemonId: 'daemon-identity-1234567890',
+      },
+    });
+    expect(first.host.status).toBe('connected');
+    expect(first.host.daemonId).toBe('daemon-identity-1234567890');
+    firstSocket.serverClose();
+    expect(first.host.status).toBe('reconnecting');
+    expect(first.host.daemonId).toBeNull();
+    first.host.dispose();
+    expect(first.host.daemonId).toBeNull();
+
+    const missing = createHarness();
+    openAndWelcome(missing);
+    expect(missing.host.daemonId).toBeNull();
+    missing.host.dispose();
+
+    const malformed = createHarness();
+    const malformedSocket = malformed.sockets[0]!;
+    malformedSocket.open();
+    const hello = malformedSocket.lastJson();
+    malformedSocket.emit({
+      type: RUNTIME_WELCOME_TYPE,
+      payload: {
+        requestId: hello.requestId,
+        protocolVersion: RUNTIME_PROTOCOL_VERSION,
+        serverVersion: '0.1.0',
+        connectionId: 'conn-1',
+        daemonId: '   ',
+      },
+    });
+    expect(malformed.host.status).toBe('connected');
+    expect(malformed.host.daemonId).toBeNull();
+    malformed.host.dispose();
+  });
+
   test('handshake protocol version mismatch reports unsupported, closes and stops reconnect', () => {
     const { host, sockets, errors, scheduler } = createHarness();
     const socket = sockets[0]!;

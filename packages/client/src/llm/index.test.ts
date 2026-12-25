@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import type { PermissionRequest, ProviderConfigSnapshot } from '@ophinion/protocol/llm';
+import type {
+  PermissionRequest,
+  ProviderConfigSnapshot,
+  TaskRecord,
+  TaskSubmitRequest,
+} from '@ophinion/protocol/llm';
 import { llmSyncResources } from '@ophinion/protocol/llm';
 import { SyncedStoreRegistry, SyncRpcError } from '../sync/index.js';
 import { FakeHost } from '../sync/test-utils/fake-host.js';
@@ -43,6 +48,36 @@ const provider = (
   consents: { hostTools: false, network: false },
   secretPresence: { apiKey: true },
 });
+
+function taskRecord(id: string): TaskRecord {
+  return {
+    id,
+    callerId: 'local',
+    idempotencyKey: `key-${id}`,
+    payloadHash: 'hash',
+    purpose: 'chat',
+    request: { messages: [{ role: 'user', content: 'hi' }] },
+    routeSnapshot: {
+      configId: 'cfg-1',
+      providerType: 'omp',
+      model: 'model-a',
+      toolPolicy: { preapproved: [], unmatched: 'deny' },
+      fallbacks: [],
+    },
+    budget: { maxWallMs: 10_000 },
+    deadlineAt: '2030-01-01T00:00:00.000Z',
+    status: 'running',
+    attempts: 0,
+    createdAt: '2026-12-25T00:00:00.000Z',
+    result: null,
+    error: null,
+    usage: null,
+    toolCalls: { total: 0, events: [] },
+    permissionSummary: { requested: 0, allowed: 0, denied: 0, timedOut: 0 },
+    workspaceId: null,
+    schemaVersion: 1,
+  };
+}
 
 const pendingPermission: PermissionRequest = {
   id: 'perm-1',
@@ -140,7 +175,6 @@ describe('client LLM sync helpers', () => {
     await hostB.subscriptions[0]?.waitForObserver();
     await hostB.subscriptions[1]?.waitForObserver();
 
-    const secret = 'sk-client-must-never-see';
     const initialProvider = provider('ollama-local', 'ready');
     hostA.acceptObserve(0, snapshotPayload('e1', 1, [initialProvider]));
     hostB.acceptObserve(0, snapshotPayload('e1', 1, [initialProvider]));
@@ -152,7 +186,6 @@ describe('client LLM sync helpers', () => {
       apiKey: true,
     });
     expect(storesB.providers.getSnapshot().data?.byId.get('ollama-local')).toBeDefined();
-    expect(JSON.stringify(storesA.providers.getSnapshot().data)).not.toContain(secret);
 
     const subA = hostA.subscriptions[0]!;
     const subB = hostB.subscriptions[0]!;
@@ -371,11 +404,38 @@ describe('client LLM sync helpers', () => {
         },
       ),
     ).toMatchObject({ snapshot: { allowPrivateNetwork: true } });
+    const submitRequestBody: TaskSubmitRequest = {
+      idempotencyKey: 'key-task-1',
+      purpose: 'chat',
+      messages: [{ role: 'user', content: 'hi' }],
+      budget: { maxWallMs: 10_000 },
+      deadlineAt: '2030-01-01T00:00:00.000Z',
+      route: { configId: 'cfg-1', model: 'openai/gpt-4o' },
+    };
+    const submitPromise = client.submitTask(submitRequestBody);
+    const submitRequest = host.requests.at(-1)!;
+    expect(submitRequest.message).toEqual({
+      type: LLM_SETTINGS_REQUEST_TYPE,
+      requestId: submitRequest.message.requestId,
+      action: 'submitTask',
+      args: submitRequestBody,
+    });
+    submitRequest.resolve({
+      requestId: submitRequest.message.requestId,
+      action: 'submitTask',
+      result: { taskId: 'task-1', status: 'queued', deduplicated: false },
+      error: null,
+    });
+    await expect(submitPromise).resolves.toEqual({
+      taskId: 'task-1',
+      status: 'queued',
+      deduplicated: false,
+    });
     expect(
       await callWithResult('getTask', () => client.getTask('task-1'), {
-        task: { id: 'task-1' },
+        task: taskRecord('task-1'),
       }),
-    ).toEqual({ task: { id: 'task-1' } });
+    ).toEqual({ task: taskRecord('task-1') });
     expect(
       await callWithResult('cancelTask', () => client.cancelTask('task-1'), {
         taskId: 'task-1',
@@ -422,5 +482,54 @@ describe('client LLM sync helpers', () => {
       client.respondToPermission({ requestId: 'perm-1', decision: 'maybe' as never }),
     ).rejects.toBeInstanceOf(LlmSettingsError);
     expect(host.requests).toHaveLength(beforeInvalid);
+
+    const beforeMalformed = host.requests.length;
+    for (const malformed of [
+      { action: 'getTask', result: { task: taskRecord('task-1') }, error: null },
+      { requestId: 42, action: 'getTask', result: { task: taskRecord('task-1') }, error: null },
+      {
+        requestId: 'wrong',
+        action: 'getTask',
+        result: { task: taskRecord('task-1') },
+        error: null,
+      },
+      { requestId: 'req-bad', action: 7, result: { task: taskRecord('task-1') }, error: null },
+      {
+        requestId: 'req-bad',
+        action: 'cancelTask',
+        result: { taskId: 'task-1', status: 'cancelled', cancelled: true },
+        error: null,
+      },
+      { requestId: 'req-bad', action: 'getTask', error: null },
+    ]) {
+      const promise = client.getTask('task-1');
+      const requestId = host.requests.at(-1)!.message.requestId as string;
+      const payload =
+        'requestId' in malformed
+          ? {
+              ...malformed,
+              requestId: malformed.requestId === 'req-bad' ? requestId : malformed.requestId,
+            }
+          : malformed;
+      host.requests.at(-1)!.resolve(payload);
+      await expect(promise).rejects.toMatchObject({
+        name: 'LlmSettingsError',
+        envelope: { code: 'internal' },
+      });
+    }
+    expect(host.requests.slice(beforeMalformed)).toHaveLength(6);
+
+    const badEnvelope = client.getTask('task-1');
+    const badEnvelopeRequest = host.requests.at(-1)!;
+    badEnvelopeRequest.resolve({
+      requestId: badEnvelopeRequest.message.requestId,
+      action: 'getTask',
+      result: null,
+      error: { code: 'internal', message: 'x'.repeat(10_000), retryable: false },
+    });
+    await expect(badEnvelope).rejects.toMatchObject({
+      name: 'LlmSettingsError',
+      envelope: { code: 'internal', message: 'Settings response error is malformed' },
+    });
   });
 });

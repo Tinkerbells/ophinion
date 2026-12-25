@@ -28,6 +28,21 @@ export {
   type PersistedSyncState,
   type SyncPersistence,
 } from './persistence.js';
+export {
+  DEFAULT_PERSISTENT_CACHE_MAX_BYTES,
+  DEFAULT_PERSISTENT_CACHE_MAX_ENTRIES,
+  PERSISTENT_CACHE_KEY_PREFIX,
+  PERSISTENT_CACHE_VERSION,
+  createDaemonMemoryPersistence,
+  createPersistentSyncPersistence,
+  normalizeDaemonId,
+  partitionPrefixOf,
+  type AsyncKeyValueStorage,
+  type DaemonMemoryFallbackOptions,
+  type ManagedSyncPersistence,
+  type PersistedStateSanitizer,
+  type PersistentSyncPersistenceOptions,
+} from './persistent-persistence.js';
 export { RetryPolicy, type RetryPolicyOptions, type RetryScheduler } from './backoff.js';
 export {
   DEFAULT_MAX_REJECTED,

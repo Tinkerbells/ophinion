@@ -16,9 +16,13 @@ import type {
   PermissionSyncMeta,
   ProviderConfig,
   ProviderConfigSnapshot,
+  ProviderModelCuration,
+  ProviderTypesResult,
   RoutingConfig,
   TaskRecord,
   TaskStatus,
+  TaskSubmitRequest,
+  TaskSubmitResponse,
   ToolGrants,
   ToolGroup,
   ToolGroupState,
@@ -28,8 +32,30 @@ import type {
   WebConfigSnapshot,
   WebConfigUpdate,
 } from '@ophinion/protocol/llm';
-import { isLlmErrorCode, llmSyncResources } from '@ophinion/protocol/llm';
+import {
+  LLM_ERROR_DETAILS_MAX_ENTRIES,
+  LLM_ERROR_DETAILS_MAX_KEY_LENGTH,
+  LLM_ERROR_DETAILS_MAX_STRING_LENGTH,
+  LLM_ERROR_DOMAIN_CODE_MAX_LENGTH,
+  LLM_ERROR_MESSAGE_MAX_LENGTH,
+  LLM_ID_MAX_LENGTH,
+  isLlmErrorCode,
+  llmSyncResources,
+} from '@ophinion/protocol/llm';
 import type { CollectionState, SyncedStoreRegistry, SyncHost, SyncStore } from '../sync/index.js';
+import { SyncRpcError } from '../sync/index.js';
+import { LlmSettingsError } from './errors.js';
+import {
+  parseProviderModelCuration,
+  parseProviderSnapshotResult,
+  parseProviderTypesResult,
+  parseTaskCancelResult,
+  parseTaskQueryResult,
+  parseTaskSubmitRequest,
+  parseTaskSubmitResult,
+} from './validation.js';
+
+export { LlmSettingsError } from './errors.js';
 
 export interface LlmSyncStores {
   readonly providers: SyncStore<CollectionState<ProviderConfigSnapshot, null>>;
@@ -60,6 +86,8 @@ export const LLM_SETTINGS_RESPONSE_TYPE = 'llm.settings.response';
 
 export const LLM_SETTINGS_ACTIONS = [
   'setProviderConfig',
+  'setProviderModels',
+  'getProviderTypes',
   'removeProviderConfig',
   'setSecret',
   'clearSecret',
@@ -75,6 +103,7 @@ export const LLM_SETTINGS_ACTIONS = [
   'setConsent',
   'setWebConfig',
   'respondToPermission',
+  'submitTask',
   'getTask',
   'cancelTask',
 ] as const;
@@ -90,6 +119,8 @@ export type LlmSettingsSetGrantArgs =
 
 export interface LlmSettingsResults {
   setProviderConfig: { snapshot: ProviderConfigSnapshot };
+  setProviderModels: { snapshot: ProviderConfigSnapshot };
+  getProviderTypes: ProviderTypesResult;
   removeProviderConfig: { configId: string; removed: true };
   setSecret: {
     target: LlmSettingsSecretTarget;
@@ -122,24 +153,19 @@ export interface LlmSettingsResults {
   };
   setWebConfig: { snapshot: WebConfigSnapshot };
   respondToPermission: { resolution: PermissionResolution };
+  submitTask: TaskSubmitResponse;
   getTask: { task: TaskRecord };
   cancelTask: { taskId: string; status: TaskStatus; cancelled: boolean };
-}
-
-/** Structured gateway error returned by `llm.settings.response`; transport failures stay SyncRpcError. */
-export class LlmSettingsError extends Error {
-  readonly envelope: LlmErrorEnvelope;
-
-  constructor(envelope: LlmErrorEnvelope) {
-    super(envelope.message);
-    this.name = 'LlmSettingsError';
-    this.envelope = envelope;
-  }
 }
 
 export interface LlmSettingsClientOptions {
   requestIdFactory?: () => string;
   timeoutMs?: number;
+  /**
+   * Optional connection gate. When present and returning false, commands reject with a
+   * retryable unavailable SyncRpcError without sending anything on the wire.
+   */
+  isConnected?: () => boolean;
 }
 
 let requestCounter = 0;
@@ -149,34 +175,71 @@ function defaultRequestId(): string {
   return `llm-settings-${requestCounter}`;
 }
 
+type ErrorDetailValue = string | number | boolean | null;
+type ErrorDetailsResult =
+  | { readonly ok: true; readonly details: Record<string, ErrorDetailValue> | undefined }
+  | { readonly ok: false };
+
+function readErrorDetail(key: string, entry: unknown): ErrorDetailValue | undefined {
+  if (key.length === 0 || key.length > LLM_ERROR_DETAILS_MAX_KEY_LENGTH) return undefined;
+  if (typeof entry === 'string') {
+    return entry.length <= LLM_ERROR_DETAILS_MAX_STRING_LENGTH ? entry : undefined;
+  }
+  if (typeof entry === 'number') return Number.isFinite(entry) ? entry : undefined;
+  if (typeof entry === 'boolean' || entry === null) return entry;
+  return undefined;
+}
+
+function readErrorDetails(value: unknown): ErrorDetailsResult {
+  if (value === undefined) return { ok: true, details: undefined };
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { ok: false };
+  const entries = Object.entries(value);
+  if (entries.length > LLM_ERROR_DETAILS_MAX_ENTRIES) return { ok: false };
+  const details: Record<string, ErrorDetailValue> = {};
+  for (const [key, entry] of entries) {
+    const parsed = readErrorDetail(key, entry);
+    if (parsed === undefined) return { ok: false };
+    details[key] = parsed;
+  }
+  return { ok: true, details };
+}
+
+function readDomainCode(
+  value: unknown,
+): { ok: true; domainCode: string | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, domainCode: undefined };
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > LLM_ERROR_DOMAIN_CODE_MAX_LENGTH
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, domainCode: value };
+}
+
 function readErrorEnvelope(value: unknown): LlmErrorEnvelope | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   if (!('code' in value) || !('message' in value) || !('retryable' in value)) return null;
   if (!isLlmErrorCode(value.code) || typeof value.message !== 'string') return null;
-  if (typeof value.retryable !== 'boolean') return null;
-  const envelope: LlmErrorEnvelope = {
+  if (
+    value.message.length === 0 ||
+    value.message.length > LLM_ERROR_MESSAGE_MAX_LENGTH ||
+    typeof value.retryable !== 'boolean'
+  ) {
+    return null;
+  }
+  const domainCode = readDomainCode('domainCode' in value ? value.domainCode : undefined);
+  if (!domainCode.ok) return null;
+  const details = readErrorDetails('details' in value ? value.details : undefined);
+  if (!details.ok) return null;
+  return {
     code: value.code,
     message: value.message,
     retryable: value.retryable,
+    ...(domainCode.domainCode !== undefined ? { domainCode: domainCode.domainCode } : {}),
+    ...(details.details !== undefined ? { details: details.details } : {}),
   };
-  if ('domainCode' in value && typeof value.domainCode === 'string') {
-    envelope.domainCode = value.domainCode;
-  }
-  if ('details' in value && typeof value.details === 'object' && value.details !== null) {
-    const details: Record<string, string | number | boolean | null> = {};
-    for (const [key, entry] of Object.entries(value.details)) {
-      if (
-        typeof entry === 'string' ||
-        typeof entry === 'number' ||
-        typeof entry === 'boolean' ||
-        entry === null
-      ) {
-        details[key] = entry;
-      }
-    }
-    envelope.details = details;
-  }
-  return envelope;
 }
 
 function requireNonEmptyString(value: unknown, label: string): string {
@@ -188,6 +251,60 @@ function requireNonEmptyString(value: unknown, label: string): string {
     });
   }
   return value;
+}
+
+const MAX_PROVIDER_TYPE_FILTER = 128;
+
+function requireCommandId(value: unknown, label: string): string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > LLM_ID_MAX_LENGTH ||
+    value.trim().length === 0
+  ) {
+    throw new LlmSettingsError({
+      code: 'invalid_request',
+      message: `${label} must be a bounded non-empty identifier`,
+      retryable: false,
+    });
+  }
+  return value;
+}
+
+function validateCommandInput<T>(parse: () => T): T {
+  try {
+    return parse();
+  } catch (error) {
+    throw new LlmSettingsError({
+      code: 'invalid_request',
+      message: error instanceof Error ? error.message : 'Command arguments are malformed',
+      retryable: false,
+    });
+  }
+}
+
+function validateProviderTypeFilter(types: string[] | undefined): string[] | undefined {
+  if (types === undefined) return undefined;
+  if (!Array.isArray(types) || types.length > MAX_PROVIDER_TYPE_FILTER) {
+    throw new LlmSettingsError({
+      code: 'invalid_request',
+      message: `types must be an array of at most ${MAX_PROVIDER_TYPE_FILTER} ids`,
+      retryable: false,
+    });
+  }
+  const seen = new Set<string>();
+  return types.map((entry) => {
+    const type = requireCommandId(entry, 'provider type');
+    if (seen.has(type)) {
+      throw new LlmSettingsError({
+        code: 'invalid_request',
+        message: 'types must be unique',
+        retryable: false,
+      });
+    }
+    seen.add(type);
+    return type;
+  });
 }
 
 function validatePermissionResponse(response: PermissionResponse): PermissionResponse {
@@ -238,17 +355,26 @@ export class LlmSettingsClient {
   private readonly host: SyncHost;
   private readonly requestIdFactory: () => string;
   private readonly timeoutMs: number | undefined;
+  private readonly isConnected: (() => boolean) | undefined;
 
   constructor(host: SyncHost, options: LlmSettingsClientOptions = {}) {
     this.host = host;
     this.requestIdFactory = options.requestIdFactory ?? defaultRequestId;
     this.timeoutMs = options.timeoutMs;
+    this.isConnected = options.isConnected;
   }
 
   async request<A extends LlmSettingsAction>(
     action: A,
     args: unknown,
   ): Promise<LlmSettingsResults[A]> {
+    if (this.isConnected && !this.isConnected()) {
+      throw new SyncRpcError({
+        code: 'unavailable',
+        message: 'Not connected to the daemon',
+        retryable: true,
+      });
+    }
     const requestId = this.requestIdFactory();
     const message = { type: LLM_SETTINGS_REQUEST_TYPE, requestId, action, args };
     const raw = await this.host.request(message, LLM_SETTINGS_RESPONSE_TYPE, {
@@ -262,14 +388,14 @@ export class LlmSettingsClient {
         retryable: false,
       });
     }
-    if ('requestId' in raw && typeof raw.requestId === 'string' && raw.requestId !== requestId) {
+    if (!('requestId' in raw) || typeof raw.requestId !== 'string' || raw.requestId !== requestId) {
       throw new LlmSettingsError({
         code: 'internal',
-        message: 'Settings response requestId does not match',
+        message: 'Settings response requestId is missing or does not match',
         retryable: false,
       });
     }
-    if ('action' in raw && typeof raw.action === 'string' && raw.action !== action) {
+    if ('action' in raw && raw.action !== action) {
       throw new LlmSettingsError({
         code: 'internal',
         message: 'Settings response action does not match',
@@ -286,23 +412,48 @@ export class LlmSettingsClient {
         },
       );
     }
-    if (!('result' in raw)) {
+    if (!('result' in raw) || raw.result === undefined) {
       throw new LlmSettingsError({
         code: 'internal',
         message: 'Settings response is missing a result',
         retryable: false,
       });
     }
-    const result = raw.result as LlmSettingsResults[A];
-    return result;
+    return validateResultForAction(action, raw.result);
   }
 
   setProviderConfig(config: ProviderConfig): Promise<LlmSettingsResults['setProviderConfig']> {
     return this.request('setProviderConfig', { config });
   }
 
-  removeProviderConfig(configId: string): Promise<LlmSettingsResults['removeProviderConfig']> {
-    return this.request('removeProviderConfig', { configId });
+  async setProviderModels(
+    configId: string,
+    models: ProviderModelCuration,
+  ): Promise<LlmSettingsResults['setProviderModels']> {
+    const validatedConfigId = requireCommandId(configId, 'configId');
+    const validatedModels = validateCommandInput(() =>
+      parseProviderModelCuration(models, 'provider model curation'),
+    );
+    return this.request('setProviderModels', {
+      configId: validatedConfigId,
+      models: validatedModels,
+    });
+  }
+
+  async getProviderTypes(types?: string[]): Promise<LlmSettingsResults['getProviderTypes']> {
+    const validatedTypes = validateProviderTypeFilter(types);
+    return this.request(
+      'getProviderTypes',
+      validatedTypes === undefined ? {} : { types: validatedTypes },
+    );
+  }
+
+  async removeProviderConfig(
+    configId: string,
+  ): Promise<LlmSettingsResults['removeProviderConfig']> {
+    return this.request('removeProviderConfig', {
+      configId: requireCommandId(configId, 'configId'),
+    });
   }
 
   setSecret(
@@ -322,12 +473,12 @@ export class LlmSettingsClient {
     return this.request('clearSecret', { target, id, key });
   }
 
-  testProvider(configId: string): Promise<LlmSettingsResults['testProvider']> {
-    return this.request('testProvider', { configId });
+  async testProvider(configId: string): Promise<LlmSettingsResults['testProvider']> {
+    return this.request('testProvider', { configId: requireCommandId(configId, 'configId') });
   }
 
-  refreshCatalog(configId: string): Promise<LlmSettingsResults['refreshCatalog']> {
-    return this.request('refreshCatalog', { configId });
+  async refreshCatalog(configId: string): Promise<LlmSettingsResults['refreshCatalog']> {
+    return this.request('refreshCatalog', { configId: requireCommandId(configId, 'configId') });
   }
 
   setMcpServer(mutation: McpServerMutation): Promise<LlmSettingsResults['setMcpServer']> {
@@ -375,12 +526,54 @@ export class LlmSettingsClient {
     return this.request('respondToPermission', validatePermissionResponse(response));
   }
 
-  getTask(taskId: string): Promise<LlmSettingsResults['getTask']> {
-    return this.request('getTask', { taskId });
+  async submitTask(request: TaskSubmitRequest): Promise<LlmSettingsResults['submitTask']> {
+    return this.request(
+      'submitTask',
+      validateCommandInput(() => parseTaskSubmitRequest(request)),
+    );
   }
 
-  cancelTask(taskId: string): Promise<LlmSettingsResults['cancelTask']> {
-    return this.request('cancelTask', { taskId });
+  async getTask(taskId: string): Promise<LlmSettingsResults['getTask']> {
+    return this.request('getTask', { taskId: requireCommandId(taskId, 'taskId') });
+  }
+
+  async cancelTask(taskId: string): Promise<LlmSettingsResults['cancelTask']> {
+    return this.request('cancelTask', { taskId: requireCommandId(taskId, 'taskId') });
+  }
+}
+
+function validateResultForAction<A extends LlmSettingsAction>(
+  action: A,
+  result: unknown,
+): LlmSettingsResults[A] {
+  try {
+    if (action === 'getProviderTypes') {
+      return parseProviderTypesResult(result) as LlmSettingsResults[A];
+    }
+    if (action === 'submitTask') {
+      return parseTaskSubmitResult(result) as LlmSettingsResults[A];
+    }
+    if (action === 'getTask') {
+      return parseTaskQueryResult(result) as LlmSettingsResults[A];
+    }
+    if (action === 'cancelTask') {
+      return parseTaskCancelResult(result) as LlmSettingsResults[A];
+    }
+    if (
+      action === 'setProviderConfig' ||
+      action === 'setProviderModels' ||
+      action === 'testProvider' ||
+      action === 'refreshCatalog'
+    ) {
+      return parseProviderSnapshotResult(result) as LlmSettingsResults[A];
+    }
+    return result as LlmSettingsResults[A];
+  } catch (error) {
+    throw new LlmSettingsError({
+      code: 'internal',
+      message: error instanceof Error ? error.message : 'Malformed settings response',
+      retryable: false,
+    });
   }
 }
 
@@ -391,10 +584,55 @@ export function createLlmSettingsClient(
   return new LlmSettingsClient(host, options);
 }
 
-export { SyncRpcError } from '../sync/index.js';
+export { SyncRpcError };
 export { llmSyncResources } from '@ophinion/protocol/llm';
+export {
+  ProviderCatalogController,
+  classifyProviderCatalog,
+  createProviderCatalogController,
+  DEFAULT_PROVIDER_FRESHNESS_WINDOW_MS,
+  type ProviderCatalogCommands,
+  type ProviderCatalogControllerOptions,
+  type ProviderCatalogError,
+  type ProviderCatalogFreshness,
+  type ProviderCatalogFreshnessOptions,
+  type ProviderCatalogFreshnessReason,
+  type ProviderCatalogRefreshOutcome,
+  type ProviderCatalogView,
+  type ProviderRefreshBackoff,
+} from './provider-catalog.js';
+export {
+  createProviderTypesCache,
+  type ProviderTypesCache,
+  type ProviderTypesCacheOptions,
+} from './provider-types-cache.js';
+export {
+  createLlmProviderSyncPersistence,
+  LLM_PERSISTENT_PARTITIONS,
+  type LlmProviderSyncPersistenceOptions,
+} from './persistence.js';
+export {
+  DEFAULT_LLM_TASK_POLL_FACTOR,
+  DEFAULT_LLM_TASK_POLL_INITIAL_MS,
+  DEFAULT_LLM_TASK_POLL_MAX_MS,
+  LLM_ROUTE_ID_MAX_LENGTH,
+  LLM_ROUTE_ID_SEPARATOR,
+  decodeLlmRouteId,
+  encodeLlmRouteId,
+  isTerminalTaskStatus,
+  runLlmTask,
+  waitForLlmTask,
+  type LlmTaskClient,
+  type LlmTaskOutcome,
+  type LlmTaskPollBackoff,
+  type LlmTaskRunOptions,
+  type LlmTaskSubmitClient,
+  type LlmTaskWaitOptions,
+} from './tasks.js';
+export type { AsyncKeyValueStorage, ManagedSyncPersistence } from '../sync/index.js';
 export type {
   CallerGrants,
+  CatalogModel,
   PermissionRequest,
   PermissionResponse,
   PermissionResolution,
@@ -402,12 +640,20 @@ export type {
   ProviderCatalog,
   ProviderConfig,
   ProviderConfigField,
+  ProviderConfigFieldVisibility,
+  ProviderConfigOption,
   ProviderConfigSnapshot,
+  ProviderConfigValue,
+  ProviderManualModel,
+  ProviderModelCuration,
   ProviderStatus,
+  ProviderTypeMetadata,
+  ProviderTypesResult,
   Route,
   RoutingConfig,
   TaskRecord,
   TaskRequest,
+  TaskRoute,
   TaskStatus,
   TaskSubmitRequest,
   TaskSubmitResponse,
