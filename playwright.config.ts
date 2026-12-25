@@ -11,6 +11,11 @@ export default defineConfig({
     { name: 'stories', testMatch: /storylite.*\.spec\.ts/, use: { baseURL: stories } },
     { name: 'reading', testMatch: /reading.*\.spec\.ts/, use: { baseURL: production } },
     { name: 'shell', testMatch: /app-shell.*\.spec\.ts/, use: { baseURL: production } },
+    {
+      name: 'practice',
+      testMatch: /practice.*\.spec\.ts/,
+      use: { baseURL: production, trace: 'off' },
+    },
   ],
   webServer: [
     {

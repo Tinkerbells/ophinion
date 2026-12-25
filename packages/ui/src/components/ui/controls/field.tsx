@@ -30,6 +30,7 @@ export interface FieldProps {
   onChangeText: (value: string) => void;
   error?: string | null;
   multiline?: boolean;
+  secureTextEntry?: boolean;
   placeholder?: string;
   large?: boolean;
   autoFocus?: boolean;
@@ -40,7 +41,7 @@ export interface SearchInputHandle {
   focus(): void;
 }
 
-export interface SearchFieldProps extends Omit<FieldProps, 'multiline'> {
+export interface SearchFieldProps extends Omit<FieldProps, 'multiline' | 'secureTextEntry'> {
   clearLabel?: string;
   inputRef?: Ref<SearchInputHandle>;
 }
@@ -159,6 +160,7 @@ export function Field({
   onChangeText,
   error = null,
   multiline = false,
+  secureTextEntry = false,
   placeholder,
   large = false,
   autoFocus = false,
@@ -184,7 +186,11 @@ export function Field({
         onChangeText={onChangeText}
         placeholder={placeholder}
         placeholderTextColor={colors.foregroundMuted}
-        multiline={multiline}
+        multiline={multiline && !secureTextEntry}
+        secureTextEntry={secureTextEntry}
+        autoCapitalize={secureTextEntry ? 'none' : undefined}
+        autoComplete={secureTextEntry ? 'off' : undefined}
+        autoCorrect={secureTextEntry ? false : undefined}
         autoFocus={autoFocus}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}

@@ -107,6 +107,10 @@ transaction; disabling a plugin never leaves the core inconsistent.
   a write side effect is idempotent by transaction id).
 - Every LLM call has a budget and timeout; budget exhaustion is an explicit error to the user,
   not a silent "no answer".
+  The gateway checks the current local day's recorded spend before each call, including tool
+  continuations, retries, repairs and fallbacks. Raising the cap or starting a new day allows
+  calls again. Calls already in flight can still incur charges. Unpriced calls count as unknown,
+  not free. Removing a completed task does not reset daily spending.
 - **Stepwise degradation:** no network/LLM → manual graph, questions, and repetitions work, generation
   waits; a plugin failed or is disabled → its panels and tasks are unavailable, the core and other plugins
   work; a tool source or MCP server unavailable, or a tool not granted → the affected task fails
@@ -132,6 +136,10 @@ the loop is available without network and whether recorded attempts are lost.
 
 ## 8. Observability
 
+- The local daemon writes task outcomes and queue health events to `runtime/daemon.log` under
+  the data directory. It keeps one rotated copy, with a default limit of 1 MiB per file.
+  A log write failure does not interrupt learning or generation.
+
 - Structured daemon logs: transactions and their rejections, plugin start/stop, LLM calls
   (duration, outcome, cost), tool-call events (source, name, category, duration, status; arguments
   and results excluded by default), permission decisions (tool, decision, duration; input
@@ -146,6 +154,12 @@ the loop is available without network and whether recorded attempts are lost.
   enough to debug scheduler regressions.
 
 ## 9. Upgrade and migration
+
+- On upgrade, retained task usage seeds the daily spending ledger. Charges from tasks already
+  deleted before the upgrade cannot be reconstructed. Back up the entire `llm/` directory
+  with the daemon stopped and restore it together with the matching binary on rollback.
+  If a complete spending record is corrupt, provider calls stay blocked until the ledger is
+  repaired and reloaded. Do not delete `llm/usage.log` to clear the error.
 
 - Daemon and clients upgrade independently; the protocol is versioned, incompatible pairs
   are rejected at handshake with a clear message.

@@ -20,9 +20,16 @@ import type {
 } from '@ophinion/protocol/sync/descriptor';
 import { type RetryPolicy } from './backoff.js';
 import { createCollectionReducer } from './collection-reducer.js';
-import { SyncRpcError, type SyncHost, type SyncRequestMessage } from './host.js';
+import {
+  SyncRpcError,
+  isSyncErrorEnvelope,
+  isSyncUpdatePayload,
+  type SyncHost,
+  type SyncRequestMessage,
+} from './host.js';
 import type {
   OptimisticOverlayStore,
+  OverlayReconcileMeta,
   SyncOptimisticHandle,
   SyncOptimisticOverlay,
 } from './overlays.js';
@@ -121,6 +128,20 @@ interface SubHolder {
   stopped: boolean;
 }
 
+interface ReconcileWaiter {
+  readonly minRequestSeq: number;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+}
+
+interface CatchUpProgress {
+  completePasses: number;
+  previousCompleteHead: { epoch: string; headSyncId: number } | null;
+}
+
+type CatchUpStep =
+  { kind: 'dead' } | { kind: 'done' } | { kind: 'continue'; view: SyncView | null };
+
 const NO_PENDING: ReadonlySet<string> = Object.freeze(new Set<string>());
 const EMPTY_REJECTED: ReadonlyMap<string, SyncErrorEnvelope> = new Map();
 const LOADING: SyncSnapshot<never> = Object.freeze({
@@ -135,6 +156,8 @@ const LOADING: SyncSnapshot<never> = Object.freeze({
 
 /** Catch-up passes that may end with the same stuck head frame before dropping only that frame. */
 const MAX_CATCH_UP_STUCK_HEAD_PASSES = 2;
+/** Backstop for committed overlays that never reconcile while catch-up keeps making progress. */
+const MAX_CATCH_UP_COMMIT_PASSES = 8;
 
 export class SyncPartition<TState = unknown> {
   readonly key: string;
@@ -159,6 +182,7 @@ export class SyncPartition<TState = unknown> {
   private generation = 0;
   /** Monotonic counter incremented before every request sent for this partition. */
   private syncRequestSeq = 0;
+  private reconcileWaiters: ReconcileWaiter[] = [];
   private closed = false;
 
   constructor(options: PartitionOptions) {
@@ -219,6 +243,35 @@ export class SyncPartition<TState = unknown> {
     this.triggerCatchUp('refresh');
   }
 
+  /**
+   * Requests an authoritative catch-up initiated now and resolves once a complete response has
+   * caught up the view. Rejects when the partition is closed, disconnected or the host refuses.
+   */
+  reconcileAuthoritative(): Promise<void> {
+    if (this.closed) {
+      return Promise.reject(
+        new SyncRpcError({
+          code: 'unavailable',
+          message: `Sync partition '${this.key}' is closed`,
+          retryable: false,
+        }),
+      );
+    }
+    if (!this.sub) {
+      return Promise.reject(
+        new SyncRpcError({
+          code: 'unavailable',
+          message: `Sync partition '${this.key}' is not connected`,
+          retryable: true,
+        }),
+      );
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.reconcileWaiters.push({ minRequestSeq: this.syncRequestSeq + 1, resolve, reject });
+      this.triggerCatchUp('refresh');
+    });
+  }
+
   hydrateAndStart(): void {
     const generation = this.generation;
     let loaded: PersistedSyncState<unknown> | null | Promise<PersistedSyncState<unknown> | null>;
@@ -260,6 +313,7 @@ export class SyncPartition<TState = unknown> {
   private start(): void {
     if (this.closed || this.sub || this.listeners.size === 0) return;
     let subscribeRequestSeq = 0;
+    let subscribeBaseView: SyncView | null = null;
     const generation = this.generation;
     const holder = this.sub ?? (this.sub = this.createSubHolder());
     let subscription: LiveSubscription;
@@ -269,7 +323,9 @@ export class SyncPartition<TState = unknown> {
         if (this.closed || generation !== this.generation || this.sub !== holder) {
           throw new Error(`Sync partition '${this.key}' is no longer active`);
         }
-        const payload = await this.request(this.view, { subscribe: true });
+        const requestView = this.view;
+        subscribeBaseView = requestView;
+        const payload = await this.request(requestView, { subscribe: true });
         if (!payload.subscriptionId) {
           throw new Error(`Host omitted subscriptionId for ${this.resource.responseType}`);
         }
@@ -287,7 +343,7 @@ export class SyncPartition<TState = unknown> {
     holder.unobserve = subscription.subscribe({
       snapshot: (payload) => {
         if (this.sub !== holder || holder.stopped) return;
-        this.receiveResponse(payload, subscribeRequestSeq);
+        this.receiveResponse(payload, subscribeRequestSeq, subscribeBaseView);
       },
       update: (frame) => {
         if (this.sub !== holder || holder.stopped) return;
@@ -311,8 +367,21 @@ export class SyncPartition<TState = unknown> {
   private receiveResponse(
     payload: SyncResponsePayload<unknown, unknown>,
     requestSeq: number,
+    requestBase: SyncView | null,
   ): void {
     if (this.closed) return;
+    let meta: SyncResponseMeta;
+    try {
+      meta = requireMeta(this.resource, payload);
+    } catch (error) {
+      this.fail(error);
+      return;
+    }
+    if (this.cursorChangedSince(requestBase)) {
+      if (this.view !== null) this.triggerCatchUp('refresh');
+      return;
+    }
+    if (isStaleResponse(this.view, meta)) return;
     let view: SyncView;
     try {
       view = this.fold(this.view, payload);
@@ -321,13 +390,15 @@ export class SyncPartition<TState = unknown> {
       return;
     }
     this.retryPolicy.reset();
+    const complete = !meta?.hasNewer;
     this.commit(
       view,
-      { status: payload.sync?.hasNewer ? 'stale' : 'ready', error: null },
-      requestSeq,
+      { status: complete ? 'ready' : 'stale', error: null },
+      reconcileMeta(requestSeq, meta),
     );
-    if (payload.sync?.hasNewer || this.hasOutstandingCommit(requestSeq)) {
-      this.triggerCatchUp(payload.sync?.hasNewer ? 'refresh' : 'recheck-commit');
+    if (complete) this.settleReconcileWaiters(requestSeq);
+    if (meta?.hasNewer || this.overlays.hasCommitted(this.key)) {
+      this.triggerCatchUp(meta?.hasNewer ? 'refresh' : 'recheck-commit');
     }
   }
 
@@ -347,12 +418,22 @@ export class SyncPartition<TState = unknown> {
       cursor: { epoch: cursor.epoch, afterSyncId: frame.syncId },
       state: this.reducer.applyLive(view.state, frame.event, frame),
     };
-    this.commit(next, {});
+    this.commit(next, {}, { epoch: frame.epoch, headSyncId: frame.syncId, complete: true });
     return 'applied';
   }
 
   private receiveFrame(frame: SyncUpdatePayload<unknown>): void {
     if (this.closed) return;
+    if (!isSyncUpdatePayload(frame)) {
+      this.report(
+        new Error(`Malformed sync update for ${this.resource.updateType}`),
+        `update ${this.key}`,
+      );
+      return;
+    }
+    if (this.view && frame.epoch !== this.view.cursor.epoch) {
+      this.overlays.invalidateAuthoritative(this.key);
+    }
     if (this.pending !== null) {
       this.admitToHold(frame);
       return;
@@ -386,11 +467,8 @@ export class SyncPartition<TState = unknown> {
     void this.catchUp();
   }
 
-  private hasOutstandingCommit(requestSeq: number): boolean {
-    return this.overlays.hasUnreconciledCommit(this.key, requestSeq);
-  }
-
   private async catchUp(): Promise<void> {
+    this.overlays.invalidateAuthoritative(this.key);
     const flight = { refresh: false, resetEpoch: false };
     this.catchUpInFlight = flight;
     const generation = this.generation;
@@ -402,8 +480,33 @@ export class SyncPartition<TState = unknown> {
         this.fail(error);
       }
     } finally {
-      if (this.catchUpInFlight === flight) this.catchUpInFlight = null;
+      if (this.catchUpInFlight === flight) {
+        this.catchUpInFlight = null;
+        if (!this.closed && this.sub !== null && this.hasPendingCatchUpWork(flight)) {
+          this.triggerCatchUp('refresh');
+        }
+      }
     }
+  }
+
+  private hasPendingCatchUpWork(flight: { refresh: boolean; resetEpoch: boolean }): boolean {
+    return (
+      flight.refresh ||
+      flight.resetEpoch ||
+      this.reconcileWaiters.length > 0 ||
+      (this.pending !== null && !this.pending.isEmpty) ||
+      this.overlays.hasCommitted(this.key)
+    );
+  }
+
+  private cursorChangedSince(previous: SyncView | null): boolean {
+    const current = this.view;
+    if (previous === null) return current !== null;
+    if (current === null) return true;
+    return (
+      current.cursor.epoch !== previous.cursor.epoch ||
+      current.cursor.afterSyncId !== previous.cursor.afterSyncId
+    );
   }
 
   private async runCatchUpPasses(
@@ -415,7 +518,7 @@ export class SyncPartition<TState = unknown> {
     for (;;) {
       if (this.closed || generation !== this.generation) return;
       flight.refresh = false;
-      if (!(await this.fetchCatchUpPages(generation))) return;
+      if (!(await this.fetchCatchUpPages(generation, flight))) return;
       if (!this.replayHeldFrames(generation)) return;
       if (this.closed || generation !== this.generation) return;
       if (flight.resetEpoch) {
@@ -446,16 +549,25 @@ export class SyncPartition<TState = unknown> {
         stuckHeadFrame: SyncUpdatePayload<unknown> | null;
         stuckPasses: number;
       } {
-    const outstanding = this.overlays.hasUnreconciledCommit(this.key, this.syncRequestSeq);
-    const remaining = this.pending;
-    if (!remaining || remaining.isEmpty) {
-      this.pending = null;
-      if (outstanding) return { done: false, continue: true, stuckHeadFrame: null, stuckPasses: 0 };
-      return { done: true };
+    if (this.hasPendingReconcileWaiters()) {
+      return {
+        done: false,
+        continue: true,
+        stuckHeadFrame: previousHead,
+        stuckPasses: previousPasses,
+      };
     }
     if (flight.refresh) {
       flight.refresh = false;
       return { done: false, continue: true, stuckHeadFrame: null, stuckPasses: 0 };
+    }
+    const remaining = this.pending;
+    if (!remaining || remaining.isEmpty) {
+      this.pending = null;
+      if (this.overlays.hasCommitted(this.key)) {
+        return { done: false, continue: true, stuckHeadFrame: null, stuckPasses: 0 };
+      }
+      return { done: true };
     }
     const headFrame = remaining.peek();
     const passes = headFrame === previousHead ? previousPasses + 1 : 1;
@@ -465,7 +577,7 @@ export class SyncPartition<TState = unknown> {
     // Drop only the stuck head; frames behind it may still resolve on the next pass.
     remaining.consumeHead();
     if (remaining.isEmpty) this.pending = null;
-    if (!this.pending && !outstanding) return { done: true };
+    if (!this.pending && !this.overlays.hasCommitted(this.key)) return { done: true };
     return { done: false, continue: true, stuckHeadFrame: null, stuckPasses: 0 };
   }
 
@@ -486,25 +598,108 @@ export class SyncPartition<TState = unknown> {
   }
 
   /** Fetches `after` pages until the host has nothing newer; `false` when the flight is dead. */
-  private async fetchCatchUpPages(generation: number): Promise<boolean> {
+  private async fetchCatchUpPages(
+    generation: number,
+    flight: { refresh: boolean; resetEpoch: boolean },
+  ): Promise<boolean> {
     let view = this.view;
+    const progress: CatchUpProgress = { completePasses: 0, previousCompleteHead: null };
     for (;;) {
-      if (this.closed || generation !== this.generation) return false;
-      const requestBase = view;
-      const requestSeq = ++this.syncRequestSeq;
-      const payload = await this.request(requestBase, {});
-      if (this.closed || generation !== this.generation) return false;
-      if (this.view !== null && this.view !== requestBase) {
-        view = this.view;
-        continue;
-      }
-      view = this.fold(requestBase, payload);
-      this.commit(view, {}, requestSeq);
-      if (this.closed || generation !== this.generation) return false;
-      if (!payload.sync?.hasNewer && !this.hasOutstandingCommit(requestSeq)) {
-        return true;
+      // The request issued next serves any refresh requested before it starts.
+      flight.refresh = false;
+      const step = await this.catchUpStep(view, generation, progress);
+      if (step.kind === 'dead') return false;
+      if (step.kind === 'done') return true;
+      view = step.view;
+    }
+  }
+
+  private async catchUpStep(
+    view: SyncView | null,
+    generation: number,
+    progress: CatchUpProgress,
+  ): Promise<CatchUpStep> {
+    if (!this.isCurrent(generation)) return { kind: 'dead' };
+    const requestBase = view;
+    const requestSeq = ++this.syncRequestSeq;
+    const payload = await this.request(requestBase, {});
+    if (!this.isCurrent(generation)) return { kind: 'dead' };
+    if (this.view !== null && this.view !== requestBase) {
+      return { kind: 'continue', view: this.view };
+    }
+    const meta = payload.sync;
+    if (isStaleResponse(requestBase, meta)) return { kind: 'continue', view };
+    const nextView = this.applyCatchUpPage(requestBase, requestSeq, payload);
+    if (!this.isCurrent(generation)) return { kind: 'dead' };
+    if (meta !== undefined) {
+      this.recordCatchUpCompletion(requestBase, requestSeq, meta, progress);
+    }
+    return this.catchUpPageDone(meta) ? { kind: 'done' } : { kind: 'continue', view: nextView };
+  }
+
+  private recordCatchUpCompletion(
+    requestBase: SyncView | null,
+    requestSeq: number,
+    meta: SyncResponseMeta,
+    progress: CatchUpProgress,
+  ): void {
+    if (meta.hasNewer) return;
+    if (this.overlays.hasCommitted(this.key)) {
+      progress.completePasses += 1;
+      if (this.noCatchUpProgress(requestBase, meta, progress)) {
+        this.abandonUnreachableCommit(requestSeq, meta);
       }
     }
+    progress.previousCompleteHead = { epoch: meta.epoch, headSyncId: meta.headSyncId };
+  }
+
+  private noCatchUpProgress(
+    requestBase: SyncView | null,
+    meta: SyncResponseMeta,
+    progress: CatchUpProgress,
+  ): boolean {
+    if (progress.completePasses >= MAX_CATCH_UP_COMMIT_PASSES) return true;
+    const previous = progress.previousCompleteHead;
+    if (previous !== null && previous.epoch === meta.epoch) {
+      return meta.headSyncId <= previous.headSyncId;
+    }
+    if (requestBase === null || requestBase.cursor.epoch !== meta.epoch) return false;
+    return meta.headSyncId <= requestBase.cursor.afterSyncId;
+  }
+
+  private isCurrent(generation: number): boolean {
+    return !this.closed && generation === this.generation;
+  }
+
+  private applyCatchUpPage(
+    requestBase: SyncView | null,
+    requestSeq: number,
+    payload: SyncResponsePayload<unknown, unknown>,
+  ): SyncView {
+    const meta = payload.sync;
+    const view = this.fold(requestBase, payload);
+    this.commit(view, {}, reconcileMeta(requestSeq, meta));
+    if (!meta?.hasNewer) this.settleReconcileWaiters(requestSeq);
+    return view;
+  }
+
+  private catchUpPageDone(meta: SyncResponseMeta | undefined): boolean {
+    if (meta?.hasNewer) return false;
+    return !this.overlays.hasCommitted(this.key) && !this.hasPendingReconcileWaiters();
+  }
+
+  private abandonUnreachableCommit(requestSeq: number, meta: SyncResponseMeta): void {
+    const dropped = this.overlays.abandonUnreachable(
+      this.key,
+      requestSeq,
+      meta.headSyncId,
+      meta.epoch,
+    );
+    if (!dropped) return;
+    this.report(
+      new Error('Authoritative catch-up cannot reach acknowledged sync id'),
+      `catch-up ${this.key}`,
+    );
   }
 
   async loadOlder(): Promise<void> {
@@ -539,6 +734,7 @@ export class SyncPartition<TState = unknown> {
           ...(meta.startSyncId !== undefined ? { startSyncId: meta.startSyncId } : {}),
         },
         { loadingOlder: false },
+        { complete: false },
       );
     } catch (error) {
       if (!this.closed && generation === this.generation) {
@@ -585,6 +781,14 @@ export class SyncPartition<TState = unknown> {
   disconnected(): void {
     if (this.closed) return;
     this.generation += 1;
+    this.overlays.invalidateAuthoritative(this.key);
+    this.rejectReconcileWaiters(
+      new SyncRpcError({
+        code: 'unavailable',
+        message: 'Sync connection closed before catch-up completed',
+        retryable: true,
+      }),
+    );
     this.pending = null;
     this.catchUpInFlight = null;
     this.retryPolicy.cancel();
@@ -611,6 +815,13 @@ export class SyncPartition<TState = unknown> {
     if (this.closed) return;
     this.closed = true;
     this.generation += 1;
+    this.rejectReconcileWaiters(
+      new SyncRpcError({
+        code: 'unavailable',
+        message: `Sync partition '${this.key}' is closed`,
+        retryable: false,
+      }),
+    );
     this.listeners.clear();
     this.pending = null;
     this.catchUpInFlight = null;
@@ -644,11 +855,15 @@ export class SyncPartition<TState = unknown> {
     if (this.closed) return;
     const refusal =
       error instanceof SyncRpcError && !error.envelope.retryable ? error.envelope : null;
+    this.overlays.invalidateAuthoritative(this.key);
     this.releaseSub();
     this.pending = null;
     this.catchUpInFlight = null;
     this.generation += 1;
     this.retryPolicy.cancel();
+    this.rejectReconcileWaiters(
+      error instanceof SyncRpcError ? error : new SyncRpcError(toEnvelope(error)),
+    );
     const envelope = refusal ?? toEnvelope(error);
     if (refusal) {
       this.view = null;
@@ -692,8 +907,18 @@ export class SyncPartition<TState = unknown> {
     return this.host
       .request(message, this.resource.responseType, requestOptions)
       .then((payload) => {
+        if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+          throw new Error(`Malformed sync response for ${this.resource.responseType}`);
+        }
         const typed = payload as SyncResponsePayload<unknown, unknown>;
-        if (typed.error) throw new SyncRpcError(typed.error);
+        const record = payload as Record<string, unknown>;
+        const error = Object.hasOwn(record, 'error') ? record.error : undefined;
+        if (error !== null && error !== undefined) {
+          if (!isSyncErrorEnvelope(error)) {
+            throw new Error(`Malformed sync error envelope for ${this.resource.responseType}`);
+          }
+          throw new SyncRpcError(error);
+        }
         return typed;
       });
   }
@@ -702,10 +927,10 @@ export class SyncPartition<TState = unknown> {
   private commit(
     view: SyncView,
     patch: Partial<SyncSnapshot<TState>>,
-    reconciledSeq?: number,
+    reconcile: OverlayReconcileMeta = {},
   ): void {
     this.view = view;
-    this.overlays.reconcile(this.key, view.state, reconciledSeq);
+    this.overlays.reconcile(this.key, view.state, reconcile);
     this.reproject({ ...patch, hasOlder: view.hasOlder });
     this.save(view);
   }
@@ -725,6 +950,27 @@ export class SyncPartition<TState = unknown> {
     } catch (error) {
       this.report(error, `persist save ${this.key}`);
     }
+  }
+
+  private hasPendingReconcileWaiters(): boolean {
+    return this.reconcileWaiters.length > 0;
+  }
+
+  private settleReconcileWaiters(requestSeq: number): void {
+    if (this.reconcileWaiters.length === 0) return;
+    const remaining: ReconcileWaiter[] = [];
+    for (const waiter of this.reconcileWaiters) {
+      if (waiter.minRequestSeq <= requestSeq) waiter.resolve();
+      else remaining.push(waiter);
+    }
+    this.reconcileWaiters = remaining;
+  }
+
+  private rejectReconcileWaiters(error: unknown): void {
+    if (this.reconcileWaiters.length === 0) return;
+    const waiters = this.reconcileWaiters;
+    this.reconcileWaiters = [];
+    for (const waiter of waiters) waiter.reject(error);
   }
 
   private reproject(patch: Partial<SyncSnapshot<TState>> = {}): void {
@@ -785,12 +1031,73 @@ export class SyncPartition<TState = unknown> {
     if (!view || payload.delta === undefined) {
       throw new Error(`Unexpected changes in ${this.resource.responseType}`);
     }
+    if (meta.epoch !== view.cursor.epoch) {
+      throw new Error(
+        `Changes response epoch does not match cursor in ${this.resource.responseType}`,
+      );
+    }
     return {
       ...view,
       cursor,
       state: this.reducer.applyDelta(view.state, payload.delta, meta),
     };
   }
+}
+
+const SNAPSHOT_REASONS: Record<string, true> = {
+  no_cursor: true,
+  epoch_changed: true,
+  cursor_expired: true,
+  changes_too_large: true,
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isSyncResponseMeta(value: unknown): value is SyncResponseMeta {
+  if (!isPlainRecord(value)) return false;
+  if (value.mode !== 'snapshot' && value.mode !== 'changes') return false;
+  if (typeof value.epoch !== 'string') return false;
+  if (!isNonNegativeSafeInteger(value.headSyncId)) return false;
+  if (value.startSyncId !== undefined && !isNonNegativeSafeInteger(value.startSyncId)) {
+    return false;
+  }
+  if (value.hasOlder !== undefined && typeof value.hasOlder !== 'boolean') return false;
+  if (value.hasNewer !== undefined && typeof value.hasNewer !== 'boolean') return false;
+  if (
+    value.reason !== undefined &&
+    (typeof value.reason !== 'string' || SNAPSHOT_REASONS[value.reason] !== true)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isStaleResponse(view: SyncView | null, meta: SyncResponseMeta | undefined): boolean {
+  return (
+    view !== null &&
+    meta !== undefined &&
+    meta.mode === 'changes' &&
+    meta.epoch === view.cursor.epoch &&
+    meta.headSyncId < view.cursor.afterSyncId
+  );
+}
+
+function reconcileMeta(
+  requestSeq: number | undefined,
+  meta: SyncResponseMeta | undefined,
+): OverlayReconcileMeta {
+  return {
+    ...(requestSeq !== undefined ? { requestSeq } : {}),
+    ...(meta?.epoch !== undefined ? { epoch: meta.epoch } : {}),
+    ...(meta?.headSyncId !== undefined ? { headSyncId: meta.headSyncId } : {}),
+    complete: !meta?.hasNewer,
+  };
 }
 
 function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
@@ -827,8 +1134,8 @@ function requireMeta(
   resource: SyncDescriptor,
   payload: SyncResponsePayload<unknown, unknown>,
 ): SyncResponseMeta {
-  if (!payload.sync) {
-    throw new Error(`Missing sync metadata in ${resource.responseType}`);
+  if (!isSyncResponseMeta(payload.sync)) {
+    throw new Error(`Malformed sync metadata in ${resource.responseType}`);
   }
   return payload.sync;
 }

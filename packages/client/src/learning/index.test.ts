@@ -14,6 +14,7 @@ import { SyncedStoreRegistry } from '../sync/index.js';
 import {
   FakeHost,
   createManualScheduler,
+  requestIdOf,
   transactionAccepted,
   transactionRejected,
 } from '../sync/test-utils/fake-host.js';
@@ -184,15 +185,20 @@ describe('client learning helper', () => {
     const upsert = client.upsertConcept(concept);
     await flush();
     let request = host.requests.at(-1)!;
+    const clientId = request.message.clientId;
+    expect(typeof clientId).toBe('string');
+    expect(String(clientId)).toMatch(/^client-1-[\w-]+:v2$/);
+    expect(String(clientId)).not.toContain('~');
+    expect(String(clientId).length).toBeLessThanOrEqual(128);
     expect(request.responseType).toBe('learning.graph.transaction.response');
     expect(request.message).toMatchObject({
       type: 'learning.graph.transaction.request',
-      clientId: 'client-1',
+      clientId,
       transactionId: 1,
       args: {},
       intent: { kind: 'upsertConcept', concept },
     });
-    request.resolve(transactionAccepted(1, 11));
+    request.resolve(transactionAccepted(1, 11, requestIdOf(request)));
     await expect(upsert).resolves.toEqual({
       status: 'accepted',
       transactionId: 1,
@@ -211,12 +217,12 @@ describe('client learning helper', () => {
     request = host.requests.at(-1)!;
     expect(request.message).toMatchObject({
       type: 'learning.graph.transaction.request',
-      clientId: 'client-1',
+      clientId,
       transactionId: 2,
       args: {},
       intent: { kind: 'setPrerequisites', conceptId: 'c1', prerequisites: ['c2'] },
     });
-    request.resolve(transactionRejected(2, cycle));
+    request.resolve(transactionRejected(2, cycle, requestIdOf(request)));
     await expect(setPrerequisites).resolves.toEqual({
       status: 'rejected',
       transactionId: 2,
@@ -229,12 +235,12 @@ describe('client learning helper', () => {
     request = host.requests.at(-1)!;
     expect(request.message).toMatchObject({
       type: 'learning.graph.transaction.request',
-      clientId: 'client-1',
+      clientId,
       transactionId: 3,
       args: {},
       intent: { kind: 'removeConcept', conceptId: 'c1' },
     });
-    request.resolve(transactionAccepted(3, 12));
+    request.resolve(transactionAccepted(3, 12, requestIdOf(request)));
     await expect(remove).resolves.toMatchObject({ status: 'accepted', syncId: 12 });
 
     const attempt: AttemptInput = {
@@ -250,12 +256,12 @@ describe('client learning helper', () => {
     expect(request.responseType).toBe('learning.attempts.transaction.response');
     expect(request.message).toMatchObject({
       type: 'learning.attempts.transaction.request',
-      clientId: 'client-1',
+      clientId,
       transactionId: 4,
       args: {},
       intent: { kind: 'recordAttempt', attempt },
     });
-    request.resolve(transactionAccepted(4, 13));
+    request.resolve(transactionAccepted(4, 13, requestIdOf(request)));
     await expect(record).resolves.toEqual({
       status: 'accepted',
       transactionId: 4,
@@ -285,7 +291,7 @@ describe('client learning helper', () => {
         attempt: { conceptId: 'missing', mode: 'recall', outcome: 'correct' },
       },
     });
-    request.resolve(transactionRejected(5, missing));
+    request.resolve(transactionRejected(5, missing, requestIdOf(request)));
     await expect(rejectedAttempt).resolves.toEqual({
       status: 'rejected',
       transactionId: 5,
@@ -319,8 +325,10 @@ describe('client learning helper', () => {
     });
     await flush();
     const request = host.requests.at(-1)!;
-    expect(request.message).toMatchObject({ clientId: 'client-2', transactionId: 2 });
-    request.resolve(transactionAccepted(2, 21));
+    const sessionClientId = request.message.clientId;
+    expect(String(sessionClientId)).toMatch(/^client-2-[\w-]+:v2$/);
+    expect(request.message).toMatchObject({ clientId: sessionClientId, transactionId: 2 });
+    request.resolve(transactionAccepted(2, 21, requestIdOf(request)));
     await expect(online).resolves.toMatchObject({ status: 'accepted', syncId: 21 });
 
     client.dispose();
@@ -351,8 +359,10 @@ describe('client learning helper', () => {
 
       await flush();
       const initial = host.requests.at(-1)!;
+      const sessionClientId = initial.message.clientId;
+      expect(String(sessionClientId)).toMatch(/^client-3-[\w-]+:v2$/);
       expect(host.requests).toHaveLength(1);
-      expect(initial.message).toMatchObject({ clientId: 'client-3', transactionId: 1 });
+      expect(initial.message).toMatchObject({ clientId: sessionClientId, transactionId: 1 });
       initial.reject(new Error('socket closed'));
       await flush();
       expect(scheduler.pending).toBe(1);
@@ -362,12 +372,13 @@ describe('client learning helper', () => {
       expect(host.requests).toHaveLength(2);
       const retry = host.requests.at(-1)!;
       expect(retry.message).toMatchObject({
-        clientId: 'client-3',
+        clientId: sessionClientId,
         transactionId: 1,
+        requestId: initial.message.requestId,
         args: {},
         intent: { kind: 'upsertConcept', concept: { id: 'c1', title: 'Concept' } },
       });
-      retry.resolve(transactionAccepted(1, 31));
+      retry.resolve(transactionAccepted(1, 31, requestIdOf(retry)));
       await expect(first).resolves.toEqual({
         status: 'accepted',
         transactionId: 1,

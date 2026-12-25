@@ -1,8 +1,11 @@
 /* eslint-disable sonarjs/no-clear-text-protocols -- browser origin fixtures intentionally use http:// */
+import { fork, type ChildProcess } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   RUNTIME_PROTOCOL_VERSION,
@@ -10,7 +13,7 @@ import {
   type RuntimeWelcomeResponse,
 } from '@ophinion/protocol/runtime';
 import { defineSyncCollection, defineSyncTransaction } from '@ophinion/protocol/sync';
-import { ConfigStore, SecretStore } from '../llm/index.js';
+import { ConfigStore, SecretStore, type StructuredLogEntry } from '../llm/index.js';
 import { createMemoryCollectionBackend, SyncDomainError } from '../sync/index.js';
 import {
   createDaemonRuntime,
@@ -47,6 +50,20 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolveDelay) => {
     setTimeout(resolveDelay, ms);
   });
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
@@ -182,6 +199,7 @@ class TestClient {
 const runtimes: DaemonRuntime[] = [];
 const dirs: string[] = [];
 const clients: TestClient[] = [];
+const recoveryChildren: Array<{ terminate: () => Promise<void> }> = [];
 
 afterEach(async () => {
   for (const client of clients.splice(0)) {
@@ -190,6 +208,9 @@ afterEach(async () => {
     } catch {
       // Already closed.
     }
+  }
+  for (const child of recoveryChildren.splice(0)) {
+    await child.terminate();
   }
   for (const runtime of runtimes.splice(0)) {
     await runtime.stop().catch(() => undefined);
@@ -286,6 +307,15 @@ function captureError(operation: () => unknown): unknown {
     return error;
   }
   throw new Error('Expected operation to throw');
+}
+
+function transactionResponseFor(client: TestClient, requestId: string): Promise<WireMessage> {
+  return client.next(
+    (message) =>
+      typeof message.type === 'string' &&
+      message.type.endsWith('.transaction.response') &&
+      payloadOf(message).requestId === requestId,
+  );
 }
 
 interface NoteItem {
@@ -784,6 +814,410 @@ describe('runtime routing and lifecycle', () => {
     expect(errorOf(malformed).code).toBe('invalid_request');
   });
 
+  test('shares pending identities, limits, eviction and ordering across transaction routes', async () => {
+    const { runtime, url } = await startRuntime({
+      transactionLimits: {
+        maxPendingEntries: 1,
+        maxWaitersPerTransaction: 2,
+        maxCompletedEntries: 2,
+        maxExpiredEntries: 4,
+      },
+    });
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    let commits = 0;
+    const applied = new Map<string, number>();
+    const commit = async (request: { intent: { text: string } }) => {
+      commits += 1;
+      entered.resolve(undefined);
+      await gate.promise;
+      const text = request.intent.text;
+      applied.set(text, (applied.get(text) ?? 0) + 1);
+      if (text === 'reject') {
+        return {
+          status: 'rejected' as const,
+          error: new SyncDomainError({ code: 'rejected', message: 'Intent rejected' }),
+        };
+      }
+      return { status: 'accepted' as const, syncId: commits };
+    };
+    const primary = defineSyncTransaction<'notes.ops', { scope: string }, { text: string }>({
+      prefix: 'notes.ops',
+      key: (args) => args.scope,
+    });
+    const alternate = defineSyncTransaction<'notes.alt', { scope: string }, { text: string }>({
+      prefix: 'notes.alt',
+      key: (args) => args.scope,
+    });
+    runtime.registerTransaction({ transaction: primary, commit });
+    runtime.registerTransaction({ transaction: alternate, commit });
+
+    const client = await connectClient(url);
+    await authenticate(client);
+
+    client.send({
+      type: primary.requestType,
+      requestId: 'overlap-1',
+      clientId: 'session-a',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'gate' },
+    });
+    await entered.promise;
+    client.send({
+      type: primary.requestType,
+      requestId: 'overlap-2',
+      clientId: 'session-a',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'gate' },
+    });
+    client.send({ type: 'runtime.ping', requestId: 'barrier-1' });
+    await client.next(
+      (message) => message.type === 'runtime.pong' && payloadOf(message).requestId === 'barrier-1',
+    );
+
+    client.send({
+      type: alternate.requestType,
+      requestId: 'route-conflict',
+      clientId: 'session-a',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'gate' },
+    });
+    client.send({
+      type: alternate.requestType,
+      requestId: 'pending-limit',
+      clientId: 'session-a',
+      transactionId: 2,
+      args: { scope: 'shared' },
+      intent: { text: 'blocked' },
+    });
+    const pendingConflict = await transactionResponseFor(client, 'route-conflict');
+    expect(payloadOf(pendingConflict)).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    const pendingLimit = await transactionResponseFor(client, 'pending-limit');
+    expect(payloadOf(pendingLimit)).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: {
+        code: 'unavailable',
+        retryable: true,
+        domainCode: 'sync.transaction_pending_limit',
+      },
+    });
+    expect(commits).toBe(1);
+
+    gate.resolve(undefined);
+    const [first, second] = await Promise.all([
+      transactionResponseFor(client, 'overlap-1'),
+      transactionResponseFor(client, 'overlap-2'),
+    ]);
+    expect(payloadOf(first)).toMatchObject({
+      requestId: 'overlap-1',
+      transactionId: 1,
+      status: 'accepted',
+      syncId: 1,
+      error: null,
+    });
+    expect(payloadOf(second)).toMatchObject({
+      requestId: 'overlap-2',
+      transactionId: 1,
+      status: 'accepted',
+      syncId: 1,
+      error: null,
+    });
+    expect(commits).toBe(1);
+    expect(applied.get('gate')).toBe(1);
+
+    client.send({
+      type: primary.requestType,
+      requestId: 'third-2',
+      clientId: 'session-a',
+      transactionId: 2,
+      args: { scope: 'shared' },
+      intent: { text: 'two' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'third-2'))).toMatchObject({
+      status: 'accepted',
+      syncId: 2,
+    });
+    client.send({
+      type: alternate.requestType,
+      requestId: 'third-3',
+      clientId: 'session-a',
+      transactionId: 3,
+      args: { scope: 'shared' },
+      intent: { text: 'three' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'third-3'))).toMatchObject({
+      status: 'accepted',
+      syncId: 3,
+    });
+    client.send({
+      type: primary.requestType,
+      requestId: 'expired-1',
+      clientId: 'session-a',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'gate' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'expired-1'))).toMatchObject({
+      requestId: 'expired-1',
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', retryable: false, domainCode: 'sync.transaction_expired' },
+    });
+    expect(commits).toBe(3);
+    expect(applied.get('gate')).toBe(1);
+
+    client.send({
+      type: primary.requestType,
+      requestId: 'order-5',
+      clientId: 'session-b',
+      transactionId: 5,
+      args: { scope: 'shared' },
+      intent: { text: 'order-five' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'order-5'))).toMatchObject({
+      transactionId: 5,
+      status: 'accepted',
+      syncId: 4,
+    });
+    client.send({
+      type: alternate.requestType,
+      requestId: 'order-2',
+      clientId: 'session-b',
+      transactionId: 2,
+      args: { scope: 'shared' },
+      intent: { text: 'order-two' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'order-2'))).toMatchObject({
+      transactionId: 2,
+      status: 'accepted',
+      syncId: 5,
+    });
+
+    client.send({
+      type: primary.requestType,
+      requestId: 'cleanup-reject',
+      clientId: 'session-c',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'reject' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'cleanup-reject'))).toMatchObject({
+      status: 'rejected',
+      error: { code: 'rejected' },
+    });
+    client.send({
+      type: primary.requestType,
+      requestId: 'cleanup-after',
+      clientId: 'session-c',
+      transactionId: 2,
+      args: { scope: 'shared' },
+      intent: { text: 'after-reject' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'cleanup-after'))).toMatchObject({
+      status: 'accepted',
+      syncId: 7,
+    });
+    expect(commits).toBe(7);
+    expect(applied.get('order-five')).toBe(1);
+    expect(applied.get('order-two')).toBe(1);
+    expect(applied.get('after-reject')).toBe(1);
+  });
+
+  test('fences retired sessions and retains ambiguous post-commit failures', async () => {
+    const { runtime, url } = await startRuntime({
+      transactionLimits: {
+        maxSessions: 1,
+        maxRetiredSessions: 1,
+        maxCompletedEntries: 2,
+        maxExpiredEntries: 4,
+      },
+      onError: () => {},
+    });
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    let commits = 0;
+    const applied = new Map<string, number>();
+    const transaction = defineSyncTransaction<'notes.fence', { scope: string }, { text: string }>({
+      prefix: 'notes.fence',
+      key: (args) => args.scope,
+    });
+    runtime.registerTransaction({
+      transaction,
+      commit: async (request) => {
+        commits += 1;
+        const text = request.intent.text;
+        if (text === 'hang') {
+          entered.resolve(undefined);
+          await gate.promise;
+        }
+        applied.set(text, (applied.get(text) ?? 0) + 1);
+        if (text === 'post-write') throw new Error('post-write failure');
+        return { status: 'accepted', syncId: commits };
+      },
+    });
+    const client = await connectClient(url);
+    await authenticate(client);
+
+    client.send({
+      type: transaction.requestType,
+      requestId: 'hang-1',
+      clientId: 'session-a',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'hang' },
+    });
+    await entered.promise;
+    const retirement = runtime.retireSession('session-a');
+    client.send({
+      type: transaction.requestType,
+      requestId: 'hang-retry',
+      clientId: 'session-a',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'hang' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'hang-retry'))).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', domainCode: 'sync.transaction_session_retired' },
+    });
+    gate.resolve(undefined);
+    await retirement;
+    expect(payloadOf(await transactionResponseFor(client, 'hang-1'))).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+    });
+    client.send({
+      type: transaction.requestType,
+      requestId: 'hang-late',
+      clientId: 'session-a',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'hang' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'hang-late'))).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_session_retired' },
+    });
+    expect(commits).toBe(1);
+
+    client.send({
+      type: transaction.requestType,
+      requestId: 'post-1',
+      clientId: 'session-b',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'post-write' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'post-1'))).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'internal' },
+    });
+    client.send({
+      type: transaction.requestType,
+      requestId: 'post-2',
+      clientId: 'session-b',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'post-write' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'post-2'))).toMatchObject({
+      requestId: 'post-2',
+      status: 'rejected',
+      error: { code: 'internal' },
+    });
+    expect(commits).toBe(2);
+    expect(applied.get('hang')).toBe(1);
+    expect(applied.get('post-write')).toBe(1);
+
+    client.send({
+      type: transaction.requestType,
+      requestId: 'session-c-1',
+      clientId: 'session-c',
+      transactionId: 1,
+      args: { scope: 'shared' },
+      intent: { text: 'other' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'session-c-1'))).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: {
+        code: 'unavailable',
+        retryable: false,
+        domainCode: 'sync.transaction_session_limit',
+      },
+    });
+    expect(commits).toBe(2);
+  });
+
+  test('treats client session ids as opaque under clock skew', async () => {
+    const { runtime, url } = await startRuntime({
+      transactionLimits: { maxSessions: 2, maxRetiredSessions: 1 },
+    });
+    let commits = 0;
+    const transaction = defineSyncTransaction<'notes.gen', { scope: string }, { text: string }>({
+      prefix: 'notes.gen',
+      key: (args) => args.scope,
+    });
+    runtime.registerTransaction({
+      transaction,
+      commit: () => ({ status: 'accepted', syncId: ++commits }),
+    });
+    const client = await connectClient(url);
+    await authenticate(client);
+    const generatedId = (timestamp: number, token: string) =>
+      `client-generated~${String(timestamp).padStart(13, '0')}~${token}`;
+    const future = generatedId(9999999999999, 'future');
+    const normal = generatedId(1700000000000, 'normal');
+    const send = async (requestId: string, clientId: string) => {
+      client.send({
+        type: transaction.requestType,
+        requestId,
+        clientId,
+        transactionId: 1,
+        args: { scope: 'shared' },
+        intent: { text: 'op' },
+      });
+      return payloadOf(await transactionResponseFor(client, requestId));
+    };
+
+    expect(await send('future-open', future)).toMatchObject({ status: 'accepted', syncId: 1 });
+    expect(await send('normal-open', normal)).toMatchObject({ status: 'accepted', syncId: 2 });
+    await runtime.retireSession(future);
+    expect(await send('normal-replay', normal)).toMatchObject({
+      status: 'accepted',
+      syncId: 2,
+    });
+    expect(await send('future-late', future)).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_session_retired' },
+    });
+    const sameTimestamp = generatedId(1700000000000, 'other');
+    expect(await send('same-open', sameTimestamp)).toMatchObject({
+      status: 'accepted',
+      syncId: 3,
+    });
+    expect(await send('earlier-refused', generatedId(1, 'earlier'))).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: {
+        code: 'unavailable',
+        retryable: false,
+        domainCode: 'sync.transaction_session_limit',
+      },
+    });
+    expect(commits).toBe(3);
+  });
+
   test('routes llm settings as local admin and updates projections and routing cache', async () => {
     const { runtime, url } = await startRuntime();
     runtime.llm.providerRegistry.register({
@@ -923,6 +1357,120 @@ describe('runtime routing and lifecycle', () => {
         message.type === 'llm.settings.response' && payloadOf(message).requestId === 'settings-bad',
     );
     expect((payloadOf(malformedSettings).error as { code: string }).code).toBe('invalid_request');
+  });
+
+  test('streams llm recovery snapshot and live degradation and recovery after storage restore', async () => {
+    const { runtime, url } = await startRuntime({
+      storageRecovery: { initialDelayMs: 10, maxDelayMs: 40, multiplier: 2 },
+    });
+    const clientA = await connectClient(url);
+    await authenticate(clientA);
+    clientA.send({
+      type: 'llm.recovery.sync.request',
+      requestId: 'recovery-sub',
+      args: {},
+      subscribe: {},
+    });
+    const snapshotMessage = await clientA.next(
+      (message) => message.type === 'llm.recovery.sync.response',
+    );
+    const snapshotPayload = payloadOf(snapshotMessage);
+    const recoverySubId = snapshotPayload.subscriptionId as string;
+    const snapshot = snapshotPayload.snapshot as {
+      items: Array<{ value: Record<string, unknown> }>;
+    };
+    expect(snapshot.items[0]?.value).toMatchObject({
+      state: 'ready',
+      admissionPaused: false,
+      pendingTransitions: 0,
+    });
+
+    runtime.llm.taskQueue.noteStorageFailure(new Error('disk full'), {
+      operation: 'launch-save',
+      taskId: 'task-1',
+    });
+    const degradedUpdate = await clientA.next(
+      (message) =>
+        message.type === 'llm.recovery.update' &&
+        payloadOf(message).subscriptionId === recoverySubId,
+    );
+    const degradedEvent = payloadOf(degradedUpdate).event as {
+      upserts: Array<{ value: Record<string, unknown> }>;
+    };
+    expect(degradedEvent.upserts[0]?.value).toMatchObject({
+      state: 'degraded',
+      admissionPaused: true,
+      reason: 'Task storage is unavailable',
+      operation: 'launch-save',
+      taskId: 'task-1',
+    });
+    expect(runtime.llm.gateway.getRecoveryStatus()).toMatchObject({
+      state: 'degraded',
+      admissionPaused: true,
+      operation: 'launch-save',
+      taskId: 'task-1',
+    });
+
+    const clientB = await connectClient(url);
+    await authenticate(clientB);
+    clientB.send({
+      type: 'llm.recovery.sync.request',
+      requestId: 'recovery-sub-b',
+      args: {},
+      subscribe: {},
+    });
+    const degradedSnapshotMessage = await clientB.next(
+      (message) => message.type === 'llm.recovery.sync.response',
+    );
+    const degradedSnapshotPayload = payloadOf(degradedSnapshotMessage);
+    const degradedSubId = degradedSnapshotPayload.subscriptionId as string;
+    const degradedSnapshot = degradedSnapshotPayload.snapshot as {
+      items: Array<{ value: Record<string, unknown> }>;
+    };
+    expect(degradedSnapshot.items[0]?.value).toMatchObject({
+      state: 'degraded',
+      admissionPaused: true,
+      operation: 'launch-save',
+      taskId: 'task-1',
+    });
+
+    await waitFor(() => runtime.llm.gateway.getRecoveryStatus().state === 'ready');
+    expect(runtime.llm.gateway.getRecoveryStatus()).toMatchObject({
+      state: 'ready',
+      admissionPaused: false,
+      pendingTransitions: 0,
+      pendingPermissionWrites: 0,
+    });
+    const isRecoveredUpdate = (subscriptionId: string) => (message: WireMessage) => {
+      if (
+        message.type !== 'llm.recovery.update' ||
+        payloadOf(message).subscriptionId !== subscriptionId
+      ) {
+        return false;
+      }
+      const event = payloadOf(message).event as {
+        upserts?: Array<{ value?: { state?: string } }>;
+      };
+      return event.upserts?.some((entry) => entry.value?.state === 'ready') === true;
+    };
+    const recoveredEvent = await clientA.next(isRecoveredUpdate(recoverySubId));
+    const recoveredForA = payloadOf(recoveredEvent).event as {
+      upserts: Array<{ value: Record<string, unknown> }>;
+    };
+    expect(recoveredForA.upserts[0]?.value).toMatchObject({
+      state: 'ready',
+      admissionPaused: false,
+      pendingTransitions: 0,
+    });
+    const recoveredForBEvent = await clientB.next(isRecoveredUpdate(degradedSubId));
+    const recoveredForB = payloadOf(recoveredForBEvent).event as {
+      upserts: Array<{ value: Record<string, unknown> }>;
+    };
+    expect(recoveredForB.upserts[0]?.value).toMatchObject({
+      state: 'ready',
+      admissionPaused: false,
+      pendingTransitions: 0,
+    });
   });
 
   test('isolates unsubscribe per connection and cleans up subscriptions on close', async () => {
@@ -1160,7 +1708,7 @@ describe('runtime routing and lifecycle', () => {
   test('serves learning graph/plan transactions, live updates, rejections and restart replay', async () => {
     const dataDir = await makeDataDir();
     const first = await startRuntime({ dataDir });
-    const client = await connectClient(first.url);
+    let client = await connectClient(first.url);
     await authenticate(client);
 
     client.send({
@@ -1293,12 +1841,14 @@ describe('runtime routing and lifecycle', () => {
     expect(planAfterDiagnostic.items.map((item) => item.value.conceptId)).toEqual(['b']);
     expect(planAfterDiagnostic.items[0]?.value).toMatchObject({ reason: 'new' });
 
-    await sendAttempt('attempt-2', 5, {
+    const attempt = {
       conceptId: 'b',
       mode: 'recall',
       outcome: 'partial',
       selfExplanation: 'missed one step',
-    });
+    };
+    const recorded = await sendAttempt('attempt-2', 5, attempt);
+    expect(payloadOf(recorded)).toMatchObject({ status: 'accepted', syncId: expect.any(Number) });
     const planRelearn = await readPlan('plan-read-3');
     expect(planRelearn.items[0]?.value).toMatchObject({
       conceptId: 'b',
@@ -1306,12 +1856,7 @@ describe('runtime routing and lifecycle', () => {
       unmetPrerequisites: [],
     });
 
-    const duplicateAttempt = await sendAttempt('attempt-2-retry', 5, {
-      conceptId: 'b',
-      mode: 'recall',
-      outcome: 'partial',
-      selfExplanation: 'missed one step',
-    });
+    const duplicateAttempt = await sendAttempt('attempt-2-retry', 5, attempt);
     expect(payloadOf(duplicateAttempt)).toMatchObject({ status: 'accepted', error: null });
     const graphAfterDuplicate = await readGraph('graph-read-3');
     const duplicateB = graphAfterDuplicate.items.find((item) => item.value.id === 'b')?.value;
@@ -1329,24 +1874,24 @@ describe('runtime routing and lifecycle', () => {
 
     await first.runtime.stop();
     const restarted = await startRuntime({ dataDir });
-    const client2 = await connectClient(restarted.url);
-    await authenticate(client2);
-    client2.send({ type: 'learning.graph.sync.request', requestId: 'restart-graph', args: {} });
-    const restartedGraph = await client2.next(
-      (message) =>
-        message.type === 'learning.graph.sync.response' &&
-        payloadOf(message).requestId === 'restart-graph',
-    );
-    const restartedItems = (
-      payloadOf(restartedGraph).snapshot as {
-        items: Array<{ value: Record<string, unknown> }>;
-      }
-    ).items;
-    const restartedById = new Map(
-      restartedItems.map((item) => [String(item.value.id), item.value]),
-    );
-    expect(restartedById.get('a')).toMatchObject({ mastery: 'mastered' });
+    client = await connectClient(restarted.url);
+    await authenticate(client);
+    const replay = await sendAttempt('restart-replay', 5, attempt);
+    expect(payloadOf(replay)).toMatchObject({
+      status: 'accepted',
+      syncId: payloadOf(recorded).syncId,
+    });
+    const conflict = await sendGraph('restart-conflict', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Changed', topic: 'math' },
+    });
+    expect(payloadOf(conflict)).toMatchObject({ status: 'rejected', error: { code: 'conflict' } });
+    const restartedGraph = await readGraph('restart-graph');
+    const restartedById = new Map(restartedGraph.items.map(({ value }) => [value.id, value]));
+    expect(restartedById.get('a')).toMatchObject({ mastery: 'mastered', title: 'Concept A' });
     expect(restartedById.get('b')).toMatchObject({ mastery: 'learning', attemptCount: 1 });
+    const restartedPlan = await readPlan('restart-plan');
+    expect(restartedPlan.items[0]?.value).toMatchObject({ conceptId: 'b', reason: 'relearn' });
   });
 
   test('process entry configuration starts and stops with the injected token', async () => {
@@ -1396,5 +1941,950 @@ describe('runtime routing and lifecycle', () => {
     const client = await connectClient(started.address.url);
     await authenticate(client, 'main-token');
     await started.stop();
+  });
+});
+
+async function startLogTestProviderServer(responseText: string): Promise<{
+  baseUrl: string;
+  close: () => Promise<void>;
+}> {
+  const server = createServer((request, response) => {
+    if (request.method === 'GET' && request.url?.endsWith('/models')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ data: [{ id: 'log-model', name: 'Log Model' }] }));
+      return;
+    }
+    if (request.method === 'POST' && request.url?.endsWith('/chat/completions')) {
+      request.resume();
+      request.once('end', () => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { role: 'assistant', content: responseText },
+              },
+            ],
+            usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+          }),
+        );
+      });
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  const listening = deferred<void>();
+  server.once('error', (error) => listening.reject(error));
+  server.listen(0, '127.0.0.1', () => listening.resolve(undefined));
+  await listening.promise;
+  const address = server.address();
+  if (typeof address !== 'object' || address === null) {
+    throw new Error('Log test provider server did not bind a port');
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    close: () => {
+      const closed = deferred<void>();
+      server.close((error) => (error ? closed.reject(error) : closed.resolve(undefined)));
+      return closed.promise;
+    },
+  };
+}
+
+async function configureLogTestProvider(
+  client: TestClient,
+  configId: string,
+  baseUrl: string,
+): Promise<void> {
+  const sendSettings = async (requestId: string, action: string, args: unknown) => {
+    client.send({ type: 'llm.settings.request', requestId, action, args });
+    const message = await client.next(
+      (candidate) =>
+        candidate.type === 'llm.settings.response' && payloadOf(candidate).requestId === requestId,
+    );
+    expect(payloadOf(message).error).toBeNull();
+  };
+  await sendSettings(`${configId}-config`, 'setProviderConfig', {
+    config: {
+      id: configId,
+      type: 'openai-compatible',
+      label: 'Log Test Provider',
+      enabled: true,
+      settings: { baseUrl, model: 'log-model' },
+      tools: { enabled: false, disabledTools: [] },
+    },
+  });
+  await sendSettings(`${configId}-catalog`, 'refreshCatalog', { configId });
+  await sendSettings(`${configId}-routing`, 'setRouting', {
+    routing: { defaultRoute: { configId, model: 'log-model' }, purposes: {} },
+  });
+}
+
+async function submitLogTestTask(
+  runtime: DaemonRuntime,
+  idempotencyKey: string,
+  prompt: string,
+): Promise<string> {
+  runtime.llm.grants.setCallerGrants('local', ['llm.generate']);
+  const submitted = await runtime.llm.gateway.submitTask('local', {
+    idempotencyKey,
+    purpose: 'chat',
+    messages: [{ role: 'user', content: prompt }],
+    budget: { maxWallMs: 60_000 },
+    deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  await waitFor(() => {
+    const status = runtime.llm.taskStore.get(submitted.taskId)?.status;
+    return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+  });
+  expect(runtime.llm.taskStore.get(submitted.taskId)?.status).toBe('succeeded');
+  return submitted.taskId;
+}
+
+describe('runtime structured local logging', () => {
+  test('reports task outcomes and queue storage transitions without task content', async () => {
+    const logs: StructuredLogEntry[] = [];
+    const provider = await startLogTestProviderServer('runtime-result-secret');
+    try {
+      const { runtime, url } = await startRuntime({
+        logSink: { write: (entry) => logs.push(entry) },
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 40, multiplier: 2 },
+      });
+      const client = await connectClient(url);
+      await authenticate(client);
+      await configureLogTestProvider(client, 'cfg-log', provider.baseUrl);
+      const taskId = await submitLogTestTask(runtime, 'log-task-1', 'runtime-prompt-secret');
+      await waitFor(() => logs.some((entry) => entry.event === 'llm.task.finished'));
+      const finished = logs.find((entry) => entry.event === 'llm.task.finished');
+      expect(finished).toMatchObject({
+        level: 'info',
+        event: 'llm.task.finished',
+        fields: {
+          taskId,
+          provider: 'cfg-log',
+          model: 'log-model',
+          status: 'succeeded',
+          outcome: 'succeeded',
+          usage: { inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+          toolCalls: 0,
+        },
+      });
+      expect(typeof (finished?.fields as { durationMs?: unknown } | undefined)?.durationMs).toBe(
+        'number',
+      );
+      expect(JSON.stringify(finished)).not.toContain('runtime-prompt-secret');
+      expect(JSON.stringify(finished)).not.toContain('runtime-result-secret');
+
+      runtime.llm.taskQueue.noteStorageFailure(new Error('disk full /private/path'), {
+        operation: 'launch-save',
+        taskId,
+      });
+      await waitFor(() => logs.some((entry) => entry.event === 'llm.task.storage_degraded'));
+      const degraded = logs.find((entry) => entry.event === 'llm.task.storage_degraded');
+      expect(degraded).toMatchObject({
+        level: 'error',
+        fields: {
+          operation: 'launch-save',
+          taskId,
+          reason: 'Task storage is unavailable',
+          storagePaused: true,
+        },
+      });
+      expect(JSON.stringify(degraded)).not.toContain('/private/path');
+      await waitFor(
+        () => logs.some((entry) => entry.event === 'llm.task.storage_recovered'),
+        2_000,
+      );
+      const recovered = logs.find((entry) => entry.event === 'llm.task.storage_recovered');
+      expect(recovered).toMatchObject({
+        level: 'info',
+        fields: { pendingTransitions: 0, storagePaused: false },
+      });
+    } finally {
+      await provider.close();
+    }
+  });
+
+  test('default runtime persists outcomes to the bounded local log file', async () => {
+    const provider = await startLogTestProviderServer('file-result-secret');
+    try {
+      const { runtime, dataDir, url } = await startRuntime();
+      const client = await connectClient(url);
+      await authenticate(client);
+      await configureLogTestProvider(client, 'cfg-file', provider.baseUrl);
+      await submitLogTestTask(runtime, 'log-task-2', 'file-prompt-secret');
+      const content = await readFile(join(dataDir, 'runtime', 'daemon.log'), 'utf8');
+      const entries = content
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as StructuredLogEntry);
+      const finished = entries.find((entry) => entry.event === 'llm.task.finished');
+      expect(finished).toMatchObject({
+        fields: {
+          provider: 'cfg-file',
+          model: 'log-model',
+          outcome: 'succeeded',
+          toolCalls: 0,
+        },
+      });
+      expect(content).not.toContain('file-prompt-secret');
+      expect(content).not.toContain('file-result-secret');
+    } finally {
+      await provider.close();
+    }
+  });
+
+  test('isolates sink write failures without stopping tasks or recursing', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const provider = await startLogTestProviderServer('failing-sink-result');
+    try {
+      const { runtime, url } = await startRuntime({
+        logSink: {
+          write() {
+            throw new Error('disk full');
+          },
+        },
+      });
+      const client = await connectClient(url);
+      await authenticate(client);
+      await configureLogTestProvider(client, 'cfg-failing', provider.baseUrl);
+      const taskId = await submitLogTestTask(runtime, 'log-task-3', 'failing-sink-prompt');
+      expect(runtime.llm.taskStore.get(taskId)?.status).toBe('succeeded');
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      await provider.close();
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+const RECOVERY_CHILD_PATH = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../dist/runtime/recovery-child-fixture.js',
+);
+const RECOVERY_WATCHDOG_MS = 5_000;
+
+type BarrierPhase = 'before' | 'after';
+
+interface ChildExit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
+
+interface ChildMessageWaiter {
+  predicate: (message: Record<string, unknown>) => boolean;
+  resolve: (message: Record<string, unknown>) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+  description: string;
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+class RecoveryChild {
+  private readonly child: ChildProcess;
+  private readonly messages: Array<Record<string, unknown>> = [];
+  private readonly waiters: ChildMessageWaiter[] = [];
+  private readonly exited: Promise<ChildExit>;
+  private readonly resolveExited: (info: ChildExit) => void;
+  private output = '';
+  private exitInfo: ChildExit | undefined;
+  private diagnosticsCounter = 0;
+  url = '';
+  phase = 'spawned';
+
+  constructor(child: ChildProcess) {
+    this.child = child;
+    const exitDeferred = deferred<ChildExit>();
+    this.exited = exitDeferred.promise;
+    this.resolveExited = exitDeferred.resolve;
+    const appendOutput = (chunk: string | Buffer): void => {
+      this.appendOutput(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+    };
+    child.stdout?.on('data', appendOutput);
+    child.stderr?.on('data', appendOutput);
+    child.on('message', (message: unknown) => {
+      if (isRecordValue(message)) this.pushMessage(message);
+    });
+    child.once('error', (error: Error) => {
+      this.appendOutput(`spawn error: ${error.message}\n`);
+      this.rejectWaiters(`Recovery child error: ${error.message}`);
+    });
+    const settleExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (this.exitInfo !== undefined) return;
+      this.exitInfo = { code, signal };
+      this.resolveExited(this.exitInfo);
+      this.rejectWaiters(
+        `Recovery child exited (code ${code ?? 'null'}, signal ${signal ?? 'none'})`,
+      );
+    };
+    child.once('exit', settleExit);
+    child.once('close', settleExit);
+  }
+
+  markPhase(phase: string): void {
+    this.phase = phase;
+  }
+
+  private appendOutput(text: string): void {
+    this.output = `${this.output}${text}`;
+    if (this.output.length > 8_000) this.output = this.output.slice(-8_000);
+  }
+
+  details(): string {
+    const pending =
+      this.messages.length > 0 ? `; pending IPC: ${JSON.stringify(this.messages.slice(-5))}` : '';
+    const output = this.output.trim();
+    const outputSuffix = output.length > 0 ? `; child output: ${output.slice(-2_000)}` : '';
+    return `last phase: ${this.phase}${pending}${outputSuffix}`;
+  }
+
+  private rejectWaiters(reason: string): void {
+    for (const waiter of this.waiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(
+        new Error(`${reason} while waiting for ${waiter.description}; ${this.details()}`),
+      );
+    }
+  }
+
+  private pushMessage(message: Record<string, unknown>): void {
+    this.messages.push(message);
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (let index = 0; index < this.waiters.length; index += 1) {
+        const waiter = this.waiters[index];
+        if (waiter === undefined) continue;
+        const messageIndex = this.messages.findIndex(waiter.predicate);
+        if (messageIndex < 0) continue;
+        const [matched] = this.messages.splice(messageIndex, 1);
+        clearTimeout(waiter.timer);
+        this.waiters.splice(index, 1);
+        index -= 1;
+        progressed = true;
+        if (matched !== undefined) waiter.resolve(matched);
+      }
+    }
+  }
+
+  nextMessage(
+    predicate: (message: Record<string, unknown>) => boolean,
+    description: string,
+    timeoutMs = RECOVERY_WATCHDOG_MS,
+  ): Promise<Record<string, unknown>> {
+    const index = this.messages.findIndex(predicate);
+    if (index >= 0) {
+      const [message] = this.messages.splice(index, 1);
+      if (message !== undefined) return Promise.resolve(message);
+    }
+    if (this.exitInfo !== undefined) {
+      return Promise.reject(
+        new Error(
+          `Recovery child already exited while waiting for ${description}; ${this.details()}`,
+        ),
+      );
+    }
+    const pending = deferred<Record<string, unknown>>();
+    // Real wall-clock watchdog: a hung child cannot be advanced with fake timers.
+    const timer = setTimeout(() => {
+      const waiterIndex = this.waiters.findIndex((waiter) => waiter.timer === timer);
+      if (waiterIndex >= 0) this.waiters.splice(waiterIndex, 1);
+      pending.reject(
+        new Error(`Timed out after ${timeoutMs}ms waiting for ${description}; ${this.details()}`),
+      );
+    }, timeoutMs);
+    this.waiters.push({
+      predicate,
+      resolve: pending.resolve,
+      reject: pending.reject,
+      timer,
+      description,
+    });
+    return pending.promise;
+  }
+
+  send(message: Record<string, unknown>): void {
+    if (!this.child.connected) {
+      throw new Error(
+        `Recovery child IPC is closed while sending ${String(message.type)}; ${this.details()}`,
+      );
+    }
+    this.child.send(message);
+  }
+
+  async armBarrier(phase: BarrierPhase): Promise<void> {
+    this.send({ type: 'arm', phase });
+    await this.nextMessage(
+      (message) => message.type === 'armed' && message.phase === phase,
+      `arm ${phase}-commit barrier`,
+    );
+    this.phase = `armed ${phase}-commit barrier`;
+  }
+
+  async waitForBarrier(
+    phase: BarrierPhase,
+    description?: string,
+  ): Promise<Record<string, unknown>> {
+    const message = await this.nextMessage(
+      (candidate) => candidate.type === 'barrier' && candidate.phase === phase,
+      description ?? `${phase}-commit barrier`,
+    );
+    this.phase = `${phase}-commit barrier reached`;
+    return message;
+  }
+
+  async releaseBarrier(): Promise<void> {
+    this.send({ type: 'release' });
+    await this.nextMessage(
+      (message) => message.type === 'released',
+      'barrier release acknowledgement',
+    );
+    this.phase = 'barrier released';
+  }
+
+  async waitForDispatch(requestId: string): Promise<Record<string, unknown>> {
+    const message = await this.nextMessage(
+      (candidate) => candidate.type === 'dispatch' && candidate.requestId === requestId,
+      `dispatch of ${requestId}`,
+    );
+    this.phase = `dispatched ${requestId}`;
+    return message;
+  }
+
+  async waitForDetached(description: string): Promise<Record<string, unknown>> {
+    const message = await this.nextMessage(
+      (candidate) => candidate.type === 'detached',
+      description,
+    );
+    this.phase = description;
+    return message;
+  }
+
+  async diagnostics(): Promise<{ owners: number; journalSeq: number; concepts: number }> {
+    this.diagnosticsCounter += 1;
+    const id = `diagnostics-${this.diagnosticsCounter}`;
+    this.send({ type: 'diagnostics', id });
+    const response = await this.nextMessage(
+      (message) => message.type === 'diagnostics.response' && message.id === id,
+      `diagnostics ${id}`,
+    );
+    const { owners, journalSeq, concepts } = response;
+    if (
+      typeof owners !== 'number' ||
+      typeof journalSeq !== 'number' ||
+      typeof concepts !== 'number'
+    ) {
+      throw new Error(`Malformed diagnostics response; ${this.details()}`);
+    }
+    return { owners, journalSeq, concepts };
+  }
+
+  async waitForExit(description: string, timeoutMs = RECOVERY_WATCHDOG_MS): Promise<ChildExit> {
+    if (this.exitInfo !== undefined) return this.exitInfo;
+    const timedOut = deferred<never>();
+    // Real wall-clock watchdog: a stuck child process cannot be advanced with fake timers.
+    const timer = setTimeout(() => {
+      timedOut.reject(
+        new Error(`Timed out after ${timeoutMs}ms waiting for ${description}; ${this.details()}`),
+      );
+    }, timeoutMs);
+    try {
+      return await Promise.race([this.exited, timedOut.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async kill(description = 'forced termination'): Promise<ChildExit> {
+    if (this.exitInfo !== undefined) return this.exitInfo;
+    try {
+      this.child.kill('SIGKILL');
+    } catch {
+      // Already exited.
+    }
+    const info = await this.waitForExit(description);
+    this.phase = description;
+    return info;
+  }
+
+  async terminate(): Promise<void> {
+    if (this.exitInfo === undefined) {
+      try {
+        this.child.kill('SIGKILL');
+      } catch {
+        // Already exited.
+      }
+      await this.waitForExit('cleanup termination', 3_000).catch(() => undefined);
+    }
+    if (this.child.connected) {
+      try {
+        this.child.disconnect();
+      } catch {
+        // Channel already gone.
+      }
+    }
+  }
+}
+
+async function startRecoveryChild(dataDir: string): Promise<RecoveryChild> {
+  const child = fork(RECOVERY_CHILD_PATH, [], {
+    env: { ...process.env, RECOVERY_CHILD_DATA_DIR: dataDir, RECOVERY_CHILD_TOKEN: TEST_TOKEN },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  const recovery = new RecoveryChild(child);
+  recoveryChildren.push(recovery);
+  try {
+    const ready = await recovery.nextMessage(
+      (message) => message.type === 'ready' || message.type === 'fatal',
+      'daemon ready',
+    );
+    if (ready.type === 'fatal') {
+      throw new Error(
+        `Recovery child failed to start: ${String(ready.message)}; ${recovery.details()}`,
+      );
+    }
+    if (typeof ready.url !== 'string' || ready.url.length === 0) {
+      throw new Error(`Recovery child ready message had no URL; ${recovery.details()}`);
+    }
+    recovery.url = ready.url;
+    recovery.markPhase('ready');
+    return recovery;
+  } catch (error) {
+    await recovery.terminate();
+    throw error;
+  }
+}
+
+async function readLearningJournalRecords(
+  dataDir: string,
+): Promise<Array<Record<string, unknown>>> {
+  let content: string;
+  try {
+    content = await readFile(join(dataDir, 'learning', 'journal.jsonl'), 'utf8');
+  } catch (error) {
+    if (isRecordValue(error) && error.code === 'ENOENT') return [];
+    throw error;
+  }
+  return content
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => {
+      const parsed: unknown = JSON.parse(line);
+      if (!isRecordValue(parsed)) throw new Error('Learning journal line is not an object');
+      return parsed;
+    });
+}
+
+function sendGraphTransaction(
+  client: TestClient,
+  requestId: string,
+  clientId: string,
+  transactionId: number,
+  intent: unknown,
+): void {
+  client.send({
+    type: 'learning.graph.transaction.request',
+    requestId,
+    clientId,
+    transactionId,
+    args: {},
+    intent,
+  });
+}
+
+function sendAttemptTransaction(
+  client: TestClient,
+  requestId: string,
+  clientId: string,
+  transactionId: number,
+  attempt: Record<string, unknown>,
+): void {
+  client.send({
+    type: 'learning.attempts.transaction.request',
+    requestId,
+    clientId,
+    transactionId,
+    args: {},
+    intent: { kind: 'recordAttempt', attempt },
+  });
+}
+
+async function subscribeLearning(
+  client: TestClient,
+  prefix: 'graph' | 'plan',
+  requestId: string,
+): Promise<WireMessage> {
+  client.send({
+    type: `learning.${prefix}.sync.request`,
+    requestId,
+    args: {},
+    subscribe: {},
+  });
+  return client.next(
+    (message) =>
+      message.type === `learning.${prefix}.sync.response` &&
+      payloadOf(message).requestId === requestId,
+  );
+}
+
+interface CollectionSnapshotView {
+  subscriptionId: string;
+  headSyncId: number;
+  items: Array<{ syncId: number; value: Record<string, unknown> }>;
+  meta: Record<string, unknown>;
+}
+
+function collectionSnapshotOf(response: WireMessage): CollectionSnapshotView {
+  const payload = payloadOf(response);
+  if (payload.error !== null && payload.error !== undefined) {
+    throw new Error(`Subscription failed: ${JSON.stringify(payload.error)}`);
+  }
+  const subscriptionId = payload.subscriptionId;
+  if (typeof subscriptionId !== 'string') {
+    throw new Error('Subscription response did not include a subscriptionId');
+  }
+  const snapshot = payload.snapshot;
+  if (!isRecordValue(snapshot)) throw new Error('Subscription response did not include a snapshot');
+  const sync = payload.sync;
+  if (!isRecordValue(sync) || typeof sync.headSyncId !== 'number') {
+    throw new Error('Subscription response did not include a sync head position');
+  }
+  const rawItems = snapshot.items;
+  if (!Array.isArray(rawItems)) throw new Error('Subscription snapshot did not include items');
+  const items = rawItems.map((item) => {
+    if (!isRecordValue(item) || typeof item.syncId !== 'number' || !isRecordValue(item.value)) {
+      throw new Error('Subscription snapshot item is malformed');
+    }
+    return { syncId: item.syncId, value: item.value };
+  });
+  const meta = snapshot.meta;
+  if (!isRecordValue(meta)) throw new Error('Subscription snapshot did not include metadata');
+  return { subscriptionId, headSyncId: sync.headSyncId, items, meta };
+}
+
+function upsertsOfUpdate(
+  message: WireMessage,
+): Array<{ syncId?: number; value?: Record<string, unknown> }> {
+  const event = payloadOf(message).event;
+  if (!isRecordValue(event) || !Array.isArray(event.upserts)) return [];
+  const result: Array<{ syncId?: number; value?: Record<string, unknown> }> = [];
+  for (const entry of event.upserts) {
+    if (!isRecordValue(entry)) continue;
+    result.push({
+      ...(typeof entry.syncId === 'number' ? { syncId: entry.syncId } : {}),
+      ...(isRecordValue(entry.value) ? { value: entry.value } : {}),
+    });
+  }
+  return result;
+}
+
+describe('recovery integration across subprocess, transport and storage boundaries', () => {
+  test('kills before durable append, restarts the same root and replays the same identity once', async () => {
+    const dataDir = await makeDataDir();
+    const first = await startRecoveryChild(dataDir);
+    let client = await connectClient(first.url);
+    await authenticate(client);
+    await first.armBarrier('before');
+    sendGraphTransaction(client, 'before-commit-1', 'before-client', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Concept A', topic: 'math' },
+    });
+    const barrier = await first.waitForBarrier('before', 'before-durable-append barrier');
+    expect(barrier).toMatchObject({
+      syncId: 1,
+      clientId: 'before-client',
+      transactionId: 1,
+    });
+    await first.kill('kill before durable append');
+    await client.waitClosed();
+    expect(await readLearningJournalRecords(dataDir)).toEqual([]);
+
+    const restarted = await startRecoveryChild(dataDir);
+    client = await connectClient(restarted.url);
+    await authenticate(client);
+    const graphSubscription = collectionSnapshotOf(
+      await subscribeLearning(client, 'graph', 'before-graph-sub'),
+    );
+    const planSubscription = collectionSnapshotOf(
+      await subscribeLearning(client, 'plan', 'before-plan-sub'),
+    );
+    expect(graphSubscription).toMatchObject({ headSyncId: 0, items: [] });
+    expect(planSubscription).toMatchObject({ headSyncId: 0, items: [] });
+
+    sendGraphTransaction(client, 'before-commit-replay', 'before-client', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Concept A', topic: 'math' },
+    });
+    const replay = await transactionResponseFor(client, 'before-commit-replay');
+    expect(payloadOf(replay)).toMatchObject({ status: 'accepted', syncId: 1, error: null });
+
+    const graphUpdate = await client.next(
+      (message) => message.type === 'learning.graph.update' && payloadOf(message).syncId === 1,
+    );
+    expect(payloadOf(graphUpdate).subscriptionId).toBe(graphSubscription.subscriptionId);
+    expect(upsertsOfUpdate(graphUpdate).some((entry) => entry.value?.id === 'a')).toBe(true);
+    const planUpdate = await client.next(
+      (message) => message.type === 'learning.plan.update' && payloadOf(message).syncId === 1,
+    );
+    expect(payloadOf(planUpdate).subscriptionId).toBe(planSubscription.subscriptionId);
+    expect(upsertsOfUpdate(planUpdate).some((entry) => entry.value?.conceptId === 'a')).toBe(true);
+
+    const records = await readLearningJournalRecords(dataDir);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      seq: 1,
+      outcome: 'accepted',
+      syncId: 1,
+      maxSyncId: 1,
+      receipt: { clientId: 'before-client', transactionId: 1 },
+    });
+
+    sendGraphTransaction(client, 'before-commit-replay-2', 'before-client', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Concept A', topic: 'math' },
+    });
+    const replayAgain = await transactionResponseFor(client, 'before-commit-replay-2');
+    expect(payloadOf(replayAgain)).toMatchObject({ status: 'accepted', syncId: 1, error: null });
+    expect(await readLearningJournalRecords(dataDir)).toHaveLength(1);
+    expect(
+      client.hasMessage(
+        (message) =>
+          message.type === 'learning.graph.update' || message.type === 'learning.plan.update',
+      ),
+    ).toBe(false);
+  });
+
+  test('recovers a durably committed transaction after a lost acknowledgement with graph and plan subscriptions', async () => {
+    const dataDir = await makeDataDir();
+    const first = await startRecoveryChild(dataDir);
+    let client = await connectClient(first.url);
+    await authenticate(client);
+    sendGraphTransaction(client, 'seed-1', 'seed-client', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Concept A', topic: 'math' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'seed-1'))).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+      error: null,
+    });
+
+    const attempt = {
+      conceptId: 'a',
+      mode: 'recall',
+      outcome: 'partial',
+      selfExplanation: 'missed one step',
+    };
+    await first.armBarrier('after');
+    sendAttemptTransaction(client, 'after-commit-1', 'after-client', 1, attempt);
+    const barrier = await first.waitForBarrier('after', 'after-durable-append barrier');
+    expect(barrier).toMatchObject({
+      syncId: 2,
+      clientId: 'after-client',
+      transactionId: 1,
+      status: 'committed',
+    });
+    expect(client.hasMessage((message) => payloadOf(message).requestId === 'after-commit-1')).toBe(
+      false,
+    );
+    await first.kill('kill after durable append before reply');
+    await client.waitClosed();
+
+    const committed = await readLearningJournalRecords(dataDir);
+    expect(committed).toHaveLength(2);
+    expect(committed[0]).toMatchObject({ seq: 1, outcome: 'accepted', syncId: 1 });
+    expect(committed[1]).toMatchObject({
+      seq: 2,
+      outcome: 'accepted',
+      syncId: 2,
+      maxSyncId: 2,
+      receipt: { clientId: 'after-client', transactionId: 1 },
+    });
+
+    const restarted = await startRecoveryChild(dataDir);
+    client = await connectClient(restarted.url);
+    await authenticate(client);
+    const graphSubscription = collectionSnapshotOf(
+      await subscribeLearning(client, 'graph', 'after-graph-sub'),
+    );
+    const planSubscription = collectionSnapshotOf(
+      await subscribeLearning(client, 'plan', 'after-plan-sub'),
+    );
+    expect(graphSubscription.headSyncId).toBe(2);
+    expect(graphSubscription.items).toHaveLength(1);
+    expect(graphSubscription.items[0]).toMatchObject({
+      syncId: 2,
+      value: { id: 'a', mastery: 'learning', attemptCount: 1 },
+    });
+    expect(planSubscription.headSyncId).toBe(2);
+    expect(planSubscription.items).toHaveLength(1);
+    expect(planSubscription.items[0]).toMatchObject({
+      syncId: 2,
+      value: { conceptId: 'a', reason: 'relearn' },
+    });
+
+    sendAttemptTransaction(client, 'after-replay-1', 'after-client', 1, attempt);
+    expect(payloadOf(await transactionResponseFor(client, 'after-replay-1'))).toMatchObject({
+      status: 'accepted',
+      syncId: 2,
+      error: null,
+    });
+    expect(await readLearningJournalRecords(dataDir)).toHaveLength(2);
+    expect(
+      client.hasMessage(
+        (message) =>
+          message.type === 'learning.graph.update' || message.type === 'learning.plan.update',
+      ),
+    ).toBe(false);
+
+    sendAttemptTransaction(client, 'after-conflict-1', 'after-client', 1, {
+      ...attempt,
+      outcome: 'correct',
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'after-conflict-1'))).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    expect(await readLearningJournalRecords(dataDir)).toHaveLength(2);
+
+    sendGraphTransaction(client, 'after-new-1', 'after-client', 2, {
+      kind: 'upsertConcept',
+      concept: { id: 'b', title: 'Concept B', topic: 'history' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'after-new-1'))).toMatchObject({
+      status: 'accepted',
+      syncId: 3,
+      error: null,
+    });
+    const graphUpdate = await client.next(
+      (message) => message.type === 'learning.graph.update' && payloadOf(message).syncId === 3,
+    );
+    expect(payloadOf(graphUpdate).subscriptionId).toBe(graphSubscription.subscriptionId);
+    expect(upsertsOfUpdate(graphUpdate).some((entry) => entry.value?.id === 'b')).toBe(true);
+    const planUpdate = await client.next(
+      (message) => message.type === 'learning.plan.update' && payloadOf(message).syncId === 3,
+    );
+    expect(payloadOf(planUpdate).subscriptionId).toBe(planSubscription.subscriptionId);
+    expect(upsertsOfUpdate(planUpdate).some((entry) => entry.value?.conceptId === 'b')).toBe(true);
+  });
+
+  test('overlaps matching and conflicting requests before commit with one effect and one position', async () => {
+    const dataDir = await makeDataDir();
+    const child = await startRecoveryChild(dataDir);
+    const client = await connectClient(child.url);
+    await authenticate(client);
+    const intent = {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Concept A', topic: 'math' },
+    };
+    await child.armBarrier('before');
+    sendGraphTransaction(client, 'overlap-first', 'overlap-client', 1, intent);
+    const barrier = await child.waitForBarrier('before', 'overlap before-commit barrier');
+    expect(barrier).toMatchObject({
+      syncId: 1,
+      clientId: 'overlap-client',
+      transactionId: 1,
+    });
+
+    sendGraphTransaction(client, 'overlap-match', 'overlap-client', 1, intent);
+    await child.waitForDispatch('overlap-match');
+    sendGraphTransaction(client, 'overlap-conflict', 'overlap-client', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Changed', topic: 'math' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'overlap-conflict'))).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    expect(client.hasMessage((message) => payloadOf(message).requestId === 'overlap-match')).toBe(
+      false,
+    );
+
+    await child.releaseBarrier();
+    expect(payloadOf(await transactionResponseFor(client, 'overlap-first'))).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+      error: null,
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'overlap-match'))).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+      error: null,
+    });
+    const records = await readLearningJournalRecords(dataDir);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      seq: 1,
+      outcome: 'accepted',
+      syncId: 1,
+      maxSyncId: 1,
+      receipt: { clientId: 'overlap-client', transactionId: 1 },
+    });
+
+    sendGraphTransaction(client, 'overlap-conflict-after', 'overlap-client', 1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Other', topic: 'math' },
+    });
+    expect(payloadOf(await transactionResponseFor(client, 'overlap-conflict-after'))).toMatchObject(
+      {
+        status: 'rejected',
+        syncId: null,
+        error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+      },
+    );
+    expect(await readLearningJournalRecords(dataDir)).toHaveLength(1);
+  });
+
+  test('repeated route disconnect cleans graph and plan subscriptions on the live daemon', async () => {
+    const dataDir = await makeDataDir();
+    const child = await startRecoveryChild(dataDir);
+    const cycles = 5;
+    for (let cycle = 0; cycle < cycles; cycle += 1) {
+      child.markPhase(`route disconnect cycle ${cycle}: connect`);
+      const client = await connectClient(child.url);
+      await authenticate(client);
+      if (cycle === 0) {
+        sendGraphTransaction(client, 'route-seed-1', 'route-seed-client', 1, {
+          kind: 'upsertConcept',
+          concept: { id: 'a', title: 'Concept A', topic: 'math' },
+        });
+        expect(payloadOf(await transactionResponseFor(client, 'route-seed-1'))).toMatchObject({
+          status: 'accepted',
+          syncId: 1,
+          error: null,
+        });
+      }
+      const graphSubscription = collectionSnapshotOf(
+        await subscribeLearning(client, 'graph', `route-graph-${cycle}`),
+      );
+      const planSubscription = collectionSnapshotOf(
+        await subscribeLearning(client, 'plan', `route-plan-${cycle}`),
+      );
+      expect(graphSubscription.headSyncId).toBe(1);
+      expect(graphSubscription.items.map((item) => item.value.id)).toEqual(['a']);
+      expect(planSubscription.headSyncId).toBe(1);
+      expect(planSubscription.items.map((item) => item.value.conceptId)).toEqual(['a']);
+      expect(await child.diagnostics()).toMatchObject({ owners: 2, journalSeq: 1, concepts: 1 });
+
+      child.markPhase(`route disconnect cycle ${cycle}: terminate connection`);
+      client.ws.terminate();
+      await client.waitClosed();
+      const detached = await child.waitForDetached(
+        `detached after route disconnect cycle ${cycle}`,
+      );
+      expect(detached.owners).toBe(0);
+      expect(await child.diagnostics()).toMatchObject({
+        owners: 0,
+        journalSeq: 1,
+        concepts: 1,
+      });
+    }
   });
 });

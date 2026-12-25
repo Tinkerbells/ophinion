@@ -49,6 +49,16 @@ export const OMP_MCP_TOKEN_ENV = 'OPHINION_MCP_TOKEN';
 export const OMP_MCP_URL_ENV = 'OPHINION_MCP_URL';
 export const OMP_MCP_SERVER_ENV = 'OPHINION_MCP_SERVER';
 const OMP_MINIMUM_MCP_VERSION = '0.1.0';
+const OMP_MINIMUM_NO_TOOLS_VERSION = '19.8.14';
+const OMP_PROMPT_ID = 'ophinion-prompt-1';
+const OMP_NO_TOOLS_ARGS = [
+  '--no-tools',
+  '--no-lsp',
+  '--no-extensions',
+  '--no-skills',
+  '--no-rules',
+  '--no-context-files',
+] as const;
 
 function resolveOmpMode(config: OmpAdapterConfig): OmpMode {
   if (config.mode === 'rpc') return 'rpc';
@@ -92,28 +102,124 @@ function ompPreapprovedTools(task: HarnessRunTask): string[] {
   return [...new Set(names)];
 }
 
-function interpretOmpAuth(result: HarnessRunResult): 'authenticated' | 'unauthenticated' | null {
+function interpretOmpAuth(
+  result: HarnessRunResult,
+  expectedModel?: string,
+): 'authenticated' | 'unauthenticated' | null {
   if (result.spawnErrorCode !== undefined) return null;
   const text = `${result.stdout}\n${result.stderr}`.toLowerCase();
-  if (result.exitCode === 0) {
-    if (text.includes('not authenticated') || text.includes('not logged in')) {
-      return 'unauthenticated';
-    }
-    if (text.includes('"authenticated":false') || text.includes('"loggedin":false')) {
-      return 'unauthenticated';
-    }
-    return 'authenticated';
-  }
-  if (text.includes('login') || text.includes('auth') || text.includes('unauthorized')) {
+  if (result.exitCode !== 0 || result.error !== null) {
     return 'unauthenticated';
   }
+  try {
+    const parsed: unknown = JSON.parse(result.stdout.trim());
+    if (isRecord(parsed) && Array.isArray(parsed.models)) {
+      if (parsed.models.length === 0) return 'unauthenticated';
+      if (expectedModel === undefined || !expectedModel.includes('/')) return 'authenticated';
+      const separator = expectedModel.indexOf('/');
+      const provider = expectedModel.slice(0, separator);
+      const id = expectedModel.slice(separator + 1);
+      const matched = parsed.models.some(
+        (model) =>
+          isRecord(model) &&
+          (model.selector === expectedModel || (model.provider === provider && model.id === id)),
+      );
+      return matched ? 'authenticated' : 'unauthenticated';
+    }
+  } catch {
+    // Non-JSON probe output falls through to the text checks.
+  }
+  if (
+    text.includes('"models":[]') ||
+    text.includes('no models available') ||
+    text.includes('not authenticated') ||
+    text.includes('not logged in') ||
+    text.includes('"authenticated":false') ||
+    text.includes('"loggedin":false')
+  ) {
+    return 'unauthenticated';
+  }
+  if (text.includes('"models":[') || text.includes('logged in')) return 'authenticated';
   return 'unauthenticated';
+}
+
+function extractAssistantText(message: unknown): string {
+  if (!isRecord(message) || !Array.isArray(message.content)) return '';
+  const parts: string[] = [];
+  for (const block of message.content) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text);
+    }
+  }
+  return parts.join('');
+}
+
+function lastAssistantMessage(messages: unknown): JsonObject | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (isRecord(message) && message.role === 'assistant') return message as JsonObject;
+  }
+  return undefined;
+}
+
+interface OmpUsageTotals {
+  input: number;
+  output: number;
+  total: number;
+  cost: number;
+  hasInput: boolean;
+  hasOutput: boolean;
+  hasTotal: boolean;
+  hasCost: boolean;
+}
+
+function readAssistantUsage(message: JsonObject, totals: OmpUsageTotals): boolean {
+  const raw = isRecord(message.usage) ? message.usage : undefined;
+  if (!raw) return false;
+  const input = firstNumber(raw, 'input', 'inputTokens', 'input_tokens');
+  const output = firstNumber(raw, 'output', 'outputTokens', 'output_tokens');
+  const cacheRead = firstNumber(raw, 'cacheRead', 'cache_read');
+  const cacheWrite = firstNumber(raw, 'cacheWrite', 'cache_write');
+  const total = firstNumber(raw, 'totalTokens', 'total_tokens');
+  const costRecord = isRecord(raw.cost) ? raw.cost : undefined;
+  const cost = costRecord
+    ? firstNumber(costRecord, 'total')
+    : firstNumber(raw, 'costUsd', 'cost_usd', 'cost');
+  const hasTokens =
+    input !== undefined ||
+    output !== undefined ||
+    cacheRead !== undefined ||
+    cacheWrite !== undefined ||
+    total !== undefined;
+  if (!hasTokens && cost === undefined) return false;
+  if (input !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
+    totals.input += (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    totals.hasInput = true;
+  }
+  if (output !== undefined) {
+    totals.output += output;
+    totals.hasOutput = true;
+  }
+  if (total !== undefined) {
+    totals.total += total;
+    totals.hasTotal = true;
+  } else if (hasTokens) {
+    totals.total += (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    totals.hasTotal = true;
+  }
+  if (cost !== undefined) {
+    totals.cost += cost;
+    totals.hasCost = true;
+  }
+  return true;
 }
 
 export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter {
   const command = resolveHarnessCommand(config, OMP_DEFAULT_COMMAND);
   const model = resolveHarnessModel(config);
   const configuredMode = resolveOmpMode(config);
+  let probedVersion: string | undefined;
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- tier and grant flag mapping
   const buildInvocation = (task: HarnessRunTask): HarnessInvocation => {
@@ -123,24 +229,59 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         'Oh My Pi host permission tier requires explicit consent',
       );
     }
+    const taskModel = task.model ?? model;
+    const timeoutMs = task.timeoutMs ?? config.timeoutMs;
+    const noTools = task.tier === 'no_tools';
+
+    if (noTools) {
+      if (
+        probedVersion !== undefined &&
+        !supportsMinimumVersion(probedVersion, OMP_MINIMUM_NO_TOOLS_VERSION)
+      ) {
+        throw new HarnessInvocationError(
+          'unauthorized',
+          'Oh My Pi version does not enforce no_tools restrictions',
+        );
+      }
+      if (config.extraArgs && config.extraArgs.length > 0) {
+        throw new HarnessInvocationError(
+          'unauthorized',
+          'Oh My Pi no_tools does not allow extra arguments',
+        );
+      }
+      const args: string[] =
+        configuredMode === 'rpc' ? ['--mode', 'rpc'] : ['-p', '--mode', 'json'];
+      args.push('--no-session', '--no-title');
+      if (taskModel !== undefined) args.push('--model', taskModel);
+      args.push(...OMP_NO_TOOLS_ARGS);
+      const stdin =
+        configuredMode === 'rpc'
+          ? `${JSON.stringify({ type: 'prompt', id: OMP_PROMPT_ID, message: task.prompt })}\n`
+          : task.prompt;
+      return {
+        command,
+        args,
+        cwd: task.cwd,
+        stdin,
+        closeStdin: configuredMode !== 'rpc',
+        envOverrides: { ...(task.envOverrides ?? {}) },
+        ...(config.envAllowlist !== undefined ? { envAllowlist: config.envAllowlist } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(config.killGraceMs !== undefined ? { killGraceMs: config.killGraceMs } : {}),
+      };
+    }
+
     const args: string[] =
       configuredMode === 'rpc'
         ? ['--rpc', '--output-format', 'jsonl']
         : ['--headless', '--output-format', 'jsonl'];
-    const taskModel = task.model ?? model;
-    const timeoutMs = task.timeoutMs ?? config.timeoutMs;
     if (taskModel !== undefined) args.push('--model', taskModel);
-
-    if (task.tier === 'no_tools') {
-      args.push('--no-tools');
-    } else {
-      args.push('--permission-mode', task.tier === 'workspace' ? 'workspace' : 'host');
-      args.push(task.network ? '--network' : '--no-network');
-      for (const tool of ompPreapprovedTools(task)) args.push('--allowed-tool', tool);
-    }
+    args.push('--permission-mode', task.tier === 'workspace' ? 'workspace' : 'host');
+    args.push(task.network ? '--network' : '--no-network');
+    for (const tool of ompPreapprovedTools(task)) args.push('--allowed-tool', tool);
 
     const envOverrides: Record<string, string> = { ...(task.envOverrides ?? {}) };
-    if (task.mcpEndpoint && task.tier !== 'no_tools') {
+    if (task.mcpEndpoint) {
       envOverrides[OMP_MCP_URL_ENV] = task.mcpEndpoint.url;
       envOverrides[OMP_MCP_TOKEN_ENV] = task.mcpEndpoint.token;
       envOverrides[OMP_MCP_SERVER_ENV] = task.mcpEndpoint.serverName ?? 'ophinion';
@@ -164,10 +305,37 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
     };
   };
 
+  const probeVersion = async (deps: HarnessRunDeps): Promise<void> => {
+    const probeResult = await probeHarnessExecutable(
+      { command, versionArgs: ['--version'] },
+      {
+        ...(deps.port !== undefined ? { port: deps.port } : {}),
+        ...(config.env !== undefined ? { env: config.env } : {}),
+        ...(config.envAllowlist !== undefined ? { envAllowlist: config.envAllowlist } : {}),
+        ...(config.probeTimeoutMs !== undefined ? { timeoutMs: config.probeTimeoutMs } : {}),
+      },
+    );
+    probedVersion = probeResult.version;
+  };
+
+  /* eslint-disable sonarjs/cognitive-complexity -- no_tools JSONL and legacy event paths */
   const run = async (
     task: HarnessRunTask,
     deps: HarnessRunDeps = {},
   ): Promise<HarnessAdapterRunResult> => {
+    if (task.tier === 'no_tools' && probedVersion === undefined) await probeVersion(deps);
+    if (
+      task.tier === 'no_tools' &&
+      (probedVersion === undefined ||
+        !supportsMinimumVersion(probedVersion, OMP_MINIMUM_NO_TOOLS_VERSION))
+    ) {
+      return failedAdapterRunResult(
+        createLlmErrorEnvelope({
+          code: 'unauthorized',
+          message: 'Oh My Pi version does not enforce no_tools restrictions',
+        }),
+      );
+    }
     let invocation: HarnessInvocation;
     try {
       invocation = buildInvocation(task);
@@ -215,7 +383,215 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
     };
 
     const secrets = task.mcpEndpoint ? [task.mcpEndpoint.token] : [];
-    // eslint-disable-next-line sonarjs/cognitive-complexity -- omp event dispatch
+
+    if (task.tier === 'no_tools') {
+      let errorEmitted = false;
+      let finalEmitted = false;
+      let terminalHandled = false;
+      let latestAssistant: JsonObject | undefined;
+      let currentAssistantHadTextDelta = false;
+      let usageReported = false;
+      const usageTotals: OmpUsageTotals = {
+        input: 0,
+        output: 0,
+        total: 0,
+        cost: 0,
+        hasInput: false,
+        hasOutput: false,
+        hasTotal: false,
+        hasCost: false,
+      };
+
+      const emitError = (error: LlmErrorEnvelope): void => {
+        explicitError = error;
+        if (!errorEmitted) {
+          collector.push({ type: 'error', error });
+          errorEmitted = true;
+        }
+      };
+
+      const recordUsage = (message: JsonObject): void => {
+        if (!readAssistantUsage(message, usageTotals)) return;
+        usageReported = true;
+        usage = updateTaskUsage(usage, {
+          inputTokens: usageTotals.hasInput ? usageTotals.input : undefined,
+          outputTokens: usageTotals.hasOutput ? usageTotals.output : undefined,
+          totalTokens: usageTotals.hasTotal ? usageTotals.total : undefined,
+          ...(usageTotals.hasCost ? { costUsd: usageTotals.cost } : {}),
+        });
+        collector.push({ type: 'usage', usage });
+      };
+
+      const finishSuccess = (assistant: JsonObject | undefined): void => {
+        if (terminalHandled) return;
+        terminalHandled = true;
+        if (!usageReported && assistant) recordUsage(assistant);
+        const stopReason = assistant
+          ? firstString(assistant, 'stopReason', 'stop_reason')
+          : undefined;
+        if (stopReason === 'error') {
+          emitError(
+            mapHarnessErrorText(
+              firstString(assistant ?? {}, 'errorMessage', 'error_message') ??
+                'Oh My Pi request failed',
+              'Oh My Pi request failed',
+            ),
+          );
+          return;
+        }
+        if (stopReason === 'aborted') {
+          emitError(
+            createLlmErrorEnvelope({
+              code: 'llm_cancelled',
+              message: 'Oh My Pi run was aborted',
+            }),
+          );
+          return;
+        }
+        const text = extractAssistantText(assistant) || outputParts.join('');
+        final = { text };
+        if (!finalEmitted) {
+          collector.push({ type: 'final', text });
+          finalEmitted = true;
+        }
+      };
+
+      const onNoToolsEvent = (event: JsonObject, control: HarnessStreamControl): void => {
+        const type = firstString(event, 'type') ?? '';
+        if (type === 'message_start') {
+          const message = isRecord(event.message) ? event.message : undefined;
+          if (message?.role === 'assistant') currentAssistantHadTextDelta = false;
+          return;
+        }
+        if (type === 'message_update') {
+          const stream = isRecord(event.assistantMessageEvent)
+            ? event.assistantMessageEvent
+            : undefined;
+          if (stream === undefined || stream.type !== 'text_delta') return;
+          const text = firstString(stream, 'delta') ?? '';
+          if (text.length === 0) return;
+          currentAssistantHadTextDelta = true;
+          const delta = boundOutputDelta(text);
+          outputParts.push(delta.delta);
+          collector.push({
+            type: 'output',
+            delta: delta.delta,
+            ...(delta.truncated ? { truncated: true } : {}),
+          });
+          return;
+        }
+        if (type === 'message_end') {
+          const message = isRecord(event.message) ? event.message : undefined;
+          if (message?.role !== 'assistant') return;
+          const assistant = message as JsonObject;
+          const text = extractAssistantText(assistant);
+          if (text.length > 0 && !currentAssistantHadTextDelta) {
+            const delta = boundOutputDelta(text);
+            outputParts.push(delta.delta);
+            collector.push({
+              type: 'output',
+              delta: delta.delta,
+              ...(delta.truncated ? { truncated: true } : {}),
+            });
+          }
+          currentAssistantHadTextDelta = false;
+          latestAssistant = assistant;
+          recordUsage(assistant);
+          return;
+        }
+        if (type === 'turn_end') {
+          const message = isRecord(event.message) ? event.message : undefined;
+          if (message?.role === 'assistant') latestAssistant = message as JsonObject;
+          return;
+        }
+        if (type === 'agent_end') {
+          const assistant = lastAssistantMessage(event.messages) ?? latestAssistant;
+          if (assistant !== undefined) latestAssistant = assistant;
+          if (interactive === false && event.yielded !== false && event.isTerminal !== false) {
+            finishSuccess(latestAssistant);
+          }
+          return;
+        }
+        if (type === 'prompt_result') {
+          if (!interactive) return;
+          const frameId = firstString(event, 'id');
+          if (frameId !== undefined && frameId !== OMP_PROMPT_ID) return;
+          const status = firstString(event, 'status');
+          if (status === 'error') {
+            terminalHandled = true;
+            const errorRecord = isRecord(event.error) ? event.error : undefined;
+            const message =
+              (errorRecord !== undefined ? firstString(errorRecord, 'message') : undefined) ??
+              'Oh My Pi prompt failed';
+            const httpStatus =
+              errorRecord !== undefined
+                ? firstNumber(errorRecord, 'httpStatus', 'http_status')
+                : undefined;
+            emitError(
+              httpStatus === 401 || httpStatus === 403
+                ? createLlmErrorEnvelope({
+                    code: 'llm_auth_failed',
+                    message: 'Oh My Pi authentication failed',
+                  })
+                : mapHarnessErrorText(message, 'Oh My Pi prompt failed'),
+            );
+          } else if (status === 'aborted') {
+            terminalHandled = true;
+            emitError(
+              createLlmErrorEnvelope({
+                code: 'llm_cancelled',
+                message: 'Oh My Pi run was aborted',
+              }),
+            );
+          } else {
+            finishSuccess(latestAssistant);
+          }
+          control.closeStdin();
+          return;
+        }
+        if (type === 'response') {
+          if (firstString(event, 'command') === 'prompt' && event.success === false) {
+            terminalHandled = true;
+            const message = firstString(event, 'error') ?? 'Oh My Pi command failed';
+            emitError(mapHarnessErrorText(message, 'Oh My Pi command failed'));
+            if (interactive) control.closeStdin();
+          }
+          return;
+        }
+        if (type === 'error') {
+          const message = firstString(event, 'message', 'error') ?? 'Oh My Pi reported an error';
+          emitError(mapHarnessErrorText(message, 'Oh My Pi reported an error'));
+        }
+      };
+
+      const runDeps: HarnessRunDeps = {
+        ...deps,
+        ...(deps.env === undefined && config.env !== undefined ? { env: config.env } : {}),
+        ...(deps.envAllowlist === undefined && config.envAllowlist !== undefined
+          ? { envAllowlist: config.envAllowlist }
+          : {}),
+      };
+      const { processResult } = await runHarnessStream(invocation, runDeps, {
+        onEvent: (event, control) => onNoToolsEvent(event, control),
+      });
+      const fallback =
+        explicitError === null && outputParts.length > 0
+          ? { fallbackText: outputParts.join('') }
+          : {};
+      return finalizeHarnessAdapterRun({
+        processResult,
+        events: collector.events,
+        eventsTruncated: collector.truncated,
+        droppedEvents: collector.dropped,
+        toolCallCount,
+        final,
+        usage,
+        explicitError,
+        ...fallback,
+        redactSecrets: secrets,
+      });
+    }
+
     const onEvent = (event: JsonObject, control: HarnessStreamControl): void | Promise<void> => {
       const type = firstString(event, 'type') ?? '';
       if (type === 'output' || type === 'text_delta' || type === 'assistant_delta') {
@@ -370,14 +746,15 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
       redactSecrets: secrets,
     });
   };
+  /* eslint-enable sonarjs/cognitive-complexity */
 
   const probe = async (deps: HarnessProbeDeps = {}): Promise<HarnessProbeResult> => {
     const probeResult = await probeHarnessExecutable(
       {
         command,
         versionArgs: ['--version'],
-        authArgs: ['auth', 'status'],
-        interpretAuth: interpretOmpAuth,
+        authArgs: ['models', '--json', '--no-extensions'],
+        interpretAuth: (result) => interpretOmpAuth(result, model),
       },
       {
         ...deps,
@@ -388,12 +765,21 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
           : {}),
       },
     );
+    probedVersion = probeResult.version;
     const capabilities = ompCapabilities(config);
     if (
       probeResult.version === undefined ||
       !supportsMinimumVersion(probeResult.version, OMP_MINIMUM_MCP_VERSION)
     ) {
       capabilities.coreMcpTools = false;
+    }
+    if (
+      probeResult.version === undefined ||
+      !supportsMinimumVersion(probeResult.version, OMP_MINIMUM_NO_TOOLS_VERSION)
+    ) {
+      capabilities.permissionTiers = capabilities.permissionTiers.filter(
+        (tier) => tier !== 'no_tools',
+      );
     }
     return { ...probeResult, capabilities };
   };

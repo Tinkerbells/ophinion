@@ -16,15 +16,10 @@ import { SessionContext } from './session-context';
 
 const ROUTE_DESTINATIONS = [
   { id: 'sessions', label: 'Session workspace', href: '/', order: 0 },
-  { id: 'reading', label: 'Reading', href: '/settings/reading', order: 1 },
-  { id: 'models', label: 'Models', href: '/settings/models', order: 2 },
+  { id: 'practice', label: 'Practice', href: '/practice', order: 1 },
+  { id: 'reading', label: 'Reading', href: '/settings/reading', order: 2 },
+  { id: 'models', label: 'Models', href: '/settings/models', order: 3 },
 ] as const;
-
-function destinationForPath(pathname: string): string {
-  if (pathname.startsWith('/settings/models')) return 'models';
-  if (pathname.startsWith('/settings/reading')) return 'reading';
-  return 'sessions';
-}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
@@ -72,7 +67,7 @@ export const AppShell = observer(function AppShell() {
 
   useEffect(() => {
     const exact = model.destinations.find((destination) => destination.href === pathname);
-    model.selectDestination(exact?.id ?? destinationForPath(pathname));
+    model.selectDestination(exact?.id ?? 'sessions');
   }, [model, pathname]);
 
   useEffect(() => {

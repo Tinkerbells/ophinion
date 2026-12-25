@@ -233,6 +233,12 @@ importers:
       '@expo/metro-runtime':
         specifier: 57.0.19
         version: 57.0.19(@expo/log-box@57.0.5)(expo@57.0.34)(react-dom@19.2.3(react@19.2.3))(react-native@0.86.3(@babel/core@7.29.21(supports-color@8.1.1))(@react-native/metro-config@0.86.3(@babel/core@7.29.21(supports-color@8.1.1))(supports-color@8.1.1))(@types/react@19.2.18)(react@19.2.3)(supports-color@8.1.1))(react@19.2.3)
+      '@ophinion/client':
+        specifier: workspace:*
+        version: link:../../packages/client
+      '@ophinion/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@ophinion/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -294,6 +300,9 @@ importers:
         specifier: 0.10.1
         version: 0.10.1(@babel/core@7.29.21(supports-color@8.1.1))(@react-native/metro-config@0.86.3(@babel/core@7.29.21(supports-color@8.1.1))(supports-color@8.1.1))(react-native@0.86.3(@babel/core@7.29.21(supports-color@8.1.1))(@react-native/metro-config@0.86.3(@babel/core@7.29.21(supports-color@8.1.1))(supports-color@8.1.1))(@types/react@19.2.18)(react@19.2.3)(supports-color@8.1.1))(react@19.2.3)(supports-color@8.1.1)
     devDependencies:
+      '@ophinion/daemon':
+        specifier: workspace:*
+        version: link:../../packages/daemon
       '@react-native/metro-config':
         specifier: 0.86.3
         version: 0.86.3(@babel/core@7.29.21(supports-color@8.1.1))(supports-color@8.1.1)
@@ -303,6 +312,9 @@ importers:
       '@storylite/storylite':
         specifier: 1.6.1
         version: 1.6.1(@types/node@22.20.5)(jiti@1.21.7)(terser@5.51.4)(yaml@2.9.1)
+      '@types/node':
+        specifier: 22.20.5
+        version: 22.20.5
       '@types/react':
         specifier: 19.2.18
         version: 19.2.18
@@ -333,6 +345,13 @@ importers:
       mobx:
         specifier: 7.1.8
         version: 7.1.8
+    devDependencies:
+      '@types/ws':
+        specifier: 8.18.2
+        version: 8.18.2
+      ws:
+        specifier: 8.23.4
+        version: 8.23.4
 
   packages/daemon:
     dependencies:

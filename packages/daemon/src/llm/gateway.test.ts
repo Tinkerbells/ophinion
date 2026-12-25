@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type {
   JsonSchema,
+  PermissionRequest,
   ProviderCapabilities,
   ProviderConfig,
   RoutingConfig,
@@ -16,8 +17,10 @@ import { LlmGateway, type LlmGatewayOptions } from './gateway.js';
 import { GrantStore } from './grants.js';
 import { PermissionEngine } from './permissions.js';
 import { ProviderRegistry } from './registry.js';
-import { TaskStore } from './task-store.js';
+import { nodeTaskStoreFs, TaskStore, type TaskStoreFs } from './task-store.js';
 import { ToolRegistry, type ToolRegistration } from './tools.js';
+import { createLlmSyncProjections } from './sync-projection.js';
+import { SyncSequencer } from '../sync/index.js';
 import { WorkspaceManager } from './workspace.js';
 import { providerError } from './providers/types.js';
 import type { ProviderClient, ProviderRequest, ProviderResponse } from './providers/types.js';
@@ -45,6 +48,10 @@ class FakeScheduler {
 
   get size(): number {
     return this.timers.size;
+  }
+
+  delays(): number[] {
+    return [...this.timers.values()].map((timer) => timer.delayMs);
   }
 
   setTimeout(callback: () => void, delayMs: number): unknown {
@@ -94,10 +101,16 @@ class Deferred<T> {
   }
 }
 
+function flushImmediate(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 async function waitFor(predicate: () => boolean, message = 'condition'): Promise<void> {
-  for (let i = 0; i < 200; i += 1) {
+  // Store transitions wait on filesystem writes, not a fixed number of event-loop turns.
+  const deadline = performance.now() + 2000;
+  while (performance.now() < deadline) {
     if (predicate()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await flushImmediate();
   }
   throw new Error(`Timed out waiting for ${message}`);
 }
@@ -257,9 +270,13 @@ async function setupEnvironment(
     spendingCap?: LlmGatewayOptions['spendingCap'];
     gatewayExtras?: Partial<LlmGatewayOptions>;
     permissions?: PermissionEngine;
+    dataDir?: string;
+    removeDirOnCleanup?: boolean;
+    retention?: { maxCompleted?: number; ttlMs?: number };
+    taskStoreFs?: TaskStoreFs;
   } = {},
 ): Promise<TestEnvironment> {
-  const dir = await mkdtemp(join(tmpdir(), 'ophinion-gateway-'));
+  const dir = options.dataDir ?? (await mkdtemp(join(tmpdir(), 'ophinion-gateway-')));
   const clock = { now: BASE_TIME };
   const scheduler = new FakeScheduler();
   const logs: StructuredLogEntry[] = [];
@@ -269,6 +286,8 @@ async function setupEnvironment(
     dataDir: dir,
     clock: () => clock.now,
     reporter: () => undefined,
+    ...(options.retention !== undefined ? { retention: options.retention } : {}),
+    ...(options.taskStoreFs !== undefined ? { fs: options.taskStoreFs } : {}),
   });
   await taskStore.load();
   const grants = new GrantStore({ clock: () => clock.now });
@@ -427,7 +446,9 @@ async function setupEnvironment(
     routing,
     cleanup: async () => {
       await gateway.shutdown().catch(() => undefined);
-      await rm(dir, { recursive: true, force: true });
+      if (options.removeDirOnCleanup !== false) {
+        await rm(dir, { recursive: true, force: true });
+      }
     },
   };
 }
@@ -496,6 +517,172 @@ describe('LlmGateway submission and lifecycle', () => {
       expect(otherAfter.id).toBe(otherBefore.id);
       expect(otherAfter.createdAt).toBe(otherBefore.createdAt);
       expect(otherAfter.request).toEqual(otherBefore.request);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('serializes concurrent duplicate submissions by idempotency key', async () => {
+    const provider = makeClient(async () => response('concurrent-ok'));
+    const env = await setupEnvironment({ client: provider.client });
+    try {
+      const request = submitRequest({ idempotencyKey: 'concurrent-key' });
+      const [first, second] = await Promise.all([
+        env.gateway.submitTask('caller', request),
+        env.gateway.submitTask('caller', request),
+      ]);
+      expect(first.deduplicated).toBe(false);
+      expect(second).toEqual({
+        taskId: first.taskId,
+        status: second.status,
+        deduplicated: true,
+      });
+      await waitFor(() => env.taskStore.get(first.taskId)?.status === 'succeeded');
+      expect(provider.requests).toHaveLength(1);
+      expect(env.taskStore.recordCount).toBe(1);
+      await expect(
+        env.gateway.submitTask(
+          'caller',
+          submitRequest({
+            idempotencyKey: 'concurrent-key',
+            messages: [{ role: 'user', content: 'different' }],
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'conflict' });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('bounds the pending submission serialization queue', async () => {
+    const provider = makeClient(async () => response('bounded-ok'));
+    const env = await setupEnvironment({
+      client: provider.client,
+      gatewayExtras: { maxPendingSubmissions: 2 },
+    });
+    try {
+      const release = new Deferred<void>();
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      let blocked = false;
+      env.taskStore.save = async (record) => {
+        if (!blocked && record.status === 'queued') {
+          blocked = true;
+          await release.promise;
+        }
+        await originalSave(record);
+      };
+      const first = env.gateway.submitTask(
+        'caller',
+        submitRequest({ idempotencyKey: 'bounded-1' }),
+      );
+      await waitFor(() => blocked);
+      const second = env.gateway.submitTask(
+        'caller',
+        submitRequest({ idempotencyKey: 'bounded-2' }),
+      );
+      await expect(
+        env.gateway.submitTask('caller', submitRequest({ idempotencyKey: 'bounded-3' })),
+      ).rejects.toMatchObject({ code: 'queue_full', retryable: true });
+
+      release.resolve();
+      const accepted = await Promise.all([first, second]);
+      expect(accepted.map((result) => result.deduplicated)).toEqual([false, false]);
+      await waitFor(() =>
+        accepted.every((result) => env.taskStore.get(result.taskId)?.status === 'succeeded'),
+      );
+      const third = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ idempotencyKey: 'bounded-3' }),
+      );
+      expect(third.deduplicated).toBe(false);
+      await waitFor(() => env.taskStore.get(third.taskId)?.status === 'succeeded');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('rejects a new submission immediately after shutdown while an earlier submit is blocked', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'ophinion-gateway-shutdown-submit-'));
+    const env = await setupEnvironment({
+      client: makeClient(async () => response('blocked-first')).client,
+      dataDir,
+      removeDirOnCleanup: false,
+      gatewayExtras: { queueCapacity: 4, queueConcurrency: 1 },
+    });
+    try {
+      const release = new Deferred<void>();
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      let blocked = false;
+      env.taskStore.save = async (record) => {
+        if (!blocked && record.status === 'queued') {
+          blocked = true;
+          await release.promise;
+        }
+        await originalSave(record);
+      };
+      const first = env.gateway.submitTask(
+        'caller',
+        submitRequest({ idempotencyKey: 'shutdown-blocked' }),
+      );
+      await waitFor(() => blocked);
+      const shutdown = env.gateway.shutdown();
+      const late = env.gateway
+        .submitTask('caller', submitRequest({ idempotencyKey: 'shutdown-late' }))
+        .catch((error: unknown) => error);
+      const outcome = await Promise.race([late, flushImmediate().then(() => 'pending' as const)]);
+      expect(outcome).toMatchObject({ code: 'llm_cancelled' });
+
+      release.resolve();
+      const accepted = await first;
+      await shutdown;
+      expect(accepted).toMatchObject({ status: 'queued', deduplicated: false });
+      expect(env.taskStore.get(accepted.taskId)?.status).toBe('queued');
+      expect(env.taskStore.list().some((record) => record.idempotencyKey === 'shutdown-late')).toBe(
+        false,
+      );
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('cancelling a retrying task keeps its idempotency key bound to the cancelled task', async () => {
+    const provider = makeClient(async () => {
+      throw providerError('llm_rate_limited', 'slow down', { retryable: true });
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      retry: { maxAttempts: 3, initialBackoffMs: 100, multiplier: 2, jitterRatio: 0 },
+    });
+    try {
+      const request = submitRequest({ idempotencyKey: 'retry-cancel-key' });
+      const submitted = await env.gateway.submitTask('caller', request);
+      await waitFor(
+        () =>
+          env.gateway.queue.stats.retryTimers === 1 &&
+          env.taskStore.get(submitted.taskId)?.status === 'queued' &&
+          env.taskStore.get(submitted.taskId)?.error?.code === 'llm_rate_limited',
+        'retry backoff',
+      );
+      expect(provider.requests).toHaveLength(1);
+      expect(env.scheduler.delays()).toContain(100);
+
+      const cancelled = await env.gateway.cancelTask('caller', submitted.taskId);
+      expect(cancelled).toMatchObject({ status: 'cancelled', cancelled: true });
+      expect(env.gateway.queue.stats).toMatchObject({
+        queued: 0,
+        active: 0,
+        retryTimers: 0,
+        delayed: 0,
+      });
+      expect(env.scheduler.delays()).not.toContain(100);
+
+      const replay = await env.gateway.submitTask('caller', request);
+      expect(replay).toEqual({
+        taskId: submitted.taskId,
+        status: 'cancelled',
+        deduplicated: true,
+      });
+      expect(provider.requests).toHaveLength(1);
     } finally {
       await env.cleanup();
     }
@@ -924,6 +1111,7 @@ describe('LlmGateway budgets, retry, fallback and structured output', () => {
       await waitFor(
         () => retryEnv.taskStore.get(submitted.taskId)?.error?.code === 'llm_rate_limited',
       );
+      retryEnv.clock.now += 100;
       const delay = retryEnv.scheduler.runMin();
       expect(delay).toBe(100);
       await waitFor(() => retryEnv.taskStore.get(submitted.taskId)?.status === 'succeeded');
@@ -1377,6 +1565,674 @@ describe('LlmGateway harness loop observation', () => {
   });
 });
 
+describe('LlmGateway storage recovery', () => {
+  test('automatically probes recovery with bounded backoff and cancels on shutdown', async () => {
+    const provider = makeClient(async () => response('recovered'));
+    const env = await setupEnvironment({
+      client: provider.client,
+      gatewayExtras: {
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 25, multiplier: 2 },
+      },
+    });
+    try {
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      const originalLoad = env.taskStore.load.bind(env.taskStore);
+      let failStorage = true;
+      env.taskStore.save = async (record) => {
+        if (failStorage && record.status === 'running') throw new Error('disk full');
+        await originalSave(record);
+      };
+      env.taskStore.load = async () => {
+        if (failStorage) throw new Error('storage offline');
+        await originalLoad();
+      };
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(env.scheduler.delays()).toContain(10);
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.scheduler.delays().includes(20));
+      expect(env.scheduler.runMin()).toBe(20);
+      await waitFor(() => env.scheduler.delays().includes(25));
+      expect(env.scheduler.runMin()).toBe(25);
+      await waitFor(() => env.scheduler.delays().includes(25));
+
+      failStorage = false;
+      expect(env.scheduler.runMin()).toBe(25);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready');
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      expect(provider.requests).toHaveLength(1);
+
+      env.taskStore.save = async (record) => {
+        if (record.status === 'running') throw new Error('disk full');
+        await originalSave(record);
+      };
+      env.taskStore.load = async () => {
+        throw new Error('storage offline');
+      };
+      await env.gateway.submitTask('caller', submitRequest({ idempotencyKey: 'shutdown-key' }));
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(env.scheduler.delays()).toContain(10);
+      await env.gateway.shutdown();
+      expect(env.scheduler.delays()).not.toContain(10);
+      expect(env.gateway.getRecoveryStatus().state).toBe('degraded');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('schedules recovery when usage-key retirement degrades the ledger on eviction', async () => {
+    let failRetire = true;
+    const fs: TaskStoreFs = {
+      ...nodeTaskStoreFs,
+      async open(path, flags) {
+        const handle = await nodeTaskStoreFs.open(path, flags);
+        if (flags !== 'a' || !path.endsWith('usage.log')) return handle;
+        return {
+          writeFile(data, encoding) {
+            if (failRetire && data.includes('"kind":"retire"')) {
+              return Promise.reject(new Error('disk full retire'));
+            }
+            return handle.writeFile(data, encoding);
+          },
+          sync: () => handle.sync(),
+          close: () => handle.close(),
+        };
+      },
+    };
+    const provider = makeClient(async () => response('retired-ok'));
+    const env = await setupEnvironment({
+      client: provider.client,
+      taskStoreFs: fs,
+      retention: { maxCompleted: 0, ttlMs: 60_000 },
+      gatewayExtras: { storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 } },
+    });
+    try {
+      await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(
+        () =>
+          env.gateway.getRecoveryStatus().state === 'degraded' &&
+          env.scheduler.delays().includes(10),
+        'usage-key retirement recovery probe',
+      );
+      expect(env.gateway.getRecoveryStatus()).toMatchObject({
+        state: 'degraded',
+        admissionPaused: true,
+        operation: 'usage-ledger',
+      });
+      failRetire = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready', 'recovery');
+      await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => provider.requests.length === 2, 'second provider call');
+      await waitFor(
+        () => env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd > 0.0015,
+        'second usage settlement',
+      );
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.002, 9);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('completed result survives storage failure during the result update', async () => {
+    const provider = makeClient(async () => response('completed-result'));
+    const env = await setupEnvironment({
+      client: provider.client,
+      gatewayExtras: {
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 },
+      },
+    });
+    try {
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      let failResultSave = true;
+      env.taskStore.save = async (record) => {
+        if (failResultSave && record.status === 'running' && record.result !== null) {
+          throw new Error('disk full');
+        }
+        await originalSave(record);
+      };
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => provider.requests.length === 1);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(env.taskStore.get(submitted.taskId)?.status).toBe('running');
+      expect(env.gateway.getRecoveryStatus().pendingTransitions).toBeGreaterThanOrEqual(1);
+
+      failResultSave = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready');
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('completed-result');
+      expect(provider.requests).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('workspace metadata write failure pauses before provider launch and resumes', async () => {
+    const provider = makeClient(async () => response('workspace-ok'));
+    const env = await setupEnvironment({
+      client: provider.client,
+      gatewayExtras: {
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 },
+      },
+    });
+    try {
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      let failWorkspaceSave = true;
+      env.taskStore.save = async (record) => {
+        if (
+          failWorkspaceSave &&
+          record.status === 'running' &&
+          record.workspaceId !== null &&
+          record.result === null &&
+          record.toolCalls.total === 0
+        ) {
+          throw new Error('disk full');
+        }
+        await originalSave(record);
+      };
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          idempotencyKey: 'workspace-key',
+          workspace: { kind: 'shared', id: 'ws-recovery' },
+        }),
+      );
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(provider.requests).toHaveLength(0);
+      expect(env.taskStore.get(submitted.taskId)?.status).toBe('running');
+      expect(env.taskStore.get(submitted.taskId)?.workspaceId).toBeNull();
+
+      failWorkspaceSave = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready');
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(provider.requests).toHaveLength(1);
+      expect(record.workspaceId).toBe('shared/caller/ws-recovery');
+      expect(record.result?.text).toBe('workspace-ok');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('retains and replays failed permission put persistence before awaiting visibility', async () => {
+    const provider = makeClient(async (request) => {
+      if (request.messages.some((message) => message.role === 'tool')) {
+        return response('permission-allowed');
+      }
+      return response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c1', name: 'core_echo', arguments: { text: 'permission' } }],
+      });
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true, unmatched: 'ask', preapproved: [] }),
+        },
+        purposes: {},
+      },
+      gatewayExtras: {
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 },
+      },
+    });
+    try {
+      const originalPut = env.taskStore.putPermission.bind(env.taskStore);
+      let failPut = true;
+      env.taskStore.putPermission = async (request) => {
+        if (failPut) throw new Error('disk full');
+        await originalPut(request);
+      };
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(env.gateway.getRecoveryStatus().pendingPermissionWrites).toBe(1);
+      expect(env.taskStore.listPendingPermissions()).toEqual([]);
+      expect(env.taskStore.get(submitted.taskId)?.status).toBe('running');
+      expect(env.permissions.listPending()).toHaveLength(1);
+
+      failPut = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      const pending = env.permissions.listPending()[0];
+      expect(pending).toBeDefined();
+      expect(env.taskStore.listPendingPermissions().map((request) => request.id)).toEqual([
+        pending?.id,
+      ]);
+      await env.gateway.respondToPermission('caller', {
+        requestId: pending!.id,
+        decision: 'allow',
+      });
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      expect(provider.requests.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('retains failed permission resolution and repairs projection after recovery', async () => {
+    const provider = makeClient(async (request) => {
+      if (request.messages.some((message) => message.role === 'tool')) {
+        return response('resolution-recovered');
+      }
+      return response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c1', name: 'core_echo', arguments: { text: 'permission' } }],
+      });
+    });
+    const sequencer = new SyncSequencer();
+    const projections = createLlmSyncProjections({ sequencer });
+    const env = await setupEnvironment({
+      client: provider.client,
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true, unmatched: 'ask', preapproved: [] }),
+        },
+        purposes: {},
+      },
+      gatewayExtras: {
+        projections,
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 },
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      const pending = env.permissions.listPending()[0]!;
+      expect(projections.permissions.getItem(pending.id)).toBeDefined();
+      const originalResolve = env.taskStore.resolvePermission.bind(env.taskStore);
+      let failResolve = true;
+      env.taskStore.resolvePermission = async (resolution) => {
+        if (failResolve) throw new Error('disk full');
+        return originalResolve(resolution);
+      };
+
+      await env.gateway.respondToPermission('caller', {
+        requestId: pending.id,
+        decision: 'allow',
+      });
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(env.gateway.getRecoveryStatus().pendingPermissionWrites).toBe(1);
+      expect(projections.permissions.getItem(pending.id)).toBeDefined();
+
+      failResolve = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready');
+      await waitFor(() => {
+        const status = env.taskStore.get(submitted.taskId)?.status;
+        return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+      });
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error).toBeNull();
+      expect(record).toMatchObject({
+        status: 'succeeded',
+        result: { text: 'resolution-recovered' },
+      });
+      expect(projections.permissions.getItem(pending.id)).toBeUndefined();
+    } finally {
+      await projections.closeAndDrain().catch(() => undefined);
+      await env.cleanup();
+    }
+  });
+
+  test('restores route-scoped grants and preapprovals for recovered tasks after routing changes', async () => {
+    const provider = makeClient(async (request) => {
+      if (request.messages.some((message) => message.role === 'tool')) {
+        return response('route-done');
+      }
+      return response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c1', name: 'core_echo', arguments: { text: 'route' } }],
+      });
+    });
+    const gradingPolicy = toolPolicy({ coreTools: true, unmatched: 'ask', preapproved: [] });
+    const env = await setupEnvironment({
+      client: provider.client,
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true, unmatched: 'ask', preapproved: [] }),
+        },
+        purposes: {
+          grading: { configId: 'p1', model: 'model-a', toolPolicy: gradingPolicy },
+        },
+      },
+      grantsSetup: (grants) => {
+        grants.setRouteGrants('default', { coreTools: true });
+        grants.setRouteGrants('grading', { coreTools: true });
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          idempotencyKey: 'route-initial',
+          purpose: 'grading',
+          tools: { coreTools: ['echo'] },
+          toolPolicy: gradingPolicy,
+        }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      const pending = env.permissions.listPending()[0]!;
+      await env.gateway.respondToPermission('caller', {
+        requestId: pending.id,
+        decision: 'allow',
+        scope: 'route',
+      });
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const completed = env.taskStore.get(submitted.taskId)!;
+      expect(completed.routeSnapshot.routeKey).toBe('grading');
+
+      env.routing.purposes = {};
+      const recovered: TaskRecord = {
+        ...completed,
+        id: 'recovered-route',
+        idempotencyKey: 'route-recovered',
+        payloadHash: 'route-recovered-hash',
+        status: 'queued',
+        attempts: 0,
+        createdAt: iso(BASE_TIME + 1000),
+        startedAt: null,
+        finishedAt: null,
+        result: null,
+        error: null,
+        usage: null,
+        toolCalls: { total: 0, events: [] },
+        permissionSummary: { requested: 0, allowed: 0, denied: 0, timedOut: 0 },
+        workspaceId: null,
+        nextAttemptAt: null,
+      };
+      await env.taskStore.save(recovered);
+      const summary = await env.gateway.recover();
+      expect(summary.queued).toBe(1);
+      await waitFor(() => env.taskStore.get('recovered-route')?.status === 'succeeded');
+      expect(env.permissions.listPending()).toEqual([]);
+      const record = await env.gateway.getTask('caller', 'recovered-route');
+      expect(record.routeSnapshot.routeKey).toBe('grading');
+      expect(record.result?.text).toBe('route-done');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('queue-full rejection happens before persistence and never executes after hard restart', async () => {
+    const sharedDir = await mkdtemp(join(tmpdir(), 'ophinion-gateway-restart-'));
+    const hold = new Deferred<ProviderResponse>();
+    const provider = makeClient(async (request) => {
+      const content = request.messages[0]?.content ?? '';
+      if (content === 'accepted-hold') return hold.promise;
+      return response(`done:${content}`);
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      dataDir: sharedDir,
+      removeDirOnCleanup: false,
+      gatewayExtras: { queueCapacity: 1, queueConcurrency: 1 },
+    });
+    let restarted: TestEnvironment | undefined;
+    try {
+      await env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          idempotencyKey: 'accepted-queue-hold',
+          messages: [{ role: 'user', content: 'accepted-hold' }],
+        }),
+      );
+      await waitFor(() => provider.requests.length === 1);
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      let rejectedSaves = 0;
+      env.taskStore.save = async (record) => {
+        if (record.idempotencyKey === 'rejected-queue-full') rejectedSaves += 1;
+        await originalSave(record);
+      };
+      await expect(
+        env.gateway.submitTask(
+          'caller',
+          submitRequest({
+            idempotencyKey: 'rejected-queue-full',
+            messages: [{ role: 'user', content: 'rejected-work' }],
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'queue_full' });
+      expect(rejectedSaves).toBe(0);
+      expect(
+        env.taskStore.list().some((record) => record.idempotencyKey === 'rejected-queue-full'),
+      ).toBe(false);
+      await env.cleanup();
+
+      const restartProvider = makeClient(async (request) =>
+        response(`restart:${request.messages[0]?.content ?? ''}`),
+      );
+      restarted = await setupEnvironment({
+        client: restartProvider.client,
+        dataDir: sharedDir,
+        gatewayExtras: { queueCapacity: 4, queueConcurrency: 2 },
+      });
+      await restarted.gateway.recover();
+      await waitFor(() => restarted !== undefined && restarted.gateway.queue.stats.queued === 0);
+      expect(
+        restartProvider.requests.some(
+          (request) => request.messages[0]?.content === 'rejected-work',
+        ),
+      ).toBe(false);
+      expect(
+        restarted.taskStore
+          .list()
+          .some((record) => record.idempotencyKey === 'rejected-queue-full'),
+      ).toBe(false);
+    } finally {
+      await restarted?.cleanup();
+      await rm(sharedDir, { recursive: true, force: true });
+    }
+  });
+
+  test('blocked durable submit accepted across shutdown and reopen', async () => {
+    const sharedDir = await mkdtemp(join(tmpdir(), 'ophinion-gateway-blocked-submit-'));
+    const env = await setupEnvironment({
+      client: makeClient(async () => response('never-in-first-process')).client,
+      dataDir: sharedDir,
+      removeDirOnCleanup: false,
+      gatewayExtras: { queueCapacity: 4, queueConcurrency: 1 },
+    });
+    let restarted: TestEnvironment | undefined;
+    try {
+      const releaseSave = new Deferred<void>();
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      let saveBlocked = false;
+      env.taskStore.save = async (record) => {
+        if (record.idempotencyKey === 'blocked-durable-submit' && record.status === 'queued') {
+          saveBlocked = true;
+          await releaseSave.promise;
+        }
+        await originalSave(record);
+      };
+      const submitPromise = env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          idempotencyKey: 'blocked-durable-submit',
+          messages: [{ role: 'user', content: 'blocked-durable-submit' }],
+        }),
+      );
+      await waitFor(() => saveBlocked);
+      await env.gateway.shutdown();
+      releaseSave.resolve();
+      const accepted = await submitPromise;
+      expect(accepted).toMatchObject({ status: 'queued', deduplicated: false });
+      expect(env.taskStore.get(accepted.taskId)?.status).toBe('queued');
+
+      const restartProvider = makeClient(async (request) =>
+        response(`restarted:${request.messages[0]?.content ?? ''}`),
+      );
+      restarted = await setupEnvironment({
+        client: restartProvider.client,
+        dataDir: sharedDir,
+        gatewayExtras: { queueCapacity: 4, queueConcurrency: 1 },
+      });
+      await restarted.gateway.recover();
+      await waitFor(() =>
+        restartProvider.requests.some(
+          (request) => request.messages[0]?.content === 'blocked-durable-submit',
+        ),
+      );
+      await waitFor(() => restarted?.taskStore.get(accepted.taskId)?.status === 'succeeded');
+      const record = await restarted.gateway.getTask('caller', accepted.taskId);
+      expect(record.status).toBe('succeeded');
+      expect(record.result?.text).toBe('restarted:blocked-durable-submit');
+    } finally {
+      await restarted?.cleanup();
+      await rm(sharedDir, { recursive: true, force: true });
+    }
+  });
+
+  test('holds queue launches until pending permission writes are reconciled', async () => {
+    const provider = makeClient(async (request) => {
+      const content = request.messages[0]?.content ?? '';
+      if (content === 'queued-recovery') return response('queued-done');
+      if (request.messages.some((message) => message.role === 'tool')) {
+        return response('permission-done');
+      }
+      return response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c1', name: 'core_echo', arguments: { text: 'hold' } }],
+      });
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true, unmatched: 'ask', preapproved: [] }),
+        },
+        purposes: {},
+      },
+      gatewayExtras: {
+        queueConcurrency: 2,
+        queueCapacity: 8,
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 },
+      },
+    });
+    try {
+      const originalPut = env.taskStore.putPermission.bind(env.taskStore);
+      let failPut = true;
+      let putAttempts = 0;
+      env.taskStore.putPermission = async (request) => {
+        putAttempts += 1;
+        if (failPut) throw new Error('disk full');
+        return originalPut(request);
+      };
+      const first = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      const base = env.taskStore.get(first.taskId);
+      expect(base).toBeDefined();
+      const queuedRecord: TaskRecord = {
+        ...base!,
+        id: 'queued-recovery-task',
+        idempotencyKey: 'queued-recovery-key',
+        payloadHash: 'queued-recovery-hash',
+        request: {
+          ...base!.request,
+          messages: [{ role: 'user', content: 'queued-recovery' }],
+        },
+        status: 'queued',
+        attempts: 0,
+        startedAt: null,
+        finishedAt: null,
+        result: null,
+        error: null,
+        usage: null,
+        toolCalls: { total: 0, events: [] },
+        permissionSummary: { requested: 0, allowed: 0, denied: 0, timedOut: 0 },
+        workspaceId: null,
+        nextAttemptAt: null,
+      };
+      await env.taskStore.save(queuedRecord);
+      const attemptsBefore = putAttempts;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => putAttempts > attemptsBefore);
+      expect(env.gateway.getRecoveryStatus().state).toBe('degraded');
+      expect(
+        provider.requests.some((request) => request.messages[0]?.content === 'queued-recovery'),
+      ).toBe(false);
+
+      failPut = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready');
+      await waitFor(() =>
+        provider.requests.some((request) => request.messages[0]?.content === 'queued-recovery'),
+      );
+      await waitFor(() => env.taskStore.get('queued-recovery-task')?.status === 'succeeded');
+      expect(env.taskStore.get('queued-recovery-task')?.status).toBe('succeeded');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('replayed permission response waits for durable awaiting state and ends running/succeeded', async () => {
+    const provider = makeClient(async (request) => {
+      if (request.messages.some((message) => message.role === 'tool')) {
+        return response('replayed-resolution');
+      }
+      return response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c1', name: 'core_echo', arguments: { text: 'race' } }],
+      });
+    });
+    const gatewayRef: { gateway?: LlmGateway } = {};
+    let responsePromise: Promise<unknown> | undefined;
+    const env = await setupEnvironment({
+      client: provider.client,
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true, unmatched: 'ask', preapproved: [] }),
+        },
+        purposes: {},
+      },
+      gatewayExtras: {
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 },
+        onPermissionRequest: (request) => {
+          responsePromise = gatewayRef.gateway?.respondToPermission('caller', {
+            requestId: request.id,
+            decision: 'allow',
+          });
+        },
+      },
+    });
+    gatewayRef.gateway = env.gateway;
+    try {
+      const originalPut = env.taskStore.putPermission.bind(env.taskStore);
+      let failPut = true;
+      env.taskStore.putPermission = async (request) => {
+        if (failPut) throw new Error('disk full');
+        return originalPut(request);
+      };
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(env.gateway.getRecoveryStatus().pendingPermissionWrites).toBe(1);
+      failPut = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => responsePromise !== undefined);
+      await responsePromise;
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.status).toBe('succeeded');
+      expect(record.result?.text).toBe('replayed-resolution');
+      expect(env.gateway.getRecoveryStatus().state).toBe('ready');
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
 describe('LlmGateway shutdown and isolation', () => {
   test('shutdown aborts active runs, releases permission waits, flushes store and rejects new work', async () => {
     const pending = new Deferred<ProviderResponse>();
@@ -1412,6 +2268,86 @@ describe('LlmGateway shutdown and isolation', () => {
     }
   });
 
+  test('fails launch and completion saves without phantom states and exposes recovery projection', async () => {
+    const launchProvider = makeClient(async () => response('launched'));
+    const sequencer = new SyncSequencer();
+    const projections = createLlmSyncProjections({ sequencer });
+    const launchEnv = await setupEnvironment({
+      client: launchProvider.client,
+      gatewayExtras: { projections },
+    });
+    try {
+      const originalSave = launchEnv.taskStore.save.bind(launchEnv.taskStore);
+      let failLaunch = true;
+      launchEnv.taskStore.save = async (record) => {
+        if (failLaunch && record.status === 'running') throw new Error('disk full');
+        await originalSave(record);
+      };
+      const submitted = await launchEnv.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => launchEnv.gateway.getRecoveryStatus().state === 'degraded');
+      expect(launchProvider.requests).toHaveLength(0);
+      expect(launchEnv.taskStore.get(submitted.taskId)?.status).toBe('queued');
+      expect((await launchEnv.gateway.getTask('caller', submitted.taskId)).status).toBe('queued');
+      expect(launchEnv.gateway.getRecoveryStatus()).toMatchObject({
+        state: 'degraded',
+        admissionPaused: true,
+        operation: 'launch-save',
+        taskId: submitted.taskId,
+      });
+      await waitFor(() => projections.recovery.getItem('status')?.state === 'degraded');
+      await expect(launchEnv.gateway.submitTask('caller', submitRequest())).rejects.toMatchObject({
+        code: 'llm_unavailable',
+      });
+
+      failLaunch = false;
+      expect(await launchEnv.gateway.reopenStorage()).toBe(true);
+      await waitFor(() => launchEnv.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      expect(launchProvider.requests).toHaveLength(1);
+      const completed = await launchEnv.gateway.getTask('caller', submitted.taskId);
+      expect(completed.status).toBe('succeeded');
+      expect(completed.result?.text).toBe('launched');
+      await waitFor(() => projections.recovery.getItem('status')?.state === 'ready');
+      await projections.closeAndDrain();
+    } finally {
+      await launchEnv.cleanup();
+    }
+
+    const completionProvider = makeClient(async () => response('completed'));
+    const completionEnv = await setupEnvironment({ client: completionProvider.client });
+    try {
+      const originalSave = completionEnv.taskStore.save.bind(completionEnv.taskStore);
+      let failCompletion = true;
+      completionEnv.taskStore.save = async (record) => {
+        if (failCompletion && record.status === 'succeeded') throw new Error('disk full');
+        await originalSave(record);
+      };
+      const submitted = await completionEnv.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => completionEnv.gateway.getRecoveryStatus().state === 'degraded');
+      expect(completionProvider.requests).toHaveLength(1);
+      expect(completionEnv.taskStore.get(submitted.taskId)?.status).toBe('running');
+      expect((await completionEnv.gateway.getTask('caller', submitted.taskId)).status).toBe(
+        'running',
+      );
+      expect(completionEnv.gateway.getRecoveryStatus()).toMatchObject({
+        state: 'degraded',
+        operation: 'outcome-save',
+        taskId: submitted.taskId,
+        pendingTransitions: 1,
+      });
+
+      failCompletion = false;
+      expect(await completionEnv.gateway.reopenStorage()).toBe(true);
+      const completed = await completionEnv.gateway.getTask('caller', submitted.taskId);
+      expect(completed.status).toBe('succeeded');
+      expect(completed.result?.text).toBe('completed');
+      expect(completionProvider.requests).toHaveLength(1);
+      expect(completionEnv.taskStore.get(submitted.taskId)?.status).toBe('succeeded');
+      expect(completionEnv.gateway.getRecoveryStatus().state).toBe('ready');
+    } finally {
+      await completionEnv.cleanup();
+    }
+  });
+
   test('recovery requeues unfinished tasks without mutating completed ones', async () => {
     const client = makeClient(async () => response('ok')).client;
     const env = await setupEnvironment({ client });
@@ -1437,6 +2373,1654 @@ describe('LlmGateway shutdown and isolation', () => {
       const completedAfter = env.taskStore.get(done.taskId)!;
       expect(completedAfter.result).toEqual(completed.result);
       expect(completedAfter.status).toBe('succeeded');
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+describe('LlmGateway recovery integration', () => {
+  test('recovers a full queue with active work after launch and completion save failures', async () => {
+    const gates = new Map<string, Deferred<ProviderResponse>>();
+    const provider = makeClient(async (request) => {
+      const content = request.messages[0]?.content ?? '';
+      const gate = new Deferred<ProviderResponse>();
+      gates.set(content, gate);
+      return gate.promise;
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      gatewayExtras: {
+        queueConcurrency: 2,
+        queueCapacity: 3,
+        storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 },
+      },
+    });
+    try {
+      const contents = (): (string | undefined)[] =>
+        provider.requests.map((request) => request.messages[0]?.content);
+      const submit = (content: string) =>
+        env.gateway.submitTask(
+          'caller',
+          submitRequest({
+            idempotencyKey: `key-${content}`,
+            messages: [{ role: 'user', content }],
+          }),
+        );
+      const first = await submit('a');
+      const second = await submit('b');
+      const third = await submit('c');
+      await waitFor(() => gates.size === 2, 'first two provider launches');
+      expect([...gates.keys()]).toEqual(['a', 'b']);
+      expect(env.gateway.queue.stats).toMatchObject({ active: 2, queued: 1, retryTimers: 0 });
+      const persistedKeys = env.taskStore.list().map((record) => record.idempotencyKey);
+      await expect(submit('rejected')).rejects.toMatchObject({ code: 'queue_full' });
+      expect(env.taskStore.list().map((record) => record.idempotencyKey)).toEqual(persistedKeys);
+      expect(contents()).toEqual(['a', 'b']);
+
+      const originalSave = env.taskStore.save.bind(env.taskStore);
+      let failCompletion = true;
+      env.taskStore.save = async (record) => {
+        if (failCompletion && record.id === first.taskId && record.status === 'succeeded') {
+          throw new Error('disk full');
+        }
+        await originalSave(record);
+      };
+      gates.get('a')?.resolve(response('a-done'));
+      await waitFor(
+        () =>
+          env.gateway.getRecoveryStatus().state === 'degraded' &&
+          env.gateway.getRecoveryStatus().operation === 'outcome-save' &&
+          env.gateway.getRecoveryStatus().taskId === first.taskId,
+        'completion save failure',
+      );
+      expect(env.gateway.getRecoveryStatus()).toMatchObject({
+        state: 'degraded',
+        admissionPaused: true,
+        operation: 'outcome-save',
+        taskId: first.taskId,
+        pendingTransitions: 1,
+      });
+      expect((await env.gateway.getTask('caller', first.taskId)).status).toBe('running');
+      expect(env.taskStore.get(first.taskId)?.status).toBe('running');
+      expect((await env.gateway.getTask('caller', second.taskId)).status).toBe('running');
+      expect((await env.gateway.getTask('caller', third.taskId)).status).toBe('queued');
+      expect(gates.has('c')).toBe(false);
+      expect(contents()).toEqual(['a', 'b']);
+
+      failCompletion = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(
+        () => env.taskStore.get(first.taskId)?.status === 'succeeded',
+        'first completion recovery',
+      );
+      await waitFor(() => gates.has('c'), 'third provider launch');
+      expect((await env.gateway.getTask('caller', first.taskId)).result?.text).toBe('a-done');
+      expect((await env.gateway.getTask('caller', third.taskId)).status).toBe('running');
+      expect(contents()).toEqual(['a', 'b', 'c']);
+
+      const fourth = await submit('d');
+      expect(env.gateway.queue.stats).toMatchObject({ active: 2, queued: 1 });
+      let failLaunch = true;
+      env.taskStore.save = async (record) => {
+        if (failLaunch && record.id === fourth.taskId && record.status === 'running') {
+          throw new Error('disk full');
+        }
+        await originalSave(record);
+      };
+      gates.get('c')?.resolve(response('c-done'));
+      await waitFor(
+        () =>
+          env.gateway.getRecoveryStatus().state === 'degraded' &&
+          env.gateway.getRecoveryStatus().operation === 'launch-save' &&
+          env.gateway.getRecoveryStatus().taskId === fourth.taskId,
+        'launch save failure',
+      );
+      expect((await env.gateway.getTask('caller', third.taskId)).status).toBe('succeeded');
+      expect((await env.gateway.getTask('caller', second.taskId)).status).toBe('running');
+      expect(await env.gateway.getTask('caller', fourth.taskId)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+      });
+      expect(env.taskStore.get(fourth.taskId)).toMatchObject({ status: 'queued', attempts: 0 });
+      expect(gates.has('d')).toBe(false);
+      expect(contents()).toEqual(['a', 'b', 'c']);
+
+      failLaunch = false;
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => gates.has('d'), 'fourth provider launch');
+      await waitFor(
+        () => env.taskStore.get(fourth.taskId)?.status === 'running',
+        'fourth running state',
+      );
+      expect((await env.gateway.getTask('caller', fourth.taskId)).attempts).toBe(1);
+      expect(contents()).toEqual(['a', 'b', 'c', 'd']);
+
+      gates.get('b')?.resolve(response('b-done'));
+      gates.get('d')?.resolve(response('d-done'));
+      await waitFor(
+        () =>
+          env.gateway.queue.getTask(second.taskId)?.status === 'succeeded' &&
+          env.gateway.queue.getTask(fourth.taskId)?.status === 'succeeded' &&
+          env.gateway.queue.stats.pendingTransitions === 0,
+        'final completions',
+      );
+      expect(env.gateway.getRecoveryStatus().state).toBe('ready');
+      expect(env.gateway.queue.stats).toMatchObject({
+        queued: 0,
+        active: 0,
+        retryTimers: 0,
+        delayed: 0,
+        pendingTransitions: 0,
+      });
+      expect(contents()).toEqual(['a', 'b', 'c', 'd']);
+      for (const task of [first, second, third, fourth]) {
+        expect((await env.gateway.getTask('caller', task.taskId)).attempts).toBe(1);
+      }
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('restarts during provider retry backoff without early or duplicate calls', async () => {
+    const sharedDir = await mkdtemp(join(tmpdir(), 'ophinion-gateway-retry-restart-'));
+    const retry = { maxAttempts: 3, initialBackoffMs: 1000, multiplier: 2, jitterRatio: 0 };
+    let firstEnv: TestEnvironment | undefined;
+    let restartedEnv: TestEnvironment | undefined;
+    try {
+      const firstProvider = makeClient(async () => {
+        throw providerError('llm_rate_limited', 'slow down', { retryable: true });
+      });
+      firstEnv = await setupEnvironment({
+        client: firstProvider.client,
+        dataDir: sharedDir,
+        removeDirOnCleanup: false,
+        retry,
+      });
+      const submitted = await firstEnv.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => {
+        const record = firstEnv?.taskStore.get(submitted.taskId);
+        return (
+          record?.status === 'queued' &&
+          record.attempts === 1 &&
+          record.error?.code === 'llm_rate_limited' &&
+          record.nextAttemptAt === iso(BASE_TIME + 1000) &&
+          firstEnv?.gateway.queue.stats.retryTimers === 1 &&
+          firstEnv.scheduler.delays().includes(1000) === true
+        );
+      }, 'first retry backoff persistence');
+      expect(firstProvider.requests).toHaveLength(1);
+      expect(firstEnv.gateway.queue.stats.retryTimers).toBe(1);
+      expect(firstEnv.scheduler.delays()).toContain(1000);
+      expect(await firstEnv.gateway.getTask('caller', submitted.taskId)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        nextAttemptAt: iso(BASE_TIME + 1000),
+        error: { code: 'llm_rate_limited' },
+      });
+
+      await firstEnv.gateway.shutdown();
+      expect(firstEnv.gateway.queue.stats.retryTimers).toBe(0);
+      expect(firstEnv.gateway.queue.stats.queued).toBe(0);
+      expect(firstEnv.taskStore.get(submitted.taskId)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        nextAttemptAt: iso(BASE_TIME + 1000),
+      });
+      await firstEnv.cleanup();
+      firstEnv = undefined;
+
+      const restartedProvider = makeClient(async () => response('after-restart-backoff'));
+      restartedEnv = await setupEnvironment({
+        client: restartedProvider.client,
+        dataDir: sharedDir,
+        removeDirOnCleanup: false,
+        retry,
+      });
+      const summary = await restartedEnv.gateway.recover();
+      expect(summary).toMatchObject({ queued: 1, retried: 0, failed: 0 });
+      expect(restartedProvider.requests).toHaveLength(0);
+      expect(restartedEnv.gateway.queue.stats).toMatchObject({
+        queued: 1,
+        active: 0,
+        retryTimers: 1,
+        delayed: 0,
+      });
+      expect(restartedEnv.scheduler.delays()).toContain(1000);
+      expect(await restartedEnv.gateway.getTask('caller', submitted.taskId)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        nextAttemptAt: iso(BASE_TIME + 1000),
+        error: { code: 'llm_rate_limited' },
+      });
+
+      restartedEnv.clock.now = BASE_TIME + 999;
+      expect(restartedEnv.scheduler.runMin()).toBe(1000);
+      await waitFor(
+        () =>
+          restartedEnv?.gateway.queue.stats.retryTimers === 1 &&
+          restartedEnv.scheduler.delays().includes(1),
+        'early retry timer reschedule',
+      );
+      expect(restartedProvider.requests).toHaveLength(0);
+      expect(restartedEnv.taskStore.get(submitted.taskId)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        nextAttemptAt: iso(BASE_TIME + 1000),
+      });
+
+      restartedEnv.clock.now = BASE_TIME + 1000;
+      expect(restartedEnv.scheduler.runMin()).toBe(1);
+      await waitFor(
+        () =>
+          restartedEnv?.taskStore.get(submitted.taskId)?.status === 'succeeded' &&
+          restartedEnv.gateway.queue.getTask(submitted.taskId)?.status === 'succeeded',
+        'restarted retry completion',
+      );
+      expect(restartedProvider.requests).toHaveLength(1);
+      expect(await restartedEnv.gateway.getTask('caller', submitted.taskId)).toMatchObject({
+        status: 'succeeded',
+        attempts: 2,
+        nextAttemptAt: null,
+        error: null,
+        result: { text: 'after-restart-backoff' },
+      });
+      expect(restartedEnv.gateway.queue.stats).toMatchObject({
+        queued: 0,
+        active: 0,
+        retryTimers: 0,
+        delayed: 0,
+        pendingTransitions: 0,
+      });
+    } finally {
+      await firstEnv?.cleanup();
+      await restartedEnv?.cleanup();
+      await rm(sharedDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('LlmGateway execution characterization', () => {
+  class ControlledPort extends FakePort {
+    ignoreTerm = false;
+    deferTermExit = false;
+    override kill(pid: number, signal: NodeJS.Signals | 0): boolean {
+      this.kills.push({ pid, signal });
+      const child = this.spawns.find((record) => record.child.pid === Math.abs(pid))?.child;
+      if (!child || child.exited) return false;
+      if (signal === 'SIGTERM' && this.ignoreTerm) return true;
+      if (signal === 'SIGTERM' && this.deferTermExit) {
+        queueMicrotask(() => child.exit(0, 'SIGTERM'));
+        return true;
+      }
+      child.exit(null, signal === 0 ? null : signal);
+      return true;
+    }
+  }
+
+  test('orders status, permission, tool and finished events and aggregates usage across turns', async () => {
+    const toolGate = new Deferred<void>();
+    const gatedEcho = coreTool('echo', async (input) => {
+      await toolGate.promise;
+      const text = input !== null && typeof input === 'object' && 'text' in input ? input.text : '';
+      return { content: `echo:${String(text)}` };
+    });
+    const client = makeClient(async (request, attempt) => {
+      if (attempt === 1) {
+        return response('', {
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'call-1', name: 'core_echo', arguments: { text: 'hello' } }],
+          usage: usage({ inputTokens: 10, outputTokens: 5, totalTokens: 15, costUsd: 0.001 }),
+        });
+      }
+      expect(
+        request.messages.some(
+          (message) => message.role === 'tool' && message.content.includes('echo:hello'),
+        ),
+      ).toBe(true);
+      return response('final', {
+        usage: usage({ inputTokens: 20, outputTokens: 7, totalTokens: 27, costUsd: 0.002 }),
+      });
+    }).client;
+    const env = await setupEnvironment({
+      client,
+      tools: [gatedEcho],
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            unmatched: 'ask',
+            coreTools: true,
+            preapproved: [],
+          }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      let pending: PermissionRequest | null = null;
+      env.permissions.subscribe((event) => {
+        if (event.kind === 'request_created') pending = event.request;
+      });
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => pending !== null);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      await env.gateway.respondToPermission('caller', {
+        requestId: (pending as unknown as PermissionRequest).id,
+        decision: 'allow',
+      });
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'running');
+      toolGate.resolve(undefined);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('final');
+      expect(record.permissionSummary).toEqual({
+        requested: 1,
+        allowed: 1,
+        denied: 0,
+        timedOut: 0,
+      });
+      expect(record.toolCalls.total).toBe(1);
+      expect(record.usage).toMatchObject({
+        inputTokens: 30,
+        outputTokens: 12,
+        totalTokens: 42,
+        costKnown: true,
+      });
+      expect(record.usage?.costUsd).toBeCloseTo(0.003, 9);
+      expect(record.result?.usage).toEqual(record.usage);
+
+      const events = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      expect(
+        events.filter((event) => event.kind === 'status').map((event) => event.status),
+      ).toEqual(['queued', 'running', 'awaiting_permission', 'running', 'succeeded']);
+      const kinds = events.map((event) => event.kind);
+      expect(
+        kinds.filter((kind) => kind === 'permission_requested' || kind === 'permission_resolved'),
+      ).toEqual(['permission_requested', 'permission_resolved']);
+      expect(
+        kinds.filter((kind) => kind === 'tool_call_started' || kind === 'tool_call_finished'),
+      ).toEqual(['tool_call_started', 'tool_call_finished']);
+      expect(kinds).not.toContain('error');
+      expect(kinds.indexOf('permission_requested')).toBeLessThan(
+        kinds.indexOf('permission_resolved'),
+      );
+      expect(kinds.indexOf('permission_resolved')).toBeLessThan(kinds.indexOf('tool_call_started'));
+      expect(kinds.at(-2)).toBe('status');
+      expect(kinds.at(-1)).toBe('finished');
+      expect(events.at(-1)).toMatchObject({ kind: 'finished', status: 'succeeded' });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('reuses task-scoped permission approval across tool loop iterations', async () => {
+    const toolGate = new Deferred<void>();
+    const gatedEcho = coreTool('echo', async (input) => {
+      await toolGate.promise;
+      const text = input !== null && typeof input === 'object' && 'text' in input ? input.text : '';
+      return { content: `echo:${String(text)}` };
+    });
+    const client = makeClient(async (_request, attempt) => {
+      if (attempt <= 2) {
+        return response('', {
+          finishReason: 'tool_calls',
+          toolCalls: [
+            { id: `call-${attempt}`, name: 'core_echo', arguments: { text: `round-${attempt}` } },
+          ],
+        });
+      }
+      return response('scoped-done');
+    }).client;
+    const env = await setupEnvironment({
+      client,
+      tools: [gatedEcho],
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            unmatched: 'ask',
+            coreTools: true,
+            preapproved: [],
+          }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      let pending: PermissionRequest | null = null;
+      env.permissions.subscribe((event) => {
+        if (event.kind === 'request_created') pending = event.request;
+      });
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => pending !== null);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      await env.gateway.respondToPermission('caller', {
+        requestId: (pending as unknown as PermissionRequest).id,
+        decision: 'allow',
+        scope: 'task',
+      });
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'running');
+      toolGate.resolve(undefined);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('scoped-done');
+      expect(record.permissionSummary).toEqual({
+        requested: 1,
+        allowed: 1,
+        denied: 0,
+        timedOut: 0,
+      });
+      expect(record.toolCalls.total).toBe(2);
+      expect(record.toolCalls.events.map((event) => event.status)).toEqual([
+        'succeeded',
+        'succeeded',
+      ]);
+      const events = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      expect(
+        events.filter((event) => event.kind === 'status').map((event) => event.status),
+      ).toEqual(['queued', 'running', 'awaiting_permission', 'running', 'succeeded']);
+      expect(events.filter((event) => event.kind === 'permission_requested')).toHaveLength(1);
+      expect(events.filter((event) => event.kind === 'permission_resolved')).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('times out an in-flight provider call and ignores late settlement', async () => {
+    const pending = new Deferred<ProviderResponse>();
+    let providerSignal: AbortSignal | undefined;
+    const client = makeClient(() => pending.promise).client;
+    const originalGenerate = client.generate.bind(client);
+    client.generate = (request, options) => {
+      providerSignal = options?.signal;
+      return originalGenerate(request, options);
+    };
+    const env = await setupEnvironment({ client, retry: { maxAttempts: 1, jitterRatio: 0 } });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ budget: { maxWallMs: 100 }, deadlineAt: iso(BASE_TIME + 100) }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'running');
+      expect(providerSignal?.aborted).toBe(false);
+      expect(env.scheduler.runMin()).toBe(100);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const failed = await env.gateway.getTask('caller', submitted.taskId);
+      expect(failed.error?.code).toBe('llm_timeout');
+      expect(failed.result).toBeNull();
+      expect(failed.usage).toBeNull();
+      expect(providerSignal?.aborted).toBe(true);
+      expect(env.scheduler.size).toBe(0);
+      const eventsBefore = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      expect(
+        eventsBefore.filter((event) => event.kind === 'status').map((event) => event.status),
+      ).toEqual(['queued', 'running', 'failed']);
+      expect(eventsBefore.at(-1)).toMatchObject({ kind: 'error', error: { code: 'llm_timeout' } });
+
+      pending.resolve(response('late', { usage: usage({ inputTokens: 99, outputTokens: 99 }) }));
+      await flushImmediate();
+      await flushImmediate();
+      const after = await env.gateway.getTask('caller', submitted.taskId);
+      expect(after.status).toBe('failed');
+      expect(after.result).toBeNull();
+      expect(after.usage).toBeNull();
+      expect(after.finishedAt).toBe(failed.finishedAt);
+      expect(env.gateway.taskEvents(submitted.taskId, 'caller').events).toEqual(eventsBefore);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('preserves completed-turn usage when the wall-clock deadline aborts an in-flight tool', async () => {
+    const toolSignal: { current: AbortSignal | null } = { current: null };
+    const hangingTool = coreTool('hang', async (_input, context) => {
+      toolSignal.current = context.signal;
+      return new Promise(() => undefined);
+    });
+    const turnUsage = usage({
+      inputTokens: 11,
+      outputTokens: 7,
+      totalTokens: 18,
+      costUsd: 0.004,
+      costKnown: true,
+    });
+    const client = makeClient(async () =>
+      response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'call-hang', name: 'core_hang', arguments: { text: 'wait' } }],
+        usage: turnUsage,
+      }),
+    ).client;
+    const env = await setupEnvironment({
+      client,
+      tools: [hangingTool],
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            coreTools: true,
+            preapproved: [{ kind: 'tool', name: 'hang' }],
+          }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ budget: { maxWallMs: 100 }, deadlineAt: iso(BASE_TIME + 100) }),
+      );
+      await waitFor(() => toolSignal.current !== null);
+      expect(env.scheduler.runMin()).toBe(100);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_timeout');
+      expect(record.result).toBeNull();
+      expect(record.usage).toEqual(turnUsage);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(
+        turnUsage.costUsd ?? 0,
+        9,
+      );
+      expect(toolSignal.current?.aborted).toBe(true);
+      expect(env.scheduler.size).toBe(0);
+      const events = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      expect(
+        events.filter((event) => event.kind === 'status').map((event) => event.status),
+      ).toEqual(['queued', 'running', 'failed']);
+      expect(events.at(-1)).toMatchObject({
+        kind: 'error',
+        error: { code: 'llm_timeout' },
+      });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('cancels an in-flight provider call, clears timers and reports late rejections', async () => {
+    const pending = new Deferred<ProviderResponse>();
+    let providerSignal: AbortSignal | undefined;
+    const client = makeClient(() => pending.promise).client;
+    const originalGenerate = client.generate.bind(client);
+    client.generate = (request, options) => {
+      providerSignal = options?.signal;
+      return originalGenerate(request, options);
+    };
+    const env = await setupEnvironment({ client });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'running');
+      expect(env.scheduler.size).toBeGreaterThan(0);
+      const cancelled = await env.gateway.cancelTask('caller', submitted.taskId);
+      expect(cancelled).toMatchObject({ status: 'cancelled', cancelled: true });
+      expect(providerSignal?.aborted).toBe(true);
+      await waitFor(() => env.scheduler.size === 0);
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.status).toBe('cancelled');
+      expect(record.error?.code).toBe('llm_cancelled');
+      expect(record.result).toBeNull();
+      expect(record.usage).toBeNull();
+      const eventsBefore = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      expect(
+        eventsBefore.filter((event) => event.kind === 'status').map((event) => event.status),
+      ).toEqual(['queued', 'running', 'cancelled']);
+      expect(eventsBefore.at(-2)).toMatchObject({ kind: 'status', status: 'cancelled' });
+      expect(eventsBefore.at(-1)).toMatchObject({ kind: 'finished', status: 'cancelled' });
+      expect(eventsBefore.some((event) => event.kind === 'error')).toBe(false);
+
+      pending.reject(providerError('llm_unavailable', 'late failure', { retryable: true }));
+      await flushImmediate();
+      await flushImmediate();
+      expect(env.errors.some((entry) => entry.operation === 'provider-late-error')).toBe(true);
+      const after = await env.gateway.getTask('caller', submitted.taskId);
+      expect(after.status).toBe('cancelled');
+      expect(after.result).toBeNull();
+      expect(after.usage).toBeNull();
+      expect(env.gateway.taskEvents(submitted.taskId, 'caller').events).toEqual(eventsBefore);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('fails permission timeout deterministically and rejects late responses', async () => {
+    const turnUsage = usage({
+      inputTokens: 4,
+      outputTokens: 2,
+      totalTokens: 6,
+      costUsd: 0.0005,
+      costKnown: true,
+    });
+    const client = makeClient(async () =>
+      response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'call-timeout', name: 'core_echo', arguments: { text: 'wait' } }],
+        usage: turnUsage,
+      }),
+    ).client;
+    const env = await setupEnvironment({
+      client,
+      permissionTimeoutMs: 50,
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            unmatched: 'ask',
+            coreTools: true,
+            preapproved: [],
+          }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      let pending: PermissionRequest | null = null;
+      env.permissions.subscribe((event) => {
+        if (event.kind === 'request_created') pending = event.request;
+      });
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => pending !== null);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      expect(env.scheduler.runMin()).toBe(50);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_permission_timeout');
+      expect(record.result).toBeNull();
+      expect(record.usage).toEqual(turnUsage);
+      expect(record.permissionSummary).toEqual({
+        requested: 1,
+        allowed: 0,
+        denied: 0,
+        timedOut: 1,
+      });
+      expect(env.permissions.pendingCount()).toBe(0);
+      expect(env.scheduler.size).toBe(0);
+      const eventsBefore = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      const kinds = eventsBefore.map((event) => event.kind);
+      expect(kinds.indexOf('permission_requested')).toBeLessThan(
+        kinds.indexOf('permission_resolved'),
+      );
+      expect(eventsBefore.some((event) => event.kind === 'permission_resolved')).toBe(true);
+      expect(eventsBefore.filter((event) => event.kind === 'status').at(-1)).toMatchObject({
+        kind: 'status',
+        status: 'failed',
+      });
+      expect(eventsBefore.at(-1)).toMatchObject({
+        kind: 'error',
+        error: { code: 'llm_permission_timeout' },
+      });
+
+      await expect(
+        env.gateway.respondToPermission('caller', {
+          requestId: (pending as unknown as PermissionRequest).id,
+          decision: 'allow',
+        }),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      const after = await env.gateway.getTask('caller', submitted.taskId);
+      expect(after.status).toBe('failed');
+      expect(after.error?.code).toBe('llm_permission_timeout');
+      expect(env.gateway.taskEvents(submitted.taskId, 'caller').events).toEqual(eventsBefore);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('cancels a harness run, releases its workspace and ignores late output', async () => {
+    const port = new FakePort();
+    let child: FakeChild | null = null;
+    port.onSpawn = (record) => {
+      child = record.child;
+    };
+    const env = await setupHarnessEnvironment(port);
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      expect(env.workspaces.listHandles()).toHaveLength(1);
+      const cancelled = await env.gateway.cancelTask('caller', submitted.taskId);
+      expect(cancelled).toMatchObject({ status: 'cancelled', cancelled: true });
+      expect(port.kills.some((kill) => kill.signal === 'SIGTERM')).toBe(true);
+      const eventsBefore = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      expect(eventsBefore.at(-1)).toMatchObject({ kind: 'finished', status: 'cancelled' });
+
+      const spawned = child as unknown as FakeChild;
+      emitLine(spawned, { type: 'result', result: 'late-result' });
+      spawned.exit(0, null);
+      await flushImmediate();
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.status).toBe('cancelled');
+      expect(record.result).toBeNull();
+      await waitFor(() => env.workspaces.listHandles().length === 0);
+      expect(env.gateway.taskEvents(submitted.taskId, 'caller').events).toEqual(eventsBefore);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('shutdown cancels an active harness run and releases its workspace', async () => {
+    const port = new FakePort();
+    const env = await setupHarnessEnvironment(port);
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      expect(env.workspaces.listHandles()).toHaveLength(1);
+      await env.gateway.shutdown();
+      expect(port.kills.some((kill) => kill.signal === 'SIGTERM')).toBe(true);
+      const record = env.taskStore.get(submitted.taskId);
+      expect(record?.status).toBe('cancelled');
+      expect(record?.result).toBeNull();
+      expect(env.workspaces.listHandles()).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('retains harness SIGKILL escalation through cancel until the child exits', async () => {
+    const port = new ControlledPort();
+    port.ignoreTerm = true;
+    const env = await setupHarnessEnvironment(port);
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      const cancelPromise = env.gateway.cancelTask('caller', submitted.taskId);
+      await waitFor(() => port.kills.some((kill) => kill.signal === 'SIGTERM'), 'harness SIGTERM');
+      await waitFor(() => env.scheduler.delays().includes(25), 'harness escalation timer');
+      expect(env.scheduler.runMin()).toBe(25);
+      await waitFor(() => port.kills.some((kill) => kill.signal === 'SIGKILL'), 'harness SIGKILL');
+      const cancelled = await cancelPromise;
+      expect(cancelled).toMatchObject({ status: 'cancelled', cancelled: true });
+      await waitFor(() => env.scheduler.size === 0, 'escalation timer cleanup');
+      await waitFor(() => env.workspaces.listHandles().length === 0, 'workspace release');
+      expect(port.kills.filter((kill) => kill.signal === 'SIGTERM')).toHaveLength(1);
+      expect(port.kills.filter((kill) => kill.signal === 'SIGKILL')).toHaveLength(1);
+      expect(env.scheduler.runMin()).toBeNull();
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.status).toBe('cancelled');
+      expect(record.result).toBeNull();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('retains harness SIGKILL escalation through shutdown until the child exits', async () => {
+    const port = new ControlledPort();
+    port.ignoreTerm = true;
+    const env = await setupHarnessEnvironment(port);
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      expect(env.workspaces.listHandles()).toHaveLength(1);
+      const shutdownPromise = env.gateway.shutdown();
+      await waitFor(() => port.kills.some((kill) => kill.signal === 'SIGTERM'), 'harness SIGTERM');
+      await waitFor(() => env.scheduler.delays().includes(25), 'harness escalation timer');
+      expect(env.scheduler.runMin()).toBe(25);
+      await waitFor(() => port.kills.some((kill) => kill.signal === 'SIGKILL'), 'harness SIGKILL');
+      await shutdownPromise;
+      await waitFor(() => env.scheduler.size === 0, 'escalation timer cleanup');
+      await waitFor(() => env.workspaces.listHandles().length === 0, 'workspace release');
+      expect(port.kills.filter((kill) => kill.signal === 'SIGTERM')).toHaveLength(1);
+      expect(port.kills.filter((kill) => kill.signal === 'SIGKILL')).toHaveLength(1);
+      expect(env.scheduler.runMin()).toBeNull();
+      const record = env.taskStore.get(submitted.taskId);
+      expect(record?.status).toBe('cancelled');
+      expect(record?.result).toBeNull();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('clears harness escalation when a cancelled child exits after SIGTERM', async () => {
+    const port = new ControlledPort();
+    const env = await setupHarnessEnvironment(port);
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      const cancelled = await env.gateway.cancelTask('caller', submitted.taskId);
+      expect(cancelled).toMatchObject({ status: 'cancelled', cancelled: true });
+      await waitFor(() => port.kills.some((kill) => kill.signal === 'SIGTERM'), 'harness SIGTERM');
+      await waitFor(() => env.scheduler.size === 0, 'escalation timer cleanup');
+      await waitFor(() => env.workspaces.listHandles().length === 0, 'workspace release');
+      expect(port.kills.filter((kill) => kill.signal === 'SIGKILL')).toHaveLength(0);
+      expect(env.scheduler.runMin()).toBeNull();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('fails a harness permission timeout with a bounded deny response', async () => {
+    const port = new FakePort();
+    const responses: unknown[] = [];
+    port.onSpawn = (record) => {
+      record.child.stdin.onWrite = (text) => {
+        if (!text.includes('control_response')) return;
+        responses.push(JSON.parse(text));
+        queueMicrotask(() => {
+          emitLine(record.child, { type: 'result', result: 'denied-done' });
+          record.child.exit(0, null);
+        });
+      };
+      queueMicrotask(() => {
+        emitLine(record.child, {
+          type: 'permission_request',
+          id: 'perm-timeout',
+          tool_name: 'Bash',
+          input: { command: 'ls' },
+        });
+      });
+    };
+    const env = await setupHarnessEnvironment(port, {
+      toolPolicy: toolPolicy({
+        harnessTier: 'workspace',
+        coreTools: true,
+        unmatched: 'ask',
+        preapproved: [],
+      }),
+    });
+    try {
+      const pending: PermissionRequest[] = [];
+      env.permissions.subscribe((event) => {
+        if (event.kind === 'request_created') pending.push(event.request);
+      });
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => pending.length > 0);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      expect(env.scheduler.runMin()).toBe(5000);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_permission_timeout');
+      expect(record.result).toBeNull();
+      expect(record.permissionSummary).toEqual({
+        requested: 1,
+        allowed: 0,
+        denied: 0,
+        timedOut: 1,
+      });
+      expect(env.permissions.pendingCount()).toBe(0);
+      expect(env.scheduler.size).toBe(0);
+      expect(responses[0]).toMatchObject({
+        response: {
+          request_id: 'perm-timeout',
+          response: { behavior: 'deny' },
+        },
+      });
+      const denyResponse = responses[0] as {
+        response: { response: { message?: string } };
+      };
+      expect(denyResponse.response.response.message?.trim().length).toBeGreaterThan(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('shutdown cancels an awaiting permission wait and rejects late responses', async () => {
+    const client = makeClient(async () =>
+      response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'call-shutdown', name: 'core_echo', arguments: { text: 'wait' } }],
+      }),
+    ).client;
+    const env = await setupEnvironment({
+      client,
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            unmatched: 'ask',
+            coreTools: true,
+            preapproved: [],
+          }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      let pending: PermissionRequest | null = null;
+      env.permissions.subscribe((event) => {
+        if (event.kind === 'request_created') pending = event.request;
+      });
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => pending !== null);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      expect(env.scheduler.size).toBeGreaterThan(0);
+      await env.gateway.shutdown();
+      expect(env.scheduler.size).toBe(0);
+      expect(env.permissions.pendingCount()).toBe(0);
+      const record = env.taskStore.get(submitted.taskId);
+      expect(record?.status).toBe('cancelled');
+      expect(record?.error?.code).toBe('llm_cancelled');
+      expect(record?.result).toBeNull();
+      await expect(
+        env.gateway.respondToPermission('caller', {
+          requestId: (pending as unknown as PermissionRequest).id,
+          decision: 'allow',
+        }),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      expect(env.taskStore.get(submitted.taskId)?.status).toBe('cancelled');
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+describe('LlmGateway per-dispatch admission and durable usage', () => {
+  function createLedgerFaultFs(): {
+    fs: TaskStoreFs;
+    arm: (mode: 'write' | 'sync', options?: { failOutbox?: boolean }) => void;
+    heal: () => void;
+  } {
+    let mode: 'none' | 'write' | 'sync' = 'none';
+    let armed = false;
+    let failOutbox = false;
+    let syncFailurePending = false;
+    const fs: TaskStoreFs = {
+      ...nodeTaskStoreFs,
+      async open(path, flags) {
+        if (failOutbox && path.includes('usage-outbox')) {
+          throw new Error('disk full outbox');
+        }
+        const handle = await nodeTaskStoreFs.open(path, flags);
+        if (!path.endsWith('usage.log')) return handle;
+        return {
+          async writeFile(data, encoding) {
+            if (mode === 'write' && armed) {
+              armed = false;
+              throw new Error('disk full before append');
+            }
+            await handle.writeFile(data, encoding);
+            if (mode === 'sync' && armed) syncFailurePending = true;
+          },
+          async sync() {
+            if (mode === 'sync' && syncFailurePending) {
+              syncFailurePending = false;
+              armed = false;
+              throw new Error('disk full after append');
+            }
+            return handle.sync();
+          },
+          close() {
+            return handle.close();
+          },
+        };
+      },
+    };
+    return {
+      fs,
+      arm: (nextMode, options) => {
+        mode = nextMode;
+        armed = true;
+        failOutbox = options?.failOutbox === true;
+        syncFailurePending = false;
+      },
+      heal: () => {
+        mode = 'none';
+        armed = false;
+        failOutbox = false;
+        syncFailurePending = false;
+      },
+    };
+  }
+
+  test('refuses a further tool turn when the output allowance is exactly consumed', async () => {
+    const provider = makeClient(async (_request, attempt) => {
+      if (attempt === 1) {
+        return response('', {
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'call-1', name: 'core_echo', arguments: { text: 'once' } }],
+          usage: usage({ inputTokens: 1, outputTokens: 10, totalTokens: 11, costUsd: 0.001 }),
+        });
+      }
+      return response('should-not-run');
+    });
+    const env = await setupEnvironment({ client: provider.client });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ budget: { maxWallMs: 60_000, maxOutputTokens: 10 } }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_budget_exhausted');
+      expect(provider.requests).toHaveLength(1);
+      expect(record.usage).toMatchObject({ outputTokens: 10 });
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.001, 9);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('refuses a further tool turn when the task cost allowance is exactly consumed', async () => {
+    const provider = makeClient(async (_request, attempt) => {
+      if (attempt === 1) {
+        return response('', {
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'call-1', name: 'core_echo', arguments: { text: 'once' } }],
+          usage: usage({ costUsd: 0.004, costKnown: true }),
+        });
+      }
+      return response('should-not-run');
+    });
+    const env = await setupEnvironment({ client: provider.client });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ budget: { maxWallMs: 60_000, maxCostUsd: 0.004 } }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_budget_exhausted');
+      expect(provider.requests).toHaveLength(1);
+      expect(record.usage?.costUsd).toBeCloseTo(0.004, 9);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.004, 9);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('succeeds when the final answer consumes the exact task cost allowance', async () => {
+    const provider = makeClient(async () =>
+      response('exact-final', { usage: usage({ costUsd: 0.004, costKnown: true }) }),
+    );
+    const env = await setupEnvironment({ client: provider.client });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ budget: { maxWallMs: 60_000, maxCostUsd: 0.004 } }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('exact-final');
+      expect(provider.requests).toHaveLength(1);
+      expect(record.usage?.costUsd).toBeCloseTo(0.004, 9);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('propagates exhausted cost errors instead of repairing structured output', async () => {
+    const schema: JsonSchema = {
+      type: 'object',
+      properties: { answer: { type: 'string' } },
+      required: ['answer'],
+      additionalProperties: false,
+    };
+    const provider = makeClient(async (_request, attempt) => {
+      if (attempt === 1) {
+        return response('1', { usage: usage({ costUsd: 0.004, costKnown: true }) });
+      }
+      return response('{"answer":"fixed"}');
+    });
+    const env = await setupEnvironment({ client: provider.client });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          responseSchema: schema,
+          budget: { maxWallMs: 60_000, maxCostUsd: 0.004 },
+        }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_budget_exhausted');
+      expect(provider.requests).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('refuses a repair whose complete messages exceed the input allowance', async () => {
+    const schema: JsonSchema = {
+      type: 'object',
+      properties: { answer: { type: 'string' } },
+      required: ['answer'],
+      additionalProperties: false,
+    };
+    const provider = makeClient(async (_request, attempt) => {
+      if (attempt === 1) {
+        return response('1', {
+          usage: usage({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.001 }),
+        });
+      }
+      return response('{"answer":"fixed"}');
+    });
+    const env = await setupEnvironment({ client: provider.client });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          messages: [{ role: 'user', content: 'x'.repeat(120) }],
+          responseSchema: schema,
+          budget: { maxWallMs: 60_000, maxInputTokens: 50 },
+        }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_budget_exhausted');
+      expect(provider.requests).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('blocks a waiting tool continuation at the cap and admits after the latest cap rises', async () => {
+    let cap = 0.005;
+    let toolEntered = false;
+    const gate = new Deferred<void>();
+    const gatedEcho = coreTool('echo', async (input) => {
+      const text = input !== null && typeof input === 'object' && 'text' in input ? input.text : '';
+      if (text === 'wait') {
+        toolEntered = true;
+        await gate.promise;
+      }
+      return { content: 'echoed' };
+    });
+    const provider = makeClient(async (request) => {
+      const prompt = request.messages[0]?.content ?? '';
+      if (prompt === 'slow') {
+        return response('slow-done', { usage: usage({ costUsd: 0.006, costKnown: true }) });
+      }
+      if (prompt === 'gate') {
+        return response('', {
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'gate-1', name: 'core_echo', arguments: { text: 'wait' } }],
+          usage: usage({
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            costUsd: 0,
+            costKnown: true,
+          }),
+        });
+      }
+      return response('after-cap', { usage: usage({ costUsd: 0.001, costKnown: true }) });
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      tools: [gatedEcho],
+      spendingCap: () => ({ period: 'daily', capUsd: cap }),
+      retry: { maxAttempts: 1, initialBackoffMs: 10, jitterRatio: 0 },
+    });
+    try {
+      const waiting = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ messages: [{ role: 'user', content: 'gate' }] }),
+      );
+      await waitFor(() => toolEntered);
+      const consuming = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ messages: [{ role: 'user', content: 'slow' }] }),
+      );
+      await waitFor(() => env.taskStore.get(consuming.taskId)?.status === 'succeeded');
+      gate.resolve(undefined);
+      await waitFor(() => env.taskStore.get(waiting.taskId)?.status === 'failed');
+      const blocked = await env.gateway.getTask('caller', waiting.taskId);
+      expect(blocked.error?.code).toBe('llm_budget_exhausted');
+      expect(provider.requests).toHaveLength(2);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.006, 9);
+
+      cap = 0.01;
+      const admitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ messages: [{ role: 'user', content: 'after-cap' }] }),
+      );
+      await waitFor(() => env.taskStore.get(admitted.taskId)?.status === 'succeeded');
+      expect(provider.requests).toHaveLength(3);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.007, 9);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('reconstructs spend for the current local day and resets after rollover', async () => {
+    const provider = makeClient(async () =>
+      response('ok', { usage: usage({ costUsd: 0.006, costKnown: true }) }),
+    );
+    const env = await setupEnvironment({
+      client: provider.client,
+      spendingCap: { period: 'daily', capUsd: 0.005 },
+      retry: { maxAttempts: 1, initialBackoffMs: 10, jitterRatio: 0 },
+    });
+    try {
+      const first = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(first.taskId)?.status === 'succeeded');
+      await expect(env.gateway.submitTask('caller', submitRequest())).rejects.toMatchObject({
+        code: 'llm_budget_exhausted',
+      });
+      expect(provider.requests).toHaveLength(1);
+
+      env.clock.now += 24 * 60 * 60 * 1000;
+      const next = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ deadlineAt: iso(env.clock.now + 60_000) }),
+      );
+      await waitFor(() => env.taskStore.get(next.taskId)?.status === 'succeeded');
+      expect(provider.requests).toHaveLength(2);
+      const rolled = env.taskStore.usageLedger.period(env.clock.now);
+      expect(rolled.knownSpendUsd).toBeCloseTo(0.006, 9);
+      expect(rolled.unknownCostCalls).toBe(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('counts retried usage once and refuses fallback admission at the cap', async () => {
+    const retryProvider = makeClient(async (_request, attempt) => {
+      if (attempt === 1) {
+        throw providerError('llm_rate_limited', 'slow down', { retryable: true });
+      }
+      return response('retried', { usage: usage({ costUsd: 0.002, costKnown: true }) });
+    });
+    const retryEnv = await setupEnvironment({
+      client: retryProvider.client,
+      retry: { maxAttempts: 3, initialBackoffMs: 100, multiplier: 2, jitterRatio: 0 },
+    });
+    try {
+      const submitted = await retryEnv.gateway.submitTask('caller', submitRequest());
+      await waitFor(
+        () => retryEnv.taskStore.get(submitted.taskId)?.error?.code === 'llm_rate_limited',
+      );
+      retryEnv.clock.now += 100;
+      expect(retryEnv.scheduler.runMin()).toBe(100);
+      await waitFor(() => retryEnv.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await retryEnv.gateway.getTask('caller', submitted.taskId);
+      expect(record.usage?.costUsd).toBeCloseTo(0.002, 9);
+      expect(retryProvider.requests).toHaveLength(2);
+      const period = retryEnv.taskStore.usageLedger.period(retryEnv.clock.now);
+      expect(period.knownSpendUsd).toBeCloseTo(0.002, 9);
+      expect(period.unknownCostCalls).toBe(0);
+    } finally {
+      await retryEnv.cleanup();
+    }
+
+    let cap = 0.01;
+    const primary = makeClient(async () => {
+      cap = 0;
+      throw providerError('llm_unavailable', 'down', { retryable: true });
+    });
+    const fallback = makeClient(async () => response('should-not-run'));
+    const fallbackEnv = await setupEnvironment({
+      client: primary.client,
+      extraProviders: [{ id: 'p2', type: 'test-fallback', models: [{ id: 'model-b' }] }],
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true }),
+          fallback: [{ configId: 'p2', model: 'model-b' }],
+        },
+        purposes: {},
+      },
+      clients: { p2: fallback.client },
+      spendingCap: () => ({ period: 'daily', capUsd: cap }),
+      retry: { maxAttempts: 1, initialBackoffMs: 100, jitterRatio: 0 },
+    });
+    try {
+      const submitted = await fallbackEnv.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => fallbackEnv.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await fallbackEnv.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_budget_exhausted');
+      expect(primary.requests).toHaveLength(1);
+      expect(fallback.requests).toHaveLength(0);
+    } finally {
+      await fallbackEnv.cleanup();
+    }
+  });
+
+  test('preserves reported usage when a task is cancelled during a tool call', async () => {
+    const toolSignal: { current: AbortSignal | null } = { current: null };
+    const hangingTool = coreTool('hang', async (_input, context) => {
+      toolSignal.current = context.signal;
+      return new Promise(() => undefined);
+    });
+    const turnUsage = usage({
+      inputTokens: 11,
+      outputTokens: 7,
+      totalTokens: 18,
+      costUsd: 0.003,
+      costKnown: true,
+    });
+    const provider = makeClient(async () =>
+      response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'call-hang', name: 'core_hang', arguments: { text: 'wait' } }],
+        usage: turnUsage,
+      }),
+    );
+    const env = await setupEnvironment({
+      client: provider.client,
+      tools: [hangingTool],
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            coreTools: true,
+            preapproved: [{ kind: 'tool', name: 'hang' }],
+          }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => toolSignal.current !== null);
+      await env.gateway.cancelTask('caller', submitted.taskId);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'cancelled');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.usage).toEqual(turnUsage);
+      expect(toolSignal.current?.aborted).toBe(true);
+      const period = env.taskStore.usageLedger.period(env.clock.now);
+      expect(period.knownSpendUsd).toBeCloseTo(0.003, 9);
+      expect(period.unknownCostCalls).toBe(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('keeps cancelled spend and unknown counts across task pruning and restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ophinion-gateway-restart-'));
+    const toolSignal: { current: AbortSignal | null } = { current: null };
+    const hangingTool = coreTool('hang', async (_input, context) => {
+      toolSignal.current = context.signal;
+      return new Promise(() => undefined);
+    });
+    let mode: 'first' | 'cancelled' | 'unknown' = 'first';
+    const provider = makeClient(async () => {
+      if (mode === 'first') {
+        return response('first', { usage: usage({ costUsd: 0.004, costKnown: true }) });
+      }
+      if (mode === 'cancelled') {
+        return response('', {
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'call-hang', name: 'core_hang', arguments: { text: 'wait' } }],
+          usage: usage({ costUsd: 0.003, costKnown: true }),
+        });
+      }
+      return response('unknown', { usage: usage({ costUsd: null, costKnown: false }) });
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      dataDir: dir,
+      removeDirOnCleanup: false,
+      retention: { ttlMs: 10 },
+      tools: [hangingTool],
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            coreTools: true,
+            preapproved: [{ kind: 'tool', name: 'hang' }],
+          }),
+        },
+        purposes: {},
+      },
+    });
+    const taskIds: string[] = [];
+    try {
+      mode = 'first';
+      const first = await env.gateway.submitTask('caller', submitRequest());
+      taskIds.push(first.taskId);
+      await waitFor(() => env.taskStore.get(first.taskId)?.status === 'succeeded');
+
+      mode = 'cancelled';
+      const cancelled = await env.gateway.submitTask('caller', submitRequest());
+      taskIds.push(cancelled.taskId);
+      await waitFor(() => toolSignal.current !== null);
+      await env.gateway.cancelTask('caller', cancelled.taskId);
+      await waitFor(() => env.taskStore.get(cancelled.taskId)?.status === 'cancelled');
+      expect((await env.gateway.getTask('caller', cancelled.taskId)).usage?.costUsd).toBeCloseTo(
+        0.003,
+        9,
+      );
+
+      mode = 'unknown';
+      const unknown = await env.gateway.submitTask('caller', submitRequest());
+      taskIds.push(unknown.taskId);
+      await waitFor(() => env.taskStore.get(unknown.taskId)?.status === 'succeeded');
+
+      const beforePrune = env.taskStore.usageLedger.period(env.clock.now);
+      expect(beforePrune.knownSpendUsd).toBeCloseTo(0.007, 9);
+      expect(beforePrune.unknownCostCalls).toBe(1);
+      const evicted = env.taskStore.pruneRetention(BASE_TIME + 1000);
+      expect(evicted.sort()).toEqual([...taskIds].sort());
+      expect(env.taskStore.recordCount).toBe(0);
+      await env.taskStore.usageLedger.flush().catch(() => undefined);
+      const afterPrune = env.taskStore.usageLedger.period(env.clock.now);
+      expect(afterPrune.knownSpendUsd).toBeCloseTo(0.007, 9);
+      expect(afterPrune.unknownCostCalls).toBe(1);
+    } finally {
+      await env.cleanup();
+    }
+
+    let cap = 0.007;
+    const restartedProvider = makeClient(async () =>
+      response('restarted', { usage: usage({ costUsd: 0.001, costKnown: true }) }),
+    );
+    const restarted = await setupEnvironment({
+      client: restartedProvider.client,
+      dataDir: dir,
+      spendingCap: () => ({ period: 'daily', capUsd: cap }),
+    });
+    try {
+      const restored = restarted.taskStore.usageLedger.period(BASE_TIME);
+      expect(restored.knownSpendUsd).toBeCloseTo(0.007, 9);
+      expect(restored.unknownCostCalls).toBe(1);
+      await expect(restarted.gateway.submitTask('caller', submitRequest())).rejects.toMatchObject({
+        code: 'llm_budget_exhausted',
+      });
+      expect(restartedProvider.requests).toHaveLength(0);
+      cap = 0.008;
+      const admitted = await restarted.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => restarted.taskStore.get(admitted.taskId)?.status === 'succeeded');
+      expect(restartedProvider.requests).toHaveLength(1);
+      expect(restarted.taskStore.usageLedger.period(restarted.clock.now).knownSpendUsd).toBeCloseTo(
+        0.008,
+        9,
+      );
+    } finally {
+      await restarted.cleanup();
+    }
+  });
+
+  test('replays a pre-append settlement failure after manual recovery and blocks at cap', async () => {
+    const fault = createLedgerFaultFs();
+    const provider = makeClient(async () =>
+      response('ok', { usage: usage({ costUsd: 0.005, costKnown: true }) }),
+    );
+    const env = await setupEnvironment({
+      client: provider.client,
+      taskStoreFs: fault.fs,
+      spendingCap: { period: 'daily', capUsd: 0.005 },
+      retry: { maxAttempts: 3, initialBackoffMs: 10, jitterRatio: 0 },
+      gatewayExtras: { storageRecovery: { initialDelayMs: 1000, maxDelayMs: 1000, multiplier: 1 } },
+    });
+    try {
+      fault.arm('write', { failOutbox: true });
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.gateway.getRecoveryStatus().pendingUsageSettlements === 1);
+      expect(env.gateway.getRecoveryStatus()).toMatchObject({
+        state: 'degraded',
+        admissionPaused: true,
+        operation: 'usage-settlement',
+        pendingUsageSettlements: 1,
+      });
+      expect(env.taskStore.usageLedger.pendingOutboxCount).toBe(0);
+      expect(provider.requests).toHaveLength(1);
+      expect(env.scheduler.delays()).toContain(1000);
+      await expect(env.gateway.submitTask('caller', submitRequest())).rejects.toMatchObject({
+        code: 'llm_unavailable',
+      });
+      expect(provider.requests).toHaveLength(1);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBe(0);
+
+      fault.heal();
+      expect(await env.gateway.reopenStorage()).toBe(true);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready');
+      expect(env.gateway.getRecoveryStatus().pendingUsageSettlements).toBe(0);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.005, 9);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.error?.code).toBe('llm_unavailable');
+      expect(record.usage?.costUsd).toBeCloseTo(0.005, 9);
+
+      await expect(env.gateway.submitTask('caller', submitRequest())).rejects.toMatchObject({
+        code: 'llm_budget_exhausted',
+      });
+      expect(provider.requests).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('deduplicates a post-write sync failure on probe recovery and blocks at cap', async () => {
+    const fault = createLedgerFaultFs();
+    const provider = makeClient(async () =>
+      response('ok', { usage: usage({ costUsd: 0.005, costKnown: true }) }),
+    );
+    const env = await setupEnvironment({
+      client: provider.client,
+      taskStoreFs: fault.fs,
+      spendingCap: { period: 'daily', capUsd: 0.005 },
+      retry: { maxAttempts: 1, initialBackoffMs: 10, jitterRatio: 0 },
+      gatewayExtras: { storageRecovery: { initialDelayMs: 10, maxDelayMs: 10, multiplier: 1 } },
+    });
+    try {
+      fault.arm('sync');
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.gateway.getRecoveryStatus().pendingUsageSettlements === 1);
+      expect(env.gateway.getRecoveryStatus()).toMatchObject({
+        state: 'degraded',
+        admissionPaused: true,
+        pendingUsageSettlements: 1,
+      });
+      expect(provider.requests).toHaveLength(1);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBe(0);
+
+      fault.heal();
+      expect(env.scheduler.runMin()).toBe(10);
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'ready');
+      expect(env.gateway.getRecoveryStatus().pendingUsageSettlements).toBe(0);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.005, 9);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+
+      await expect(env.gateway.submitTask('caller', submitRequest())).rejects.toMatchObject({
+        code: 'llm_budget_exhausted',
+      });
+      expect(provider.requests).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('recovers an outbox-fallback settlement on restart and enforces the cap', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ophinion-gateway-outbox-'));
+    const fault = createLedgerFaultFs();
+    let cost = 0.004;
+    const provider = makeClient(async () =>
+      response('ok', { usage: usage({ costUsd: cost, costKnown: true }) }),
+    );
+    const env = await setupEnvironment({
+      client: provider.client,
+      dataDir: dir,
+      removeDirOnCleanup: false,
+      taskStoreFs: fault.fs,
+      spendingCap: { period: 'daily', capUsd: 0.008 },
+      retry: { maxAttempts: 1, initialBackoffMs: 10, jitterRatio: 0 },
+    });
+    try {
+      const first = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(first.taskId)?.status === 'succeeded');
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.004, 9);
+
+      fault.arm('write');
+      await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.gateway.getRecoveryStatus().pendingUsageSettlements === 1);
+      expect(provider.requests).toHaveLength(2);
+      expect(env.gateway.getRecoveryStatus()).toMatchObject({
+        state: 'degraded',
+        admissionPaused: true,
+        pendingUsageSettlements: 1,
+      });
+      expect(env.taskStore.usageLedger.pendingOutboxCount).toBe(1);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.004, 9);
+    } finally {
+      await env.cleanup();
+    }
+
+    cost = 0.001;
+    const restartedProvider = makeClient(async () =>
+      response('restarted', { usage: usage({ costUsd: cost, costKnown: true }) }),
+    );
+    const restarted = await setupEnvironment({
+      client: restartedProvider.client,
+      dataDir: dir,
+      spendingCap: { period: 'daily', capUsd: 0.008 },
+      retry: { maxAttempts: 1, initialBackoffMs: 10, jitterRatio: 0 },
+    });
+    try {
+      const restored = restarted.taskStore.usageLedger.period(restarted.clock.now);
+      expect(restored.knownSpendUsd).toBeCloseTo(0.008, 9);
+      expect(restored.unknownCostCalls).toBe(0);
+      expect(restarted.taskStore.usageLedger.pendingOutboxCount).toBe(0);
+      await expect(restarted.gateway.submitTask('caller', submitRequest())).rejects.toMatchObject({
+        code: 'llm_budget_exhausted',
+      });
+      expect(restartedProvider.requests).toHaveLength(0);
+    } finally {
+      await restarted.cleanup();
+    }
+  });
+
+  test('retains task usage when cancelled while ledger settlement is in flight', async () => {
+    const gate = new Deferred<void>();
+    let ledgerWriteStarted = false;
+    let holdNextLedgerWrite = true;
+    const fs: TaskStoreFs = {
+      ...nodeTaskStoreFs,
+      async open(path, flags) {
+        const handle = await nodeTaskStoreFs.open(path, flags);
+        if (!path.endsWith('usage.log')) return handle;
+        return {
+          async writeFile(data, encoding) {
+            await handle.writeFile(data, encoding);
+            if (holdNextLedgerWrite) {
+              holdNextLedgerWrite = false;
+              ledgerWriteStarted = true;
+              await gate.promise;
+            }
+          },
+          sync() {
+            return handle.sync();
+          },
+          close() {
+            return handle.close();
+          },
+        };
+      },
+    };
+    const turnUsage = usage({ costUsd: 0.003, costKnown: true });
+    const provider = makeClient(async () => response('done', { usage: turnUsage }));
+    const env = await setupEnvironment({
+      client: provider.client,
+      taskStoreFs: fs,
+      retry: { maxAttempts: 1, initialBackoffMs: 10, jitterRatio: 0 },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => ledgerWriteStarted);
+      await env.gateway.cancelTask('caller', submitted.taskId);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'cancelled');
+      gate.resolve(undefined);
+      await waitFor(() => env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd > 0);
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.status).toBe('cancelled');
+      expect(record.usage).toEqual(turnUsage);
+      expect(provider.requests).toHaveLength(1);
+      expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.003, 9);
+      expect(env.gateway.getRecoveryStatus().state).toBe('ready');
     } finally {
       await env.cleanup();
     }

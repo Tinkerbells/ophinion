@@ -19,17 +19,28 @@ export interface PressRowProps {
   label: string;
   onPress: () => void;
   selected?: boolean;
+  wrap?: boolean;
+  disabled?: boolean;
   icon?: ReactNode;
   testID?: string;
 }
 
-export function PressRow({ label, onPress, selected = false, icon, testID }: PressRowProps) {
+export function PressRow({
+  label,
+  onPress,
+  selected = false,
+  wrap = false,
+  disabled = false,
+  icon,
+  testID,
+}: PressRowProps) {
   const colors = useTheme();
   const { controlHeight } = useLayout();
 
   return (
     <PressHighlight
       onPress={onPress}
+      disabled={disabled}
       accessibilityLabel={label}
       accessibilityState={{ selected }}
       accessibilityCurrent={selected ? 'true' : undefined}
@@ -45,10 +56,7 @@ export function PressRow({ label, onPress, selected = false, icon, testID }: Pre
           {icon}
         </View>
       ) : null}
-      <Text
-        className={selected ? 'flex-1 font-semibold text-foreground' : 'flex-1 text-foreground'}
-        style={{ fontSize: typography.fontSize.body, lineHeight: typography.lineHeight.body }}
-      >
+      <Text numberOfLines={wrap ? undefined : 1} className={pressRowTextVariants({ selected })}>
         {label}
       </Text>
       {selected ? (

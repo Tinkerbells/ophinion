@@ -14,6 +14,7 @@ import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
 import { metrics, spacing, typography } from '../../../tokens';
 import { Button } from '../controls/button';
+import { focusOnMount } from './focus-on-mount';
 
 type SpacingKey = keyof typeof spacing;
 export type TextVariant = 'title' | 'body' | 'caption' | 'label' | 'large';
@@ -54,12 +55,8 @@ const TEXT_VARIANT_STYLES: Record<TextVariant, TextStyle> = {
 };
 
 const RAIL_STYLE: ViewStyle = { width: 220 };
-const DETAIL_CONTENT_STYLE: ViewStyle = {
-  width: '100%',
-  maxWidth: 720,
-  alignSelf: 'center',
-  padding: spacing[8],
-};
+const CONTENT_COLUMN: ViewStyle = { width: '100%', maxWidth: 720, alignSelf: 'center' };
+const DETAIL_CONTENT_STYLE: ViewStyle = { ...CONTENT_COLUMN, padding: spacing[8] };
 const WIDE_LIST_PADDING: ViewStyle = {
   paddingHorizontal: spacing[4],
   paddingVertical: spacing[6],
@@ -123,12 +120,22 @@ const PADDING_CLASSES: Record<SpacingKey, string> = {
 
 export interface PaneProps {
   padding?: SpacingKey;
+  scroll?: boolean;
   fill?: boolean;
   children: ReactNode;
 }
 
 /** Plain content region for shell destinations that need padding without a second landmark. */
-export function Pane({ padding = 5, fill = true, children }: PaneProps) {
+export function Pane({ padding = 5, fill = true, scroll = false, children }: PaneProps) {
+  if (scroll) {
+    return (
+      <ScrollView className={fill ? 'flex-1' : ''} keyboardShouldPersistTaps="handled">
+        <View className={PADDING_CLASSES[padding]} style={CONTENT_COLUMN}>
+          {children}
+        </View>
+      </ScrollView>
+    );
+  }
   return (
     <View className={['flex-col', PADDING_CLASSES[padding], fill ? 'flex-1' : ''].join(' ').trim()}>
       {children}
@@ -167,6 +174,7 @@ export function Section({ title, children }: SectionProps) {
 
 export interface TextProps {
   children: ReactNode;
+  focusOnMount?: boolean;
   variant?: TextVariant;
   muted?: boolean;
   /** Constrains body copy to the reading measure declared in tokens. */
@@ -178,9 +186,17 @@ function measureStyle(variant: TextVariant): TextStyle {
   return { maxWidth: Math.round(fontSize * typography.measure * 0.55) };
 }
 
-export function Text({ children, variant = 'body', muted = false, measure = false }: TextProps) {
+export function Text({
+  children,
+  variant = 'body',
+  muted = false,
+  measure = false,
+  focusOnMount: focus = false,
+}: TextProps) {
   return (
     <NativeText
+      ref={focus ? focusOnMount : undefined}
+      accessible={focus || undefined}
       role={variant === 'title' ? 'heading' : undefined}
       className={muted ? 'text-foregroundMuted' : 'text-foreground'}
       style={
@@ -227,7 +243,7 @@ export function ListDetail({ list, detail, showDetail, onBack }: ListDetailProps
             Back
           </Button>
         </View>
-        <ScrollView className="flex-1">
+        <ScrollView className="flex-1" keyboardShouldPersistTaps="handled">
           <View>{detail}</View>
         </ScrollView>
       </View>
@@ -241,7 +257,7 @@ export function ListDetail({ list, detail, showDetail, onBack }: ListDetailProps
           <View style={WIDE_LIST_PADDING}>{list}</View>
         </ScrollView>
       </View>
-      <ScrollView className="flex-1">
+      <ScrollView className="flex-1" keyboardShouldPersistTaps="handled">
         <View style={DETAIL_CONTENT_STYLE}>{detail}</View>
       </ScrollView>
     </View>

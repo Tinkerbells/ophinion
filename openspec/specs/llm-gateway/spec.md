@@ -662,3 +662,79 @@ New provider types SHALL be registerable through the same contract as built-ins 
 
 - **WHEN** a provider type is registered with an identifier that is already registered
 - **THEN** registration fails with `conflict` and the original provider remains usable
+
+### Requirement: Confirmed task transitions
+
+Only durable transitions SHALL be shown as confirmed. Storage failure MUST expose a recovery reason, suspend admission and preserve manual learning.
+
+#### Scenario: Launch write fails
+
+- **WHEN** the running transition cannot be saved
+- **THEN** no provider starts and accepted work remains recoverable without a phantom running task
+
+#### Scenario: Completion write fails
+
+- **WHEN** a result cannot be persisted
+- **THEN** no success is acknowledged and recovery does not repeat an uncertain external effect
+
+#### Scenario: Storage restored
+
+- **WHEN** storage becomes writable again
+- **THEN** confirmed state is reconciled before admission resumes
+
+### Requirement: Restart admission and retry timing
+
+Recovery SHALL preserve eligible accepted work independently of ready capacity. Retry delays MUST survive restart without extending deadlines or resetting attempt counts.
+
+#### Scenario: Full queue
+
+- **WHEN** ready capacity was full alongside active and delayed tasks at restart
+- **THEN** eligible tasks resume within concurrency bounds without overflow failures or duplicate scheduling
+
+#### Scenario: Backoff interrupted
+
+- **WHEN** restart occurs before the next retry is due
+- **THEN** no attempt starts early and due work becomes eligible once
+
+#### Scenario: Expired work
+
+- **WHEN** the deadline passes before a recovered retry can start
+- **THEN** the task fails explicitly without another provider call
+
+### Requirement: Admission at each provider call
+
+Every gateway-controlled provider call SHALL respect the latest recorded daily spend and remaining task limits, including tool continuations, retries, repairs and fallbacks. Reported usage MUST count exactly once across cancellation, task retention and restart. Unknown cost MUST remain distinguishable from zero.
+
+#### Scenario: Final output token consumed
+
+- **WHEN** a tool turn consumes exactly the remaining output allowance
+- **THEN** no further generation starts and the caller receives `llm_budget_exhausted`
+
+#### Scenario: Full repair cost
+
+- **WHEN** a repair prompt fits alone but the complete request exceeds the input allowance
+- **THEN** the repair is refused before contacting the provider
+
+#### Scenario: Concurrent daily limit
+
+- **WHEN** another task reaches the daily cap while a task waits for a tool
+- **THEN** no subsequent model turn starts until the cap is raised or the period resets
+
+#### Scenario: Restart with partial usage
+
+- **WHEN** a cancelled task with reported spend is pruned and the daemon restarts that day
+- **THEN** the reported spend still counts once and any unpriced calls remain unknown
+
+### Requirement: Reliable task observation
+
+Accepted live subscriptions SHALL survive historical event eviction until release, terminal delivery or shutdown. The local daemon MUST emit bounded structured task outcomes without task content.
+
+#### Scenario: Queued subscriber
+
+- **WHEN** a subscribed task waits behind more tasks than the event history retains
+- **THEN** its subscriber still receives the terminal outcome once
+
+#### Scenario: Default runtime
+
+- **WHEN** a task finishes in the standard local daemon
+- **THEN** a structured outcome includes provider, model, duration, usage and tool counts without prompts, arguments, results or secrets

@@ -33,6 +33,7 @@
 - [x] 5.1 Read-only reviewer: compare the implementation against every scenario and the pinned license map. Orchestrator resolves findings and verifies the relevant regression cases and attribution before committing.
 - [x] 5.2 Orchestrator: exercise compact and wide web layouts with both fine and coarse input, including a wide tablet, 320-unit reflow, 599/600 resize during editing, nested dialogs, live theme changes and keyboard-only completion. Inspect screenshots, actual hit regions and focus order, not just snapshots of markup.
 - [ ] 5.3 Orchestrator: export iOS and Android bundles, then verify on native targets that safe areas, keyboard movement, navigation, touch hit regions and screen reader focus work. Record the devices and outcomes separately from web and bundle results.
+  - Bundle check: `pnpm run export:native` produced both iOS and Android Hermes bundles. No native device or simulator was available for acceptance; browser touch checks do not establish native behavior.
 - [x] 5.4 Orchestrator: run package typechecks, targeted tests, browser tests, `openspec validate add-ui-design-system --strict` and `pnpm run ci` after integration. Commit only verified changes by ownership and confirm the GitHub push.
 
 ## Workflow follow-up

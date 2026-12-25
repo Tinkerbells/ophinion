@@ -52,3 +52,6 @@ jobs:
 
       - name: Test development and production UI
         run: pnpm run test:browser
+
+      - name: Test chat with an isolated workspace source
+        run: pnpm run test:chat

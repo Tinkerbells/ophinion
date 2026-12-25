@@ -182,13 +182,13 @@ test('compact navigation keeps selection across the 599/600 boundary and preserv
   const sample = dialog.getByRole('textbox', { name: 'Reading sample' });
   await sample.fill('Draft across resize');
   await sample.focus();
-  const card = dialog.locator('.bg-surface1').first();
+  const card = dialog.getByTestId('adaptive-modal-sheet-surface');
   await expect(card).toHaveCSS('border-bottom-left-radius', '0px');
 
   await page.setViewportSize({ width: 600, height: 760 });
   await expect(sample).toHaveValue('Draft across resize');
   await expect(sample).toBeFocused();
-  await expect(card).toHaveCSS('border-bottom-left-radius', '16px');
+  await expect(card).toHaveCSS('border-bottom-left-radius', '12px');
   await expect(
     page.getByRole('heading', { name: 'Reading preferences', exact: true }),
   ).toBeVisible();
@@ -275,7 +275,7 @@ test('compact 320-unit width with doubled text reflows without horizontal scroll
   const dialog = page.getByRole('dialog', { name: 'Edit reading preferences' });
   await expect(dialog).toBeVisible();
   await doubleInlineText(page);
-  const card = dialog.locator('.bg-surface1').first();
+  const card = dialog.getByTestId('adaptive-modal-sheet-surface');
   expect((await card.boundingBox())?.width).toBe(320);
   await expect(dialog.getByRole('button', { name: 'Apply' })).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeVisible();

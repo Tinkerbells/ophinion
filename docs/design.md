@@ -47,6 +47,12 @@ Keyboard shortcuts in the web shell are `Ctrl/Cmd+B` for the sidebar, `Ctrl/Cmd+
 
 `apps/app/src/shell/model.ts` owns app-local shell state with MobX `observableRef`, `computed` and `actionBound`: sidebar/search/registry state, session list and per-session drafts, transcript state, model catalog and per-session model selections. All history and sends go through the `WorkspaceSource` seam in `workspace-source.ts`. The default `UnavailableWorkspaceSource` returns an empty history and rejects load/send with a stable safe reason; local sessions and drafts stay session-only and are never presented as saved history or fake acknowledgements. A future daemon/sync source replaces the seam without changing screen components.
 
+## Practice
+
+Open Practice from the sidebar. Opening it does not start a connection or create chat history. For local development, build the daemon with `pnpm --filter @ophinion/daemon run build`, then run `OPHINION_DAEMON_PORT=4317 pnpm --filter @ophinion/daemon start`. Connect to `ws://127.0.0.1:4317` and enter the token from `~/.ophinion/runtime/token` (or `runtime/token` under `OPHINION_DATA_DIR`) in the masked field. Keep the token out of URLs, logs and build configuration. Use the actual port if another one is configured. A browser origin must be allowed by the daemon. On a phone, loopback means the phone itself; use a trusted secure endpoint or a local port forward, not an exposed unauthenticated service.
+
+Create a concept on an empty graph or choose a recommendation. Write an explanation before revealing the reference, assess it and save. No model or plugin is required. A reconnect can resolve a pending save within the same app session. If the save is confirmed but progress has not refreshed, refresh the plan rather than submitting again. After a reload, reconnect and check the daemon's plan; the app does not persist credentials or unsent explanations.
+
 ## Component previews
 
 Component states are previewed with StoryLite (`pnpm run stories`), not a bespoke gallery route or Storybook. Stories live in `apps/app/stories/`; `Shell.stories.tsx` covers shell regions, compact overlays, busy transcript, long-transcript scroll follow, composer send/stop, model menus and unconfigured/unavailable models. StoryLite runs only in development; story code is excluded from the production app bundle.
@@ -59,7 +65,8 @@ pnpm run web                 # Expo dev server; open http://localhost:8081/
 pnpm run stories             # StoryLite component catalog; open http://localhost:6006/
 pnpm run export:web          # export the production web build
 pnpm run export:native       # export iOS and Android bundles
-pnpm run test:browser        # Playwright: StoryLite previews + exported production shell and reading flows
+pnpm run test:browser        # Playwright: StoryLite, shell, Reading and Practice with an isolated daemon
+pnpm run test:chat           # Playwright: separate web export with a deterministic workspace source, no provider calls
 pnpm run ci                  # format, lint, typecheck, Vitest, OpenSpec validation
 ```
 

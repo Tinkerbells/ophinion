@@ -383,3 +383,404 @@ describe('omp adapter', () => {
     expect(malformed.error?.code).toBe('provider_protocol_error');
   });
 });
+
+const actualAssistantUsage = {
+  input: 100,
+  output: 12,
+  cacheRead: 20,
+  cacheWrite: 5,
+  totalTokens: 137,
+  reasoningTokens: 8,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0025 },
+};
+
+function actualAssistantMessage(
+  text: string,
+  options: {
+    stopReason?: string;
+    errorMessage?: string;
+    thinking?: string;
+    usage?: unknown;
+  } = {},
+): Record<string, unknown> {
+  const content: unknown[] = [];
+  if (options.thinking !== undefined) {
+    content.push({
+      type: 'thinking',
+      thinking: options.thinking,
+      thinkingSignature: 'reasoning_content',
+    });
+  }
+  content.push({ type: 'text', text });
+  return {
+    role: 'assistant',
+    content,
+    usage: options.usage ?? actualAssistantUsage,
+    stopReason: options.stopReason ?? 'stop',
+    ...(options.errorMessage !== undefined ? { errorMessage: options.errorMessage } : {}),
+  };
+}
+
+function emitActualTurn(
+  child: FakeChild,
+  assistant: Record<string, unknown>,
+  options: { rpc?: boolean } = {},
+): void {
+  emitLine(child, {
+    type: 'message_start',
+    message: { role: 'user', content: [{ type: 'text', text: 'Check my understanding' }] },
+  });
+  emitLine(child, {
+    type: 'message_end',
+    message: { role: 'user', content: [{ type: 'text', text: 'Check my understanding' }] },
+  });
+  emitLine(child, {
+    type: 'message_start',
+    message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'hidden' }] },
+  });
+  emitLine(child, {
+    type: 'message_update',
+    assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: 'hidden reasoning' },
+  });
+  emitLine(child, {
+    type: 'message_update',
+    assistantMessageEvent: { type: 'text_start', contentIndex: 1 },
+  });
+  emitLine(child, {
+    type: 'message_update',
+    assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'pong' },
+  });
+  emitLine(child, {
+    type: 'message_update',
+    assistantMessageEvent: { type: 'text_end', contentIndex: 1, content: 'pong' },
+  });
+  emitLine(child, { type: 'message_end', message: assistant });
+  emitLine(child, { type: 'turn_end', message: assistant, toolResults: [] });
+  emitLine(child, {
+    type: 'agent_end',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Check my understanding' }] },
+      assistant,
+    ],
+    yielded: true,
+  });
+  if (options.rpc) {
+    emitLine(child, {
+      type: 'prompt_result',
+      id: 'ophinion-prompt-1',
+      agentInvoked: true,
+      status: 'completed',
+      sessionSettled: true,
+    });
+  }
+}
+
+describe('omp no_tools CLI compatibility', () => {
+  test('uses actual omp flags, stdin-only prompt, no session and no tools', () => {
+    const task: HarnessRunTask = {
+      ...baseTask,
+      tier: 'no_tools',
+      network: false,
+      preapproved: [],
+      mcpEndpoint: undefined,
+    };
+    const headless = createOmpAdapter({
+      command: 'omp-test',
+      model: 'omp-model',
+      mode: 'headless',
+    });
+    const headlessInvocation = headless.buildInvocation(task);
+    expect(headlessInvocation.args).toEqual(
+      expect.arrayContaining([
+        '-p',
+        '--mode',
+        'json',
+        '--no-session',
+        '--no-title',
+        '--model',
+        'omp-model',
+        '--no-tools',
+        '--no-lsp',
+        '--no-extensions',
+        '--no-skills',
+        '--no-rules',
+        '--no-context-files',
+      ]),
+    );
+    for (const forbidden of [
+      '--rpc',
+      '--headless',
+      '--output-format',
+      '--permission-mode',
+      '--allowed-tool',
+      '--network',
+      '--no-network',
+      '--approval-mode',
+      '--offline',
+      '--tools',
+    ]) {
+      expect(headlessInvocation.args).not.toContain(forbidden);
+    }
+    expect(headlessInvocation.stdin).toBe('Check my understanding');
+    expect(headlessInvocation.closeStdin).toBe(true);
+    expect(headlessInvocation.cwd).toBe('/workspace');
+    expect(headlessInvocation.envOverrides).toEqual({});
+
+    const rpc = createOmpAdapter({ command: 'omp-test', mode: 'rpc' });
+    const rpcInvocation = rpc.buildInvocation(task);
+    expect(rpcInvocation.args).toEqual(
+      expect.arrayContaining([
+        '--mode',
+        'rpc',
+        '--no-session',
+        '--no-title',
+        '--no-tools',
+        '--no-lsp',
+        '--no-extensions',
+        '--no-skills',
+        '--no-rules',
+        '--no-context-files',
+      ]),
+    );
+    expect(rpcInvocation.args).not.toContain('-p');
+    expect(rpcInvocation.args).not.toContain('--rpc');
+    expect(rpcInvocation.args).not.toContain('--output-format');
+    expect(rpcInvocation.args).not.toContain('Check my understanding');
+    expect(JSON.parse(rpcInvocation.stdin ?? '')).toEqual({
+      type: 'prompt',
+      id: 'ophinion-prompt-1',
+      message: 'Check my understanding',
+    });
+    expect(rpcInvocation.closeStdin).toBe(false);
+
+    const extraArgs = createOmpAdapter({
+      mode: 'headless',
+      extraArgs: ['--tools', 'bash'],
+    });
+    expect(() => extraArgs.buildInvocation(task)).toThrow(HarnessInvocationError);
+  });
+
+  test('parses actual headless JSONL final text, usage and ignores hidden reasoning', async () => {
+    const port = new FakePort();
+    const assistant = actualAssistantMessage('pong', { thinking: 'hidden reasoning' });
+    port.onSpawn = (record) => {
+      queueMicrotask(() => {
+        if (record.args.includes('--version')) {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+          return;
+        }
+        emitLine(record.child, { type: 'session', version: 3, id: 's1', cwd: '/workspace' });
+        emitLine(record.child, { type: 'agent_start' });
+        emitLine(record.child, { type: 'turn_start' });
+        emitActualTurn(record.child, assistant);
+        record.child.exit(0, null);
+      });
+    };
+    const task: HarnessRunTask = {
+      ...baseTask,
+      tier: 'no_tools',
+      network: false,
+      preapproved: [],
+      mcpEndpoint: undefined,
+    };
+    const result = await createOmpAdapter({ mode: 'headless' }).run(task, { port });
+    expect(result.ok).toBe(true);
+    expect(result.final?.text).toBe('pong');
+    expect(result.toolCallCount).toBe(0);
+    expect(result.usage).toEqual({
+      inputTokens: 125,
+      outputTokens: 12,
+      totalTokens: 137,
+      costUsd: 0.0025,
+      costKnown: true,
+    });
+    const events: HarnessCanonicalEvent[] = result.events;
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'output', delta: 'pong' }),
+        expect.objectContaining({ type: 'usage' }),
+        expect.objectContaining({ type: 'final', text: 'pong' }),
+      ]),
+    );
+    expect(events.filter((event) => event.type === 'output')).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain('hidden');
+    expect(port.spawns[1]!.child.stdin.writes.join('')).toBe('Check my understanding');
+  });
+
+  test('parses actual rpc prompt/result protocol and maps prompt errors', async () => {
+    const port = new FakePort();
+    const writes: unknown[] = [];
+    const assistant = actualAssistantMessage('pong', { thinking: 'hidden reasoning' });
+    port.onSpawn = (record) => {
+      if (record.args.includes('--version')) {
+        queueMicrotask(() => {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+        });
+        return;
+      }
+      record.child.stdin.onWrite = (text) => {
+        const line = text.trim();
+        if (line.length === 0) return;
+        writes.push(JSON.parse(line));
+        queueMicrotask(() => {
+          emitLine(record.child, {
+            type: 'ready',
+            protocolVersion: 1,
+            supportedProtocolVersions: [1, 2],
+            maxFrameBytes: 1048576,
+            maxReassembledFrameBytes: 67108864,
+          });
+          emitLine(record.child, {
+            type: 'response',
+            id: 'ophinion-prompt-1',
+            command: 'prompt',
+            success: true,
+            data: { agentInvoked: true },
+          });
+          emitActualTurn(record.child, assistant, { rpc: true });
+          record.child.exit(0, null);
+        });
+      };
+    };
+    const result = await createOmpAdapter({ mode: 'rpc' }).run(
+      { ...baseTask, tier: 'no_tools', preapproved: [], mcpEndpoint: undefined },
+      { port },
+    );
+    expect(writes).toEqual([
+      { type: 'prompt', id: 'ophinion-prompt-1', message: 'Check my understanding' },
+    ]);
+    expect(result.ok).toBe(true);
+    expect(result.final?.text).toBe('pong');
+    expect(result.usage.inputTokens).toBe(125);
+    expect(JSON.stringify(result.events)).not.toContain('hidden');
+    expect(port.spawns[1]!.child.stdin.ended).toBe(true);
+
+    const errorPort = new FakePort();
+    errorPort.onSpawn = (record) => {
+      if (record.args.includes('--version')) {
+        queueMicrotask(() => {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+        });
+        return;
+      }
+      record.child.stdin.onWrite = () => {
+        queueMicrotask(() => {
+          emitLine(record.child, {
+            type: 'prompt_result',
+            id: 'ophinion-prompt-1',
+            agentInvoked: false,
+            status: 'error',
+            error: { message: 'Unauthorized', httpStatus: 401, retryable: false },
+            sessionSettled: true,
+          });
+          record.child.exit(0, null);
+        });
+      };
+    };
+    const unauth = await createOmpAdapter({ mode: 'rpc' }).run(
+      { ...baseTask, tier: 'no_tools', preapproved: [], mcpEndpoint: undefined },
+      { port: errorPort },
+    );
+    expect(unauth.ok).toBe(false);
+    expect(unauth.error?.code).toBe('llm_auth_failed');
+    expect(unauth.error?.retryable).toBe(false);
+  });
+
+  test('probes installed omp auth through model catalog JSON', async () => {
+    const makePort = (modelsJson: string): FakePort => {
+      const port = new FakePort();
+      port.onSpawn = (record) => {
+        queueMicrotask(() => {
+          if (record.args.includes('--version')) {
+            record.child.stdout.emit('omp/19.8.14\n');
+            record.child.exit(0, null);
+            return;
+          }
+          record.child.stdout.emit(`${modelsJson}\n`);
+          record.child.exit(0, null);
+        });
+      };
+      return port;
+    };
+    const adapter = createOmpAdapter();
+    const authenticatedPort = makePort(
+      '{"models":[{"provider":"alibaba-token-plan","id":"deepseek-v4.1-flash-1214"}]}',
+    );
+    const ready = await adapter.probe({ port: authenticatedPort });
+    expect(ready.status.state).toBe('ready');
+    expect(ready.version).toBe('19.8.14');
+    expect(authenticatedPort.spawns[1]!.args).toEqual(['models', '--json', '--no-extensions']);
+
+    const unauthenticated = await adapter.probe({ port: makePort('{"models":[]}') });
+    expect(unauthenticated.status.state).toBe('unauthenticated');
+
+    const malformed = await adapter.probe({ port: makePort('not json') });
+    expect(malformed.status.state).toBe('unauthenticated');
+
+    const configuredMismatch = createOmpAdapter({
+      model: 'alibaba-token-plan/missing-model',
+    });
+    const mismatch = await configuredMismatch.probe({
+      port: makePort(
+        '{"models":[{"provider":"alibaba-token-plan","id":"deepseek-v4.1-flash-1214","selector":"alibaba-token-plan/deepseek-v4.1-flash-1214"}]}',
+      ),
+    });
+    expect(mismatch.status.state).toBe('unauthenticated');
+    const configuredMatch = createOmpAdapter({
+      model: 'alibaba-token-plan/deepseek-v4.1-flash-1214',
+    });
+    const match = await configuredMatch.probe({
+      port: makePort(
+        '{"models":[{"provider":"alibaba-token-plan","id":"deepseek-v4.1-flash-1214","selector":"alibaba-token-plan/deepseek-v4.1-flash-1214"}]}',
+      ),
+    });
+    expect(match.status.state).toBe('ready');
+  });
+
+  test('gates no_tools capability and invocation on OMP version', async () => {
+    const oldRunPort = new FakePort();
+    oldRunPort.onSpawn = (record) => {
+      queueMicrotask(() => {
+        record.child.stdout.emit(
+          record.args.includes('--version') ? 'omp/18.18.8\n' : 'unexpected',
+        );
+        record.child.exit(0, null);
+      });
+    };
+    const oldRun = await createOmpAdapter({ mode: 'headless', model: 'x/y' }).run(
+      { ...baseTask, tier: 'no_tools', preapproved: [], mcpEndpoint: undefined },
+      { port: oldRunPort },
+    );
+    expect(oldRun.ok).toBe(false);
+    expect(oldRun.error?.code).toBe('unauthorized');
+    expect(oldRunPort.spawns).toHaveLength(1);
+    expect(oldRunPort.spawns[0]?.args).toEqual(['--version']);
+    const port = new FakePort();
+    port.onSpawn = (record) => {
+      queueMicrotask(() => {
+        if (record.args.includes('--version')) {
+          record.child.stdout.emit('omp/18.18.8\n');
+          record.child.exit(0, null);
+          return;
+        }
+        record.child.stdout.emit('{"models":[{"provider":"x","id":"y"}]}\n');
+        record.child.exit(0, null);
+      });
+    };
+    const adapter = createOmpAdapter({ mode: 'headless', model: 'x/y' });
+    const result = await adapter.probe({ port });
+    expect(result.status.state).toBe('ready');
+    expect(result.capabilities.permissionTiers).not.toContain('no_tools');
+    expect(() =>
+      adapter.buildInvocation({
+        ...baseTask,
+        tier: 'no_tools',
+        preapproved: [],
+        mcpEndpoint: undefined,
+      }),
+    ).toThrow(HarnessInvocationError);
+  });
+});

@@ -21,7 +21,7 @@ export interface SegmentedControlOption<T extends string> {
 export interface SegmentedControlProps<T extends string> {
   label: string;
   options: readonly SegmentedControlOption<T>[];
-  value: T;
+  value: T | null;
   onChange: (value: T) => void;
   testID?: string;
 }

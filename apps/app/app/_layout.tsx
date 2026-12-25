@@ -2,6 +2,7 @@ import '../global.css';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { LayoutProvider } from '@ophinion/ui';
 import { ReadingProvider, ReadingThemeHost } from '../src/reading/provider';
+import { PracticeProvider } from '../src/practice/provider';
 import { ShellProvider } from '../src/shell/context';
 import { AppShell } from '../src/shell/app-shell';
 
@@ -12,7 +13,9 @@ export default function AppLayout() {
         <ReadingProvider>
           <ReadingThemeHost>
             <ShellProvider>
-              <AppShell />
+              <PracticeProvider>
+                <AppShell />
+              </PracticeProvider>
             </ShellProvider>
           </ReadingThemeHost>
         </ReadingProvider>
