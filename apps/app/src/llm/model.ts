@@ -33,6 +33,7 @@ import {
   type ProviderCatalogError,
   type ProviderCatalogFreshnessReason,
   type ProviderCatalogRefreshOutcome,
+  type TaskContentStream,
 } from '@ophinion/client/llm';
 import type { SyncStatus } from '@ophinion/client/sync';
 import {
@@ -404,6 +405,12 @@ export class LlmSettingsModel {
   get taskClient(): LlmTaskSubmitClient | null {
     if (!this.connected) return null;
     return this.connection.settings ?? null;
+  }
+
+  /** Opens the ephemeral live content stream for an accepted task while connected. */
+  openTaskContent(taskId: string): TaskContentStream | null {
+    if (!this.connected) return null;
+    return this.connection.openTaskContent?.(taskId) ?? null;
   }
 
   get isConnected(): boolean {

@@ -110,6 +110,7 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
     <SessionWorkspace
       title={model.activeSessionTitle ?? 'New session'}
       messages={model.activeSessionMessages}
+      pendingMessage={model.activePendingMessage}
       actions={
         <IconButton
           ref={openers?.context}

@@ -15,6 +15,8 @@ import {
   SyncRpcError,
   encodeLlmRouteId,
   type LlmTaskSubmitClient,
+  type TaskContentState,
+  type TaskContentStream,
 } from '@ophinion/client/llm';
 import type { ShellMessage } from '@ophinion/ui';
 import {
@@ -25,6 +27,8 @@ import {
   WORKSPACE_ROUTE_REASON,
   WORKSPACE_TIMEOUT_REASON,
   WorkspaceSendError,
+  type WorkspaceTurnObserver,
+  type WorkspaceTurnUpdate,
 } from '../shell/workspace-source';
 import {
   CHAT_SESSION_NOT_STORED_REASON,
@@ -177,9 +181,95 @@ const flush = async (turns = 8): Promise<void> => {
   for (let index = 0; index < turns; index += 1) await Promise.resolve();
 };
 
+function contentState(overrides: Partial<TaskContentState> = {}): TaskContentState {
+  return {
+    attempt: 1,
+    segment: 1,
+    seq: 1,
+    text: '',
+    reasoning: '',
+    status: 'running',
+    truncated: false,
+    ...overrides,
+  };
+}
+
+function succeededTask(request: TaskSubmitRequest, id: string, text: string): TaskRecord {
+  return taskRecord(request, id, 'succeeded', {
+    result: {
+      text,
+      usage: {
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        costUsd: null,
+        costKnown: false,
+      },
+    },
+  });
+}
+
+class FakeTaskContentStream implements TaskContentStream {
+  readonly taskId: string;
+  closed = false;
+  subscribeThrows = false;
+  private readonly listeners = new Set<(state: TaskContentState) => void>();
+  private state: TaskContentState | null = null;
+
+  constructor(taskId: string) {
+    this.taskId = taskId;
+  }
+
+  getState(): TaskContentState | null {
+    return this.state;
+  }
+
+  subscribe(listener: (state: TaskContentState) => void): () => void {
+    if (this.subscribeThrows) throw new Error('stream unavailable');
+    this.listeners.add(listener);
+    if (this.state !== null) listener(this.state);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  emit(state: TaskContentState): void {
+    if (this.closed) return;
+    this.state = state;
+    for (const listener of Array.from(this.listeners)) {
+      if (!this.closed) listener(state);
+    }
+  }
+
+  completeWithTask(task: TaskRecord): TaskContentState {
+    const base = this.state;
+    const next: TaskContentState = {
+      attempt: base?.attempt ?? 0,
+      segment: base?.segment ?? 0,
+      seq: base?.seq ?? 0,
+      text: task.status === 'succeeded' ? (task.result?.text ?? '') : (base?.text ?? ''),
+      reasoning: base?.reasoning ?? '',
+      status: task.status,
+      truncated: base?.truncated ?? false,
+    };
+    this.state = next;
+    this.closed = true;
+    for (const listener of Array.from(this.listeners)) listener(next);
+    this.listeners.clear();
+    return next;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.listeners.clear();
+  }
+}
+
 class FakeRuntime implements ChatTaskRuntime {
   client: LlmTaskSubmitClient | null;
   readonly unauthorizedCalls = vi.fn();
+  readonly opened: string[] = [];
+  opener: ((taskId: string) => TaskContentStream | null) | null = null;
 
   constructor(client: LlmTaskSubmitClient | null) {
     this.client = client;
@@ -192,16 +282,25 @@ class FakeRuntime implements ChatTaskRuntime {
   reportChatUnauthorized(): void {
     this.unauthorizedCalls();
   }
+
+  openTaskContent(taskId: string): TaskContentStream | null {
+    this.opened.push(taskId);
+    return this.opener?.(taskId) ?? null;
+  }
 }
 
 function makeSource(
   client: FakeTaskClient | null,
-  options: { maxWallMs?: number } = {},
+  options: {
+    maxWallMs?: number;
+    openTaskContent?: (taskId: string) => TaskContentStream | null;
+  } = {},
 ): {
   readonly source: DaemonChatWorkspaceSource;
   readonly runtime: FakeRuntime;
 } {
   const runtime = new FakeRuntime(client);
+  if (options.openTaskContent !== undefined) runtime.opener = options.openTaskContent;
   const source = new DaemonChatWorkspaceSource(runtime, {
     pollBackoff: FAST_POLL,
     ...(options.maxWallMs !== undefined ? { maxWallMs: options.maxWallMs } : {}),
@@ -648,6 +747,251 @@ describe('DaemonChatWorkspaceSource', () => {
       ),
     ).rejects.toMatchObject({ kind: 'route', message: WORKSPACE_ROUTE_REASON });
     expect(client.submissions).toEqual([]);
+  });
+
+  test('streams live text and reasoning and completes with the authoritative reply', async () => {
+    const client = new FakeTaskClient();
+    const poll = deferred<{ task: TaskRecord }>();
+    client.taskScript = () => ({ response: poll.promise });
+    const stream = new FakeTaskContentStream('task-1');
+    const { source, runtime } = makeSource(client, {
+      openTaskContent: (taskId) => (taskId === 'task-1' ? stream : null),
+    });
+    const updates: WorkspaceTurnUpdate[] = [];
+    const completed: WorkspaceTurnUpdate[] = [];
+    const observer: WorkspaceTurnObserver = {
+      onUpdate: (update) => updates.push(update),
+      onComplete: (update) => completed.push(update),
+    };
+    const pending = source.sendMessage(
+      'session-1',
+      'Hello',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+      undefined,
+      [],
+      observer,
+    );
+    await flush();
+    expect(runtime.opened).toEqual(['task-1']);
+    stream.emit(contentState({ seq: 1, text: 'Hel' }));
+    stream.emit(contentState({ seq: 2, text: 'Hello', reasoning: 'Plan' }));
+    stream.emit(contentState({ seq: 2, text: 'Hello', reasoning: 'Plan' }));
+    expect(updates).toHaveLength(2);
+    expect(updates[1]).toMatchObject({
+      attempt: 1,
+      segment: 1,
+      seq: 2,
+      text: 'Hello',
+      reasoning: 'Plan',
+      truncated: false,
+    });
+    expect(completed).toEqual([]);
+
+    poll.resolve({
+      task: succeededTask(client.submissions[0] ?? emptyRequest(), 'task-1', 'Final reply'),
+    });
+    await expect(pending).resolves.toEqual({ text: 'Final reply' });
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({
+      text: 'Final reply',
+      reasoning: 'Plan',
+      seq: 2,
+    });
+    expect(stream.closed).toBe(true);
+    expect(runtime.opened).toEqual(['task-1']);
+  });
+
+  test('Stop cancels the task, reports the stopped partial and ignores late stream or terminal updates', async () => {
+    const client = new FakeTaskClient();
+    const poll = deferred<{ task: TaskRecord }>();
+    client.taskScript = () => ({ response: poll.promise });
+    const stream = new FakeTaskContentStream('task-1');
+    const { source } = makeSource(client, { openTaskContent: () => stream });
+    const updates: WorkspaceTurnUpdate[] = [];
+    const stopped: WorkspaceTurnUpdate[] = [];
+    const completed: WorkspaceTurnUpdate[] = [];
+    const observer: WorkspaceTurnObserver = {
+      onUpdate: (update) => updates.push(update),
+      onComplete: (update) => completed.push(update),
+      onStopped: (update) => stopped.push(update),
+    };
+    const controller = new AbortController();
+    const pending = source.sendMessage(
+      'session-1',
+      'Stop me',
+      { modelId: ROUTE_A },
+      controller.signal,
+      undefined,
+      [],
+      observer,
+    );
+    await flush();
+    stream.emit(contentState({ seq: 1, text: 'Partial', reasoning: 'Thought' }));
+    expect(updates).toHaveLength(1);
+    controller.abort();
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]).toMatchObject({ text: 'Partial', reasoning: 'Thought' });
+    expect(stream.closed).toBe(true);
+    stream.emit(contentState({ seq: 2, text: 'Late' }));
+    expect(updates).toHaveLength(1);
+    poll.resolve({
+      task: succeededTask(client.submissions[0] ?? emptyRequest(), 'task-1', 'Late result'),
+    });
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    await flush();
+    expect(client.cancelled).toContain('task-1');
+    expect(completed).toEqual([]);
+    expect(updates).toHaveLength(1);
+    expect(stopped).toHaveLength(1);
+  });
+
+  test('Stop before any content does not emit a stopped marker', async () => {
+    const client = new FakeTaskClient();
+    const poll = deferred<{ task: TaskRecord }>();
+    client.taskScript = () => ({ response: poll.promise });
+    const stream = new FakeTaskContentStream('task-1');
+    const { source } = makeSource(client, { openTaskContent: () => stream });
+    const stopped: WorkspaceTurnUpdate[] = [];
+    const observer: WorkspaceTurnObserver = {
+      onUpdate: () => {},
+      onStopped: (update) => stopped.push(update),
+    };
+    const controller = new AbortController();
+    const pending = source.sendMessage(
+      'session-1',
+      'Stop early',
+      { modelId: ROUTE_A },
+      controller.signal,
+      undefined,
+      [],
+      observer,
+    );
+    await flush();
+    stream.emit(contentState({ seq: 0, text: '', reasoning: '' }));
+    controller.abort();
+    expect(stopped).toEqual([]);
+    expect(stream.closed).toBe(true);
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    await flush();
+    expect(client.cancelled).toContain('task-1');
+  });
+
+  test('falls back to polled final-only replies when streaming is unavailable or fails', async () => {
+    const client = new FakeTaskClient();
+    const observerUpdates: WorkspaceTurnUpdate[] = [];
+    const observerComplete: WorkspaceTurnUpdate[] = [];
+    const observer: WorkspaceTurnObserver = {
+      onUpdate: (update) => observerUpdates.push(update),
+      onComplete: (update) => observerComplete.push(update),
+    };
+    const { source } = makeSource(client, { openTaskContent: () => null });
+    await expect(
+      source.sendMessage(
+        'session-1',
+        'Hello',
+        { modelId: ROUTE_A },
+        new AbortController().signal,
+        undefined,
+        [],
+        observer,
+      ),
+    ).resolves.toEqual({ text: 'Assistant reply' });
+    expect(observerUpdates).toEqual([]);
+    expect(observerComplete).toEqual([
+      {
+        attempt: 0,
+        segment: 0,
+        seq: 0,
+        text: 'Assistant reply',
+        reasoning: '',
+        truncated: false,
+      },
+    ]);
+
+    const brokenClient = new FakeTaskClient();
+    const brokenStream = new FakeTaskContentStream('task-1');
+    brokenStream.subscribeThrows = true;
+    const broken = makeSource(brokenClient, { openTaskContent: () => brokenStream });
+    const brokenUpdates: WorkspaceTurnUpdate[] = [];
+    await expect(
+      broken.source.sendMessage(
+        'session-1',
+        'Hello',
+        { modelId: ROUTE_A },
+        new AbortController().signal,
+        undefined,
+        [],
+        {
+          onUpdate: (update) => brokenUpdates.push(update),
+        },
+      ),
+    ).resolves.toEqual({ text: 'Assistant reply' });
+    expect(broken.runtime.opened).toEqual(['task-1']);
+    expect(brokenStream.closed).toBe(true);
+    expect(brokenUpdates).toEqual([]);
+  });
+
+  test('releases the stream on failure and keeps the safe failure mapping', async () => {
+    const client = new FakeTaskClient();
+    const poll = deferred<{ task: TaskRecord }>();
+    client.taskScript = () => ({ response: poll.promise });
+    const stream = new FakeTaskContentStream('task-1');
+    const { source } = makeSource(client, { openTaskContent: () => stream });
+    const updates: WorkspaceTurnUpdate[] = [];
+    const pending = source.sendMessage(
+      'session-1',
+      'Fail me',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+      undefined,
+      [],
+      {
+        onUpdate: (update) => updates.push(update),
+      },
+    );
+    await flush();
+    stream.emit(contentState({ seq: 1, text: 'partial' }));
+    poll.resolve({ task: taskRecord(client.submissions[0] ?? emptyRequest(), 'task-1', 'failed') });
+    await expect(pending).rejects.toMatchObject({
+      kind: 'provider',
+      message: WORKSPACE_PROVIDER_REASON,
+    });
+    expect(stream.closed).toBe(true);
+    expect(updates).toHaveLength(1);
+  });
+
+  test('dispose closes active streams and ignores late updates and results', async () => {
+    const client = new FakeTaskClient();
+    const poll = deferred<{ task: TaskRecord }>();
+    client.taskScript = () => ({ response: poll.promise });
+    const stream = new FakeTaskContentStream('task-1');
+    const { source } = makeSource(client, { openTaskContent: () => stream });
+    const updates: WorkspaceTurnUpdate[] = [];
+    const completed: WorkspaceTurnUpdate[] = [];
+    const pending = source.sendMessage(
+      'session-1',
+      'Dispose me',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+      undefined,
+      [],
+      {
+        onUpdate: (update) => updates.push(update),
+        onComplete: (update) => completed.push(update),
+      },
+    );
+    await flush();
+    stream.emit(contentState({ seq: 1, text: 'partial' }));
+    source.dispose();
+    expect(stream.closed).toBe(true);
+    stream.emit(contentState({ seq: 2, text: 'late' }));
+    poll.resolve({
+      task: succeededTask(client.submissions[0] ?? emptyRequest(), 'task-1', 'Late'),
+    });
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    expect(updates).toHaveLength(1);
+    expect(completed).toEqual([]);
   });
 
   test('does not store chat sessions on the source', async () => {

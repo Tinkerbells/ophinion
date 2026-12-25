@@ -14,8 +14,12 @@ import {
   SyncRpcError,
   decodeLlmRouteId,
   runLlmTask,
+  taskContentStateFromResult,
+  type LlmTaskOutcome,
   type LlmTaskPollBackoff,
   type LlmTaskSubmitClient,
+  type TaskContentState,
+  type TaskContentStream,
 } from '@ophinion/client/llm';
 import type {
   ComposerAttachment,
@@ -35,6 +39,8 @@ import {
   type WorkspaceReply,
   type WorkspaceSession,
   type WorkspaceSource,
+  type WorkspaceTurnObserver,
+  type WorkspaceTurnUpdate,
 } from '../shell/workspace-source';
 
 export const CHAT_TASK_PURPOSE = 'chat';
@@ -44,6 +50,8 @@ export const CHAT_SESSION_NOT_STORED_REASON = 'Chat sessions are kept in this wi
 export interface ChatTaskRuntime {
   readonly taskClient: LlmTaskSubmitClient | null;
   reportChatUnauthorized(): void;
+  /** Opens the ephemeral live content stream for an accepted task; null when unavailable. */
+  openTaskContent?(taskId: string): TaskContentStream | null;
 }
 
 export interface DaemonChatWorkspaceOptions {
@@ -55,6 +63,12 @@ export interface DaemonChatWorkspaceOptions {
 interface ActiveTurn {
   readonly token: number;
   readonly signal: AbortSignal;
+  binding: TaskContentStream | null;
+  unsubscribeContent: (() => void) | null;
+  lastUpdate: WorkspaceTurnUpdate | null;
+  stopped: boolean;
+  released: boolean;
+  stop(notifyObserver: boolean): void;
 }
 
 interface PendingAttempt {
@@ -84,6 +98,7 @@ function buildTaskMessages(history: readonly ShellMessage[], text: string): Task
   const prior = history.slice(-limit);
   const messages: TaskMessage[] = [];
   for (const message of prior) {
+    if (message.role === 'assistant' && message.status === 'stopped') continue;
     const content = clipMessage(message.text);
     if (content.trim().length === 0) continue;
     messages.push({ role: taskRole(message.role), content });
@@ -117,6 +132,56 @@ export function chatIdempotencyKey(
   const first = fnv1a(payload, 0x811c9dc5);
   const second = fnv1a(payload, 0x9e3779b9 ^ payload.length);
   return `chat-${first.toString(36)}-${second.toString(36)}-${payload.length.toString(36)}`;
+}
+
+function toTurnUpdate(state: TaskContentState): WorkspaceTurnUpdate {
+  return {
+    attempt: state.attempt,
+    segment: state.segment,
+    seq: state.seq,
+    text: state.text,
+    reasoning: state.reasoning,
+    truncated: state.truncated,
+  };
+}
+
+function taskContentStateFromTurnUpdate(
+  update: WorkspaceTurnUpdate | null,
+): TaskContentState | null {
+  if (update === null) return null;
+  return {
+    attempt: update.attempt,
+    segment: update.segment,
+    seq: update.seq,
+    text: update.text,
+    reasoning: update.reasoning,
+    status: 'running',
+    truncated: update.truncated,
+  };
+}
+
+function sameTurnUpdate(left: WorkspaceTurnUpdate, right: WorkspaceTurnUpdate): boolean {
+  return (
+    left.attempt === right.attempt &&
+    left.segment === right.segment &&
+    left.seq === right.seq &&
+    left.text === right.text &&
+    left.reasoning === right.reasoning &&
+    left.truncated === right.truncated
+  );
+}
+
+function hasVisibleContent(update: WorkspaceTurnUpdate | null): update is WorkspaceTurnUpdate {
+  return update !== null && (update.text.length > 0 || update.reasoning.length > 0);
+}
+
+function safeObserverCall(callback: (() => void) | undefined): void {
+  if (callback === undefined) return;
+  try {
+    callback();
+  } catch {
+    // Observer failures must not change task cancellation or failure mapping.
+  }
 }
 
 function shouldRetireIdempotencyKey(error: unknown): boolean {
@@ -176,6 +241,7 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
   /** Keeps the exact deadline for retries of an uncertain (transport-failed) submission. */
   private readonly pendingAttempts = new Map<string, PendingAttempt>();
   private turnCounter = 0;
+  private disposed = false;
 
   constructor(runtime: ChatTaskRuntime, options: DaemonChatWorkspaceOptions = {}) {
     this.runtime = runtime;
@@ -203,13 +269,17 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     signal: AbortSignal,
     _attachments?: readonly ComposerAttachment[],
     history: readonly ShellMessage[] = [],
+    observer?: WorkspaceTurnObserver,
   ): Promise<WorkspaceReply> {
     const existing = this.activeTurns.get(id);
     if (existing !== undefined && !existing.signal.aborted) {
       throw new WorkspaceSendError('busy', WORKSPACE_BUSY_REASON);
     }
-    if (existing !== undefined) this.activeTurns.delete(id);
-    if (signal.aborted) {
+    if (existing !== undefined) {
+      existing.stop(false);
+      this.activeTurns.delete(id);
+    }
+    if (this.disposed || signal.aborted) {
       throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON);
     }
     const client = this.runtime.taskClient;
@@ -237,7 +307,6 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
       budget: { maxWallMs: this.maxWallMs },
       deadlineAt,
     };
-    const turn: ActiveTurn = { token: ++this.turnCounter, signal };
     let finished = false;
     let retired = false;
     const retire = (): void => {
@@ -246,7 +315,21 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
       this.retiredKeys.set(attemptKey, (this.retiredKeys.get(attemptKey) ?? 0) + 1);
       this.pendingAttempts.delete(attemptKey);
     };
-    signal.addEventListener('abort', retire, { once: true });
+    const turn: ActiveTurn = {
+      token: ++this.turnCounter,
+      signal,
+      binding: null,
+      unsubscribeContent: null,
+      lastUpdate: null,
+      stopped: false,
+      released: false,
+      stop: (notifyObserver) => this.stopActiveTurn(turn, observer, notifyObserver),
+    };
+    const onAbort = (): void => {
+      retire();
+      turn.stop(true);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
     this.activeTurns.set(id, turn);
     try {
       const outcome = await runLlmTask(client, request, {
@@ -254,15 +337,19 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
         deadlineAt,
         now: this.now,
         ...(this.pollBackoff ? { backoff: this.pollBackoff } : {}),
+        onSubmitted: (submitted) => {
+          this.attachTurnStream(id, turn, submitted.taskId, observer);
+        },
       });
-      if (signal.aborted || this.activeTurns.get(id) !== turn) {
+      if (!this.isTurnActive(id, turn)) {
         retire();
         throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON);
       }
       this.pendingAttempts.delete(attemptKey);
+      this.completeTurnStream(turn, outcome, observer);
       return { text: outcome.result.text };
     } catch (error) {
-      if (signal.aborted || this.activeTurns.get(id) !== turn) {
+      if (!this.isTurnActive(id, turn)) {
         retire();
         throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON, { cause: error });
       }
@@ -270,8 +357,159 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
       throw mapChatFailure(error, this.runtime);
     } finally {
       finished = true;
-      signal.removeEventListener('abort', retire);
+      signal.removeEventListener('abort', onAbort);
+      this.releaseTurnStream(turn);
       if (this.activeTurns.get(id) === turn) this.activeTurns.delete(id);
+    }
+  }
+
+  /** Releases all live task-content streams and ignores late results after shell teardown. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const turns = Array.from(this.activeTurns.values());
+    this.activeTurns.clear();
+    for (const turn of turns) turn.stop(false);
+  }
+
+  private isTurnActive(id: string, turn: ActiveTurn): boolean {
+    return (
+      !this.disposed && !turn.signal.aborted && !turn.stopped && this.activeTurns.get(id) === turn
+    );
+  }
+
+  private releaseTurnStream(turn: ActiveTurn): void {
+    if (turn.released) return;
+    turn.released = true;
+    const unsubscribe = turn.unsubscribeContent;
+    turn.unsubscribeContent = null;
+    if (unsubscribe !== null) {
+      try {
+        unsubscribe();
+      } catch {
+        // The stream may already be torn down.
+      }
+    }
+    const binding = turn.binding;
+    turn.binding = null;
+    if (binding !== null) this.closeTurnBinding(binding);
+  }
+
+  private closeTurnBinding(binding: TaskContentStream): void {
+    try {
+      binding.close();
+    } catch {
+      // The binding may already be closed.
+    }
+  }
+
+  private stopActiveTurn(
+    turn: ActiveTurn,
+    observer: WorkspaceTurnObserver | undefined,
+    notifyObserver: boolean,
+  ): void {
+    if (turn.stopped) return;
+    turn.stopped = true;
+    const partial = hasVisibleContent(turn.lastUpdate) ? turn.lastUpdate : null;
+    this.releaseTurnStream(turn);
+    if (notifyObserver && partial !== null && observer?.onStopped) {
+      const stoppedObserver = observer.onStopped;
+      safeObserverCall(() => stoppedObserver(partial));
+    }
+  }
+
+  private receiveTurnContent(
+    id: string,
+    turn: ActiveTurn,
+    observer: WorkspaceTurnObserver | undefined,
+    state: TaskContentState,
+  ): void {
+    if (!this.isTurnActive(id, turn)) return;
+    const update = toTurnUpdate(state);
+    if (update.text.length === 0 && update.reasoning.length === 0 && turn.lastUpdate === null) {
+      return;
+    }
+    if (turn.lastUpdate !== null && sameTurnUpdate(turn.lastUpdate, update)) return;
+    turn.lastUpdate = update;
+    if (observer !== undefined) safeObserverCall(() => observer.onUpdate(update));
+  }
+
+  private attachTurnStream(
+    id: string,
+    turn: ActiveTurn,
+    taskId: string,
+    observer: WorkspaceTurnObserver | undefined,
+  ): void {
+    if (!this.isTurnActive(id, turn)) return;
+    const opener = this.runtime.openTaskContent;
+    if (opener === undefined) return;
+    let binding: TaskContentStream | null;
+    try {
+      binding = opener.call(this.runtime, taskId);
+    } catch {
+      binding = null;
+    }
+    if (binding === null) return;
+    if (!this.isTurnActive(id, turn)) {
+      this.closeTurnBinding(binding);
+      return;
+    }
+    turn.binding = binding;
+    let unsubscribe: () => void;
+    try {
+      unsubscribe = binding.subscribe((state) => {
+        this.receiveTurnContent(id, turn, observer, state);
+      });
+    } catch {
+      turn.binding = null;
+      this.closeTurnBinding(binding);
+      return;
+    }
+    if (!this.isTurnActive(id, turn)) {
+      try {
+        unsubscribe();
+      } catch {
+        // The stream may already be torn down.
+      }
+      this.releaseTurnStream(turn);
+      return;
+    }
+    turn.unsubscribeContent = unsubscribe;
+  }
+
+  private completeTurnStream(
+    turn: ActiveTurn,
+    outcome: LlmTaskOutcome,
+    observer: WorkspaceTurnObserver | undefined,
+  ): void {
+    let finalUpdate: WorkspaceTurnUpdate;
+    if (turn.binding !== null) {
+      const unsubscribe = turn.unsubscribeContent;
+      turn.unsubscribeContent = null;
+      if (unsubscribe !== null) {
+        try {
+          unsubscribe();
+        } catch {
+          // The stream may already be torn down.
+        }
+      }
+      const binding = turn.binding;
+      turn.binding = null;
+      try {
+        finalUpdate = toTurnUpdate(binding.completeWithTask(outcome.task));
+      } catch {
+        finalUpdate = toTurnUpdate(
+          taskContentStateFromResult(outcome.task, taskContentStateFromTurnUpdate(turn.lastUpdate)),
+        );
+        this.closeTurnBinding(binding);
+      }
+    } else {
+      finalUpdate = toTurnUpdate(taskContentStateFromResult(outcome.task));
+    }
+    turn.lastUpdate = finalUpdate;
+    if (observer?.onComplete) {
+      const completeObserver = observer.onComplete;
+      safeObserverCall(() => completeObserver(finalUpdate));
     }
   }
 

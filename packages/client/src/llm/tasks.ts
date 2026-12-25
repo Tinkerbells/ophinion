@@ -49,7 +49,10 @@ export interface LlmTaskWaitOptions {
   now?: () => number;
 }
 
-export type LlmTaskRunOptions = LlmTaskWaitOptions;
+export interface LlmTaskRunOptions extends LlmTaskWaitOptions {
+  /** Called once the daemon accepted the task, before waiting for its terminal result. */
+  readonly onSubmitted?: (response: TaskSubmitResponse) => void;
+}
 
 export interface LlmTaskOutcome {
   readonly task: TaskRecord;
@@ -520,6 +523,7 @@ export async function runLlmTask(
   if (submitOutcome.kind !== 'value') throw timedOutTaskError();
 
   const submitted = readSubmittedTask(submitOutcome.value);
+  options.onSubmitted?.(submitted);
   const task = await waitForLlmTask(client, submitted.taskId, waitOptions);
   if (task.result === null) {
     throw new LlmSettingsError({

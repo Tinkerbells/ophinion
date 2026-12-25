@@ -2,11 +2,18 @@ import type { ComposerAttachment } from './composer-attachments';
 
 export type ShellMessageRole = 'learner' | 'assistant' | 'system';
 
+/** Lifecycle of an assistant reply shown in the transcript. */
+export type ShellMessageStatus = 'streaming' | 'completed' | 'stopped';
+
 export interface ShellMessage {
   readonly id: string;
   readonly role: ShellMessageRole;
   readonly text: string;
   readonly attachments?: readonly ComposerAttachment[];
+  /** Displayable reasoning kept separate from answer text, copy and history. */
+  readonly reasoning?: string;
+  /** Assistant turn state; absent on settled final-only or loaded history messages. */
+  readonly status?: ShellMessageStatus;
 }
 
 export interface ShellSessionSummary {

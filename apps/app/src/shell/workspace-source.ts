@@ -1,11 +1,28 @@
 // New file (not derived from Paseo): workspace data seam for the app-local shell model.
 
+import type { TaskContentSnapshot } from '@ophinion/protocol/llm';
 import type {
   ComposerAttachment,
   ModelSelection,
   ShellMessage,
   ShellSessionSummary,
 } from '@ophinion/ui';
+
+/** Accumulated live assistant content for one active turn. */
+export type WorkspaceTurnUpdate = Pick<
+  TaskContentSnapshot,
+  'attempt' | 'segment' | 'seq' | 'text' | 'reasoning' | 'truncated'
+>;
+
+/** Optional observer for a streamed turn; completion still resolves through `WorkspaceReply`. */
+export interface WorkspaceTurnObserver {
+  /** Live accumulated content in arrival order. */
+  onUpdate(update: WorkspaceTurnUpdate): void;
+  /** Authoritative terminal reply before the send promise resolves. */
+  onComplete?(update: WorkspaceTurnUpdate): void;
+  /** Stop left already-shown partial content visible. */
+  onStopped?(update: WorkspaceTurnUpdate): void;
+}
 
 export interface WorkspaceSession {
   readonly id: string;
@@ -86,7 +103,8 @@ export interface WorkspaceSource {
   /**
    * Sends one learner turn. `history` is the session transcript before this turn. Returning a
    * `WorkspaceReply` appends the learner turn and the assistant reply to the transcript; sources
-   * that return nothing keep transcript ownership on the source side.
+   * that return nothing keep transcript ownership on the source side. When provided, `observer`
+   * receives live accumulated content and terminal/stop notifications.
    */
   sendMessage(
     id: string,
@@ -95,7 +113,10 @@ export interface WorkspaceSource {
     signal: AbortSignal,
     attachments?: readonly ComposerAttachment[],
     history?: readonly ShellMessage[],
+    observer?: WorkspaceTurnObserver,
   ): Promise<WorkspaceReply | void>;
+  /** Releases source-owned live resources when the shell model is disposed. */
+  dispose?(): void;
 }
 
 /** Stable public reason used while no daemon or sync source is connected. */

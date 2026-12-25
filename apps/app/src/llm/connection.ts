@@ -7,12 +7,14 @@ import {
   createProviderCatalogController,
   createProviderTypesCache,
   openLlmSyncStores,
+  openTaskContentStream,
   type AsyncKeyValueStorage,
   type LlmSettingsClient,
   type ManagedSyncPersistence,
   type ProviderCatalogController,
   type ProviderRefreshBackoff,
   type ProviderTypesCache,
+  type TaskContentStream,
 } from '@ophinion/client/llm';
 import {
   SyncedStoreRegistry,
@@ -77,6 +79,8 @@ export interface LlmConnectionHandle {
   readonly controller: ProviderCatalogController | null;
   readonly settings: LlmSettingsCommands | null;
   readonly isConnected: boolean;
+  /** Opens the ephemeral live content stream for one daemon task when connected. */
+  openTaskContent?(taskId: string): TaskContentStream | null;
   addChangeListener(listener: () => void): () => void;
   startShared(): void;
   connect(endpoint: string, token: string): void;
@@ -245,6 +249,18 @@ export class LlmConnection implements LlmConnectionHandle {
 
   get isConnected(): boolean {
     return this.currentStatus === 'ready' && this.session !== null && !this.session.disposed;
+  }
+
+  openTaskContent(taskId: string): TaskContentStream | null {
+    const session = this.session;
+    if (session === null || session.disposed || session.offline || !this.isConnected) {
+      return null;
+    }
+    try {
+      return openTaskContentStream(session.registry, taskId);
+    } catch {
+      return null;
+    }
   }
 
   addChangeListener(listener: () => void): () => void {

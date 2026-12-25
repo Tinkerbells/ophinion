@@ -21,6 +21,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  ActivityIndicator,
   ScrollView,
   Text as NativeText,
   useWindowDimensions,
@@ -32,6 +33,7 @@ import {
 import PanelLeft from 'lucide-react-native/icons/panel-left';
 
 import { useLayout } from '../../../environment';
+import { useReducedMotion } from '../../../motion';
 import { useTheme } from '../../../theme';
 import { metrics, shellMetrics, spacing, typography } from '../../../tokens';
 import { IconButton } from '../controls/button';
@@ -58,6 +60,8 @@ const ROLE_LABELS: Record<ShellMessageRole, string> = {
   assistant: 'Assistant',
   system: 'System',
 };
+
+const WORKING_LABEL = 'Assistant is replying';
 
 const DEFAULT_EMPTY_TITLE = 'Start a learning session';
 const DEFAULT_EMPTY_MESSAGE = 'Ask a question or explain what you want to learn.';
@@ -154,8 +158,9 @@ export function ShellTopBar({ title, sidebarOpen, onToggleSidebar, actions }: Sh
 
 interface TranscriptMessageProps {
   readonly message: ShellMessage;
+  readonly pending?: boolean;
   readonly onForkMessage?: (messageId: string) => void;
-  readonly onRowLayout: (id: string, event: LayoutChangeEvent) => void;
+  readonly onRowLayout?: (id: string, event: LayoutChangeEvent) => void;
 }
 
 interface MessageAttachmentsProps {
@@ -180,7 +185,12 @@ function MessageAttachments({ attachments }: MessageAttachmentsProps) {
   );
 }
 
-function TranscriptMessage({ message, onForkMessage, onRowLayout }: TranscriptMessageProps) {
+function TranscriptMessage({
+  message,
+  pending = false,
+  onForkMessage,
+  onRowLayout,
+}: TranscriptMessageProps) {
   const learner = message.role === 'learner';
   const label = ROLE_LABELS[message.role];
   const attachments = message.attachments ?? [];
@@ -195,7 +205,7 @@ function TranscriptMessage({ message, onForkMessage, onRowLayout }: TranscriptMe
       role="article"
       accessibilityLabel={accessibilityLabel}
       className={learner ? 'max-w-full items-end gap-1' : 'max-w-full items-start gap-1'}
-      onLayout={(event) => onRowLayout(message.id, event)}
+      onLayout={onRowLayout ? (event) => onRowLayout(message.id, event) : undefined}
     >
       {learner ? (
         <View className="max-w-full break-words rounded-xl bg-messageUser p-4">
@@ -212,7 +222,33 @@ function TranscriptMessage({ message, onForkMessage, onRowLayout }: TranscriptMe
           </Text>
         </View>
       )}
-      <MessageActions message={message} onForkMessage={onForkMessage} />
+      {pending ? null : <MessageActions message={message} onForkMessage={onForkMessage} />}
+    </View>
+  );
+}
+
+function WorkingIndicator() {
+  const colors = useTheme();
+  const reduced = useReducedMotion();
+  return (
+    <View
+      accessible
+      role="status"
+      aria-label={WORKING_LABEL}
+      aria-busy
+      aria-live="polite"
+      className="max-w-full flex-row items-center gap-2"
+    >
+      <View accessible={false} aria-hidden className="h-5 w-5 items-center justify-center">
+        {reduced ? (
+          <View className="h-2 w-2 rounded-full bg-foregroundMuted" />
+        ) : (
+          <ActivityIndicator size="small" color={colors.foregroundMuted} />
+        )}
+      </View>
+      <Text variant="caption" muted>
+        {WORKING_LABEL}
+      </Text>
     </View>
   );
 }
@@ -220,6 +256,8 @@ function TranscriptMessage({ message, onForkMessage, onRowLayout }: TranscriptMe
 export interface SessionWorkspaceProps {
   title: string;
   messages: readonly ShellMessage[];
+  /** Learner turn shown while its reply is still being generated. */
+  pendingMessage?: ShellMessage | null;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   actions?: ReactNode;
@@ -246,6 +284,7 @@ export interface SessionWorkspaceProps {
 export function SessionWorkspace({
   title,
   messages,
+  pendingMessage = null,
   sidebarOpen,
   onToggleSidebar,
   actions,
@@ -288,7 +327,7 @@ export function SessionWorkspace({
   const suppressFrameRef = useRef<number | null>(null);
   const reconcileFrameRef = useRef<number | null>(null);
   const previousMessagesRef = useRef(messages);
-  const empty = messages.length === 0;
+  const empty = messages.length === 0 && pendingMessage === null && !busy;
 
   function refreshRows(): readonly TranscriptRow[] {
     const columnTop = columnTopRef.current;
@@ -439,14 +478,20 @@ export function SessionWorkspace({
           {empty ? (
             <EmptyState title={emptyTitle} message={emptyMessage} />
           ) : (
-            messages.map((message) => (
-              <TranscriptMessage
-                key={message.id}
-                message={message}
-                onForkMessage={onForkMessage}
-                onRowLayout={handleRowLayout}
-              />
-            ))
+            <>
+              {messages.map((message) => (
+                <TranscriptMessage
+                  key={message.id}
+                  message={message}
+                  onForkMessage={onForkMessage}
+                  onRowLayout={handleRowLayout}
+                />
+              ))}
+              {pendingMessage === null ? null : (
+                <TranscriptMessage key={pendingMessage.id} message={pendingMessage} pending />
+              )}
+              {busy ? <WorkingIndicator /> : null}
+            </>
           )}
         </View>
       </ScrollView>

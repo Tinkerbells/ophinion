@@ -19,6 +19,8 @@ import {
   type WorkspaceReply,
   type WorkspaceSession,
   type WorkspaceSource,
+  type WorkspaceTurnObserver,
+  type WorkspaceTurnUpdate,
 } from './workspace-source.js';
 
 // The UI barrel pulls React Native surfaces; pure shell helpers are enough here.
@@ -37,6 +39,53 @@ interface Submission {
   readonly signal: AbortSignal;
   readonly attachments?: readonly ComposerAttachment[];
   readonly history?: readonly ShellMessage[];
+  readonly observer?: WorkspaceTurnObserver;
+}
+
+interface ManualFrames {
+  readonly schedule: (callback: () => void) => () => void;
+  flushAll(): void;
+  readonly pending: number;
+  readonly cancelled: number;
+}
+
+function manualFrames(): ManualFrames {
+  let nextId = 1;
+  let cancelled = 0;
+  const frames = new Map<number, () => void>();
+  return {
+    schedule: (callback) => {
+      const id = nextId++;
+      frames.set(id, callback);
+      return () => {
+        if (frames.delete(id)) cancelled += 1;
+      };
+    },
+    flushAll: () => {
+      for (const [id, callback] of Array.from(frames.entries())) {
+        if (!frames.delete(id)) continue;
+        callback();
+      }
+    },
+    get pending() {
+      return frames.size;
+    },
+    get cancelled() {
+      return cancelled;
+    },
+  };
+}
+
+function turnUpdate(overrides: Partial<WorkspaceTurnUpdate> = {}): WorkspaceTurnUpdate {
+  return {
+    attempt: 1,
+    segment: 1,
+    seq: 1,
+    text: '',
+    reasoning: '',
+    truncated: false,
+    ...overrides,
+  };
 }
 
 class ReplySource implements WorkspaceSource {
@@ -64,6 +113,7 @@ class ReplySource implements WorkspaceSource {
     signal: AbortSignal,
     attachments?: readonly ComposerAttachment[],
     history?: readonly ShellMessage[],
+    observer?: WorkspaceTurnObserver,
   ): Promise<WorkspaceReply | void> {
     this.sent.push({
       id,
@@ -72,6 +122,7 @@ class ReplySource implements WorkspaceSource {
       signal,
       ...(attachments !== undefined ? { attachments } : {}),
       ...(history !== undefined ? { history } : {}),
+      ...(observer !== undefined ? { observer } : {}),
     });
     if (this.fail !== null) return Promise.reject(this.fail);
     if (!this.hold) {
@@ -128,6 +179,127 @@ describe('ShellModel chat turns', () => {
     ]);
     expect(shell.draftFor(session)).toBe('');
     expect(shell.activeSendError).toBeNull();
+    expect(shell.activeBusy).toBe(false);
+  });
+
+  test('shows the pending learner turn while replying and reuses it when the reply arrives', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const shell = new ShellModel(source);
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Explain spacing');
+    shell.setAttachments(session, [ATTACHMENT]);
+
+    const sending = shell.send();
+    const pending = shell.activePendingMessage;
+
+    expect(shell.activeBusy).toBe(true);
+    expect(shell.messagesFor(session)).toEqual([]);
+    expect(pending).toMatchObject({
+      role: 'learner',
+      text: 'Explain spacing',
+      attachments: [ATTACHMENT],
+    });
+    expect(shell.pendingMessageFor(session)).toBe(pending);
+
+    source.resolveNext('Reply');
+    await sending;
+
+    expect(shell.activePendingMessage).toBeNull();
+    expect(shell.activeBusy).toBe(false);
+    expect(shell.messagesFor(session).map((message) => [message.role, message.text])).toEqual([
+      ['learner', 'Explain spacing'],
+      ['assistant', 'Reply'],
+    ]);
+    expect(shell.messagesFor(session)[0]).toEqual(pending);
+  });
+
+  test('scopes the pending learner turn to its session while another session is active', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const shell = new ShellModel(source);
+    shell.updateModelCatalog([MODEL_A]);
+    const first = shell.newSession();
+    shell.setDraft(first, 'First question');
+    const sending = shell.send();
+    const pending = shell.activePendingMessage;
+
+    const second = shell.newSession();
+    expect(shell.activePendingMessage).toBeNull();
+    expect(shell.pendingMessageFor(first)).toBe(pending);
+
+    await shell.selectSession(first);
+    expect(shell.activePendingMessage).toBe(pending);
+    source.resolveNext('First reply');
+    await sending;
+
+    expect(shell.activePendingMessage).toBeNull();
+    expect(shell.messagesFor(first).map((message) => message.text)).toEqual([
+      'First question',
+      'First reply',
+    ]);
+    expect(shell.messagesFor(second)).toEqual([]);
+  });
+
+  test('clears the pending learner turn on stop, failure and dispose', async () => {
+    const stopSource = new ReplySource();
+    stopSource.hold = true;
+    const stopped = new ShellModel(stopSource);
+    stopped.updateModelCatalog([MODEL_A]);
+    const stopSession = stopped.newSession();
+    stopped.setDraft(stopSession, 'Stop me');
+    const stopping = stopped.send();
+    expect(stopped.activePendingMessage?.text).toBe('Stop me');
+    stopped.stop(stopSession);
+    expect(stopped.activePendingMessage).toBeNull();
+    stopSource.resolveNext('Late reply');
+    await stopping;
+    expect(stopped.messagesFor(stopSession)).toEqual([]);
+    expect(stopped.activeBusy).toBe(false);
+
+    const failSource = new ReplySource();
+    failSource.hold = true;
+    const failed = new ShellModel(failSource);
+    failed.updateModelCatalog([MODEL_A]);
+    const failSession = failed.newSession();
+    failed.setDraft(failSession, 'Fail me');
+    const failing = failed.send();
+    expect(failed.activePendingMessage?.text).toBe('Fail me');
+    failSource.rejectNext(new WorkspaceSendError('provider', WORKSPACE_PROVIDER_REASON));
+    await failing;
+    expect(failed.activePendingMessage).toBeNull();
+    expect(failed.draftFor(failSession)).toBe('Fail me');
+    expect(failed.messagesFor(failSession)).toEqual([]);
+    expect(failed.activeBusy).toBe(false);
+
+    const disposeSource = new ReplySource();
+    disposeSource.hold = true;
+    const disposed = new ShellModel(disposeSource);
+    disposed.updateModelCatalog([MODEL_A]);
+    const disposeSession = disposed.newSession();
+    disposed.setDraft(disposeSession, 'Dispose me');
+    const disposing = disposed.send();
+    expect(disposed.activePendingMessage?.text).toBe('Dispose me');
+    disposed.dispose();
+    expect(disposed.activePendingMessage).toBeNull();
+    disposeSource.resolveNext('Late reply');
+    await disposing;
+    expect(disposed.messagesFor(disposeSession)).toEqual([]);
+    expect(disposed.activeBusy).toBe(false);
+  });
+
+  test('clears the pending learner turn when a source completes without a reply', async () => {
+    const source = new ReplySource();
+    source.reply = null;
+    const shell = new ShellModel(source);
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'No reply');
+    await shell.send();
+
+    expect(shell.activePendingMessage).toBeNull();
+    expect(shell.messagesFor(session)).toEqual([]);
     expect(shell.activeBusy).toBe(false);
   });
 
@@ -336,6 +508,360 @@ describe('ShellModel chat turns', () => {
     expect(messages[0]?.role).toBe('learner');
     expect(messages[0]?.attachments).toEqual([ATTACHMENT]);
     expect(shell.attachmentsFor(session)).toEqual([]);
+  });
+
+  test('streams first content before completion, batches frames and replaces text on success', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Explain spacing');
+
+    const sending = shell.send();
+    const observer = source.sent[0]?.observer;
+    expect(observer).toBeDefined();
+    observer?.onUpdate(turnUpdate({ seq: 1, text: 'Hel' }));
+    expect(frames.pending).toBe(1);
+    expect(shell.activeStreamingMessage).toBeNull();
+    expect(shell.activeBusy).toBe(true);
+    frames.flushAll();
+    const first = shell.activeStreamingMessage;
+    expect(first).toMatchObject({ role: 'assistant', text: 'Hel', status: 'streaming' });
+    expect(first?.reasoning).toBeUndefined();
+    expect(shell.activePendingMessage?.text).toBe('Explain spacing');
+
+    observer?.onUpdate(turnUpdate({ seq: 2, text: 'Hello', reasoning: 'Plan' }));
+    observer?.onUpdate(turnUpdate({ seq: 3, text: 'Hello!', reasoning: 'Plan more' }));
+    expect(frames.pending).toBe(1);
+    frames.flushAll();
+    const second = shell.activeStreamingMessage;
+    expect(second?.id).toBe(first?.id);
+    expect(second).toMatchObject({
+      text: 'Hello!',
+      reasoning: 'Plan more',
+      status: 'streaming',
+    });
+    expect(shell.isReasoningExpanded(second?.id ?? '')).toBe(true);
+
+    observer?.onComplete?.(turnUpdate({ seq: 4, text: 'Authoritative', reasoning: 'Plan final' }));
+    source.resolveNext('Authoritative');
+    await sending;
+
+    expect(shell.activeStreamingMessage).toBeNull();
+    expect(shell.activePendingMessage).toBeNull();
+    expect(shell.activeBusy).toBe(false);
+    const messages = shell.messagesFor(session);
+    expect(messages.map((message) => message.role)).toEqual(['learner', 'assistant']);
+    expect(messages[1]).toMatchObject({
+      id: first?.id,
+      text: 'Authoritative',
+      reasoning: 'Plan final',
+      status: 'completed',
+    });
+    expect(messages[1]?.text).not.toContain('Plan');
+  });
+
+  test('ignores duplicate, late and out-of-order updates and resets on a new segment', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Ordering');
+
+    const sending = shell.send();
+    const observer = source.sent[0]?.observer;
+    observer?.onUpdate(turnUpdate({ seq: 2, text: 'B' }));
+    frames.flushAll();
+    const messageId = shell.activeStreamingMessage?.id;
+    expect(shell.activeStreamingMessage?.text).toBe('B');
+
+    observer?.onUpdate(turnUpdate({ seq: 2, text: 'duplicate' }));
+    observer?.onUpdate(turnUpdate({ seq: 1, text: 'late' }));
+    expect(frames.pending).toBe(0);
+    expect(shell.activeStreamingMessage?.text).toBe('B');
+
+    observer?.onUpdate(turnUpdate({ attempt: 1, segment: 2, seq: 3, text: 'Second' }));
+    frames.flushAll();
+    expect(shell.activeStreamingMessage).toMatchObject({
+      id: messageId,
+      text: 'Second',
+      status: 'streaming',
+    });
+    expect(shell.activeStreamingMessage?.reasoning).toBeUndefined();
+
+    observer?.onUpdate(turnUpdate({ attempt: 1, segment: 1, seq: 4, text: 'old segment' }));
+    observer?.onUpdate(turnUpdate({ attempt: 0, segment: 0, seq: 9, text: 'old attempt' }));
+    expect(frames.pending).toBe(0);
+
+    source.resolveNext('Final');
+    await sending;
+    expect(shell.messagesFor(session)[1]).toMatchObject({
+      id: messageId,
+      text: 'Final',
+      status: 'completed',
+    });
+
+    observer?.onUpdate(turnUpdate({ seq: 10, text: 'after completion' }));
+    frames.flushAll();
+    expect(shell.messagesFor(session)[1]?.text).toBe('Final');
+    expect(shell.activeStreamingMessage).toBeNull();
+  });
+
+  test('keeps streaming assistant turns scoped to their session', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const first = shell.newSession();
+    shell.setDraft(first, 'First session');
+    const sending = shell.send();
+    const observer = source.sent[0]?.observer;
+    observer?.onUpdate(turnUpdate({ seq: 1, text: 'Partial' }));
+    frames.flushAll();
+    expect(shell.activeStreamingMessage?.text).toBe('Partial');
+
+    const second = shell.newSession();
+    expect(shell.activeStreamingMessage).toBeNull();
+    expect(shell.streamingMessageFor(second)).toBeNull();
+    expect(shell.streamingMessageFor(first)?.text).toBe('Partial');
+
+    await shell.selectSession(first);
+    expect(shell.activeStreamingMessage?.text).toBe('Partial');
+    const third = shell.newSession();
+    observer?.onUpdate(turnUpdate({ seq: 2, text: 'Partial more' }));
+    frames.flushAll();
+    expect(shell.streamingMessageFor(third)).toBeNull();
+    expect(shell.streamingMessageFor(first)?.text).toBe('Partial more');
+
+    source.resolveNext('Final');
+    await sending;
+    expect(shell.messagesFor(first).map((message) => message.text)).toEqual([
+      'First session',
+      'Final',
+    ]);
+    expect(shell.messagesFor(second)).toEqual([]);
+    expect(shell.messagesFor(third)).toEqual([]);
+  });
+
+  test('Stop keeps the shown partial marked stopped and excludes it from later history', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Stop me');
+    const sending = shell.send();
+    const observer = source.sent[0]?.observer;
+    observer?.onUpdate(turnUpdate({ seq: 1, text: 'Partial', reasoning: 'Why' }));
+    frames.flushAll();
+    expect(shell.activeStreamingMessage).toMatchObject({
+      text: 'Partial',
+      reasoning: 'Why',
+      status: 'streaming',
+    });
+
+    shell.setDraft(session, 'Next draft');
+    shell.stop(session);
+    expect(shell.activeStreamingMessage).toBeNull();
+    expect(shell.activeBusy).toBe(false);
+    expect(shell.draftFor(session)).toBe('Next draft');
+    const stoppedMessages = shell.messagesFor(session);
+    expect(stoppedMessages.map((message) => [message.role, message.text, message.status])).toEqual([
+      ['learner', 'Stop me', undefined],
+      ['assistant', 'Partial', 'stopped'],
+    ]);
+    expect(stoppedMessages[1]?.reasoning).toBe('Why');
+
+    observer?.onUpdate(turnUpdate({ seq: 2, text: 'Late' }));
+    frames.flushAll();
+    expect(shell.messagesFor(session)).toEqual(stoppedMessages);
+    source.resolveNext('Late reply');
+    await sending;
+    expect(shell.messagesFor(session)).toEqual(stoppedMessages);
+
+    shell.setDraft(session, 'Next question');
+    source.reply = 'Completed answer';
+    source.hold = false;
+    await shell.send();
+    expect(source.sent).toHaveLength(2);
+    expect(source.sent[1]?.history).toEqual([
+      { id: stoppedMessages[0]?.id, role: 'learner', text: 'Stop me' },
+    ]);
+    expect(shell.messagesFor(session).map((message) => [message.role, message.text])).toEqual([
+      ['learner', 'Stop me'],
+      ['assistant', 'Partial'],
+      ['learner', 'Next question'],
+      ['assistant', 'Completed answer'],
+    ]);
+  });
+
+  test('Stop before any content appends no assistant reply and ignores late updates', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Stop early');
+    const sending = shell.send();
+    const observer = source.sent[0]?.observer;
+    shell.stop(session);
+    observer?.onUpdate(turnUpdate({ seq: 1, text: 'Late' }));
+    frames.flushAll();
+    expect(shell.messagesFor(session)).toEqual([]);
+    expect(shell.activeStreamingMessage).toBeNull();
+    source.resolveNext('Late reply');
+    await sending;
+    expect(shell.messagesFor(session)).toEqual([]);
+    expect(shell.activeSendError).toBeNull();
+    expect(shell.draftFor(session)).toBe('');
+  });
+
+  test('stopping a retained retry after partial content settles the turn without offering retry', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Original question');
+    const first = shell.send();
+    shell.setDraft(session, 'Next draft');
+    source.rejectNext(new WorkspaceSendError('provider', WORKSPACE_PROVIDER_REASON));
+    await first;
+    expect(shell.retryTargetFor(session)).toBe('previous');
+    expect(shell.draftFor(session)).toBe('Next draft');
+
+    const retrying = shell.retry(session);
+    const observer = source.sent[1]?.observer;
+    observer?.onUpdate(turnUpdate({ seq: 1, text: 'Retry partial', reasoning: 'Retry thought' }));
+    frames.flushAll();
+    shell.stop(session);
+    source.resolveNext('Late retry reply');
+    await retrying;
+
+    expect(shell.activeStreamingMessage).toBeNull();
+    expect(shell.activeBusy).toBe(false);
+    expect(shell.retryTargetFor(session)).toBeNull();
+    expect(shell.activeSendError).toBeNull();
+    expect(shell.draftFor(session)).toBe('Next draft');
+    const stopped = shell.messagesFor(session);
+    expect(stopped.map((message) => [message.role, message.text, message.status])).toEqual([
+      ['learner', 'Original question', undefined],
+      ['assistant', 'Retry partial', 'stopped'],
+    ]);
+    expect(stopped.filter((message) => message.role === 'learner')).toHaveLength(1);
+
+    source.hold = false;
+    source.reply = 'Fresh answer';
+    shell.setDraft(session, 'Fresh question');
+    await shell.send();
+    expect(shell.messagesFor(session).map((message) => [message.role, message.text])).toEqual([
+      ['learner', 'Original question'],
+      ['assistant', 'Retry partial'],
+      ['learner', 'Fresh question'],
+      ['assistant', 'Fresh answer'],
+    ]);
+    expect(source.sent[2]?.history).toEqual([
+      { id: stopped[0]?.id, role: 'learner', text: 'Original question' },
+    ]);
+    expect(
+      shell.messagesFor(session).filter((message) => message.text === 'Original question'),
+    ).toHaveLength(1);
+  });
+
+  test('failure removes the streaming partial, restores the draft and retries cleanly', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Fail me');
+    const failing = shell.send();
+    const observer = source.sent[0]?.observer;
+    observer?.onUpdate(turnUpdate({ seq: 1, text: 'Partial', reasoning: 'Why' }));
+    frames.flushAll();
+    expect(shell.activeStreamingMessage).not.toBeNull();
+
+    source.rejectNext(new WorkspaceSendError('provider', WORKSPACE_PROVIDER_REASON));
+    await failing;
+    expect(shell.activeStreamingMessage).toBeNull();
+    expect(shell.messagesFor(session)).toEqual([]);
+    expect(shell.activeSendError).toBe(WORKSPACE_PROVIDER_REASON);
+    expect(shell.draftFor(session)).toBe('Fail me');
+
+    observer?.onUpdate(turnUpdate({ seq: 2, text: 'Late' }));
+    frames.flushAll();
+    expect(shell.activeStreamingMessage).toBeNull();
+
+    source.reply = 'Recovered';
+    source.hold = false;
+    await shell.retry(session);
+    expect(shell.messagesFor(session).map((message) => [message.role, message.text])).toEqual([
+      ['learner', 'Fail me'],
+      ['assistant', 'Recovered'],
+    ]);
+  });
+
+  test('retains completed reasoning separately, strips it from history and tracks expansion', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'First');
+    const sending = shell.send();
+    const observer = source.sent[0]?.observer;
+    observer?.onUpdate(turnUpdate({ seq: 1, text: '', reasoning: 'Thought' }));
+    frames.flushAll();
+    const messageId = shell.activeStreamingMessage?.id ?? '';
+    expect(messageId.length).toBeGreaterThan(0);
+    expect(shell.isReasoningExpanded(messageId)).toBe(true);
+    shell.toggleReasoningExpanded(messageId);
+    expect(shell.isReasoningExpanded(messageId)).toBe(false);
+    shell.toggleReasoningExpanded(messageId);
+    expect(shell.isReasoningExpanded(messageId)).toBe(true);
+
+    source.resolveNext('Answer');
+    await sending;
+    const assistant = shell.messagesFor(session)[1];
+    expect(assistant).toMatchObject({
+      id: messageId,
+      text: 'Answer',
+      reasoning: 'Thought',
+      status: 'completed',
+    });
+    expect(shell.isReasoningExpanded(messageId)).toBe(true);
+
+    shell.setDraft(session, 'Second');
+    source.reply = 'Second answer';
+    const secondSending = shell.send();
+    const secondObserver = source.sent[1]?.observer;
+    secondObserver?.onUpdate(turnUpdate({ seq: 1, text: 'Working' }));
+    frames.flushAll();
+    const secondId = shell.activeStreamingMessage?.id ?? '';
+    expect(shell.isReasoningExpanded(secondId)).toBe(true);
+    source.resolveNext('Second answer');
+    await secondSending;
+    expect(shell.isReasoningExpanded(secondId)).toBe(false);
+
+    shell.setDraft(session, 'Third');
+    source.reply = 'Third answer';
+    source.hold = false;
+    await shell.send();
+    const history = source.sent[2]?.history ?? [];
+    expect(history.some((message) => 'reasoning' in message)).toBe(false);
+    expect(
+      history.filter((message) => message.role === 'assistant').map((message) => message.text),
+    ).toEqual(['Answer', 'Second answer']);
   });
 
   test('preserves transcripts and drafts across session switches without persistence', async () => {

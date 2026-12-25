@@ -79,6 +79,8 @@ export interface SyncStore<TState> {
 export interface SyncStoreOptions {
   /** Entries per page for streams that page. The host chooses when omitted. */
   pageSize?: number;
+  /** Keeps this live partition out of persistence and the partition cache. */
+  transient?: boolean;
 }
 
 export interface SyncStreamStoreOptions<TSnapshot, TDelta, TLive, TState> extends SyncStoreOptions {

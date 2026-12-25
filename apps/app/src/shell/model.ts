@@ -31,6 +31,8 @@ import {
   workspaceSendReason,
   type WorkspaceReply,
   type WorkspaceSource,
+  type WorkspaceTurnObserver,
+  type WorkspaceTurnUpdate,
 } from './workspace-source';
 
 export type SessionsStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -61,15 +63,39 @@ interface SubmissionPayload {
   readonly selection?: ModelSelection;
 }
 
+interface TurnPosition {
+  readonly attempt: number;
+  readonly segment: number;
+  readonly seq: number;
+}
+
+interface StreamingTurn {
+  messageId: string | null;
+  position: TurnPosition | null;
+  text: string;
+  reasoning: string;
+  truncated: boolean;
+  hasContent: boolean;
+  pendingUpdate: WorkspaceTurnUpdate | null;
+  cancelFrame: (() => void) | null;
+  stopped: boolean;
+  finished: boolean;
+}
+
 interface PendingSend extends SubmissionPayload {
   readonly controller: AbortController;
   readonly revision: number;
   readonly retryingRetained: boolean;
   readonly selection: ModelSelection;
+  readonly learnerMessage: ShellMessage;
+  readonly stream: StreamingTurn;
 }
 
 interface SessionEntry {
   readonly messages: readonly ShellMessage[];
+  readonly pendingMessage: ShellMessage | null;
+  /** In-progress assistant reply shown after the pending learner turn. */
+  readonly streamingMessage: ShellMessage | null;
   readonly status: SessionLoadStatus;
   readonly error: string | null;
   readonly sendError: string | null;
@@ -79,13 +105,21 @@ interface SessionEntry {
   readonly busy: boolean;
 }
 
+export interface ShellModelOptions {
+  /** Schedules one batched streaming commit; defaults to rAF with a timer fallback. */
+  readonly scheduleFrame?: (callback: () => void) => () => void;
+}
+
 const NEW_SESSION_TITLE = 'New session';
 const BRANCH_TITLE_PREFIX = 'Branch of ';
+const STREAM_FRAME_FALLBACK_MS = 16;
 const EMPTY_MESSAGES: readonly ShellMessage[] = [];
 const EMPTY_SELECTION: ModelSelection = {};
 const EMPTY_ATTACHMENTS: readonly ComposerAttachment[] = [];
 const EMPTY_ENTRY: SessionEntry = {
   messages: EMPTY_MESSAGES,
+  pendingMessage: null,
+  streamingMessage: null,
   status: 'idle',
   error: null,
   sendError: null,
@@ -94,6 +128,37 @@ const EMPTY_ENTRY: SessionEntry = {
   contextUsedTokens: null,
   busy: false,
 };
+
+function defaultScheduleFrame(callback: () => void): () => void {
+  if (
+    typeof globalThis.requestAnimationFrame === 'function' &&
+    typeof globalThis.cancelAnimationFrame === 'function'
+  ) {
+    const handle = globalThis.requestAnimationFrame(() => callback());
+    return () => globalThis.cancelAnimationFrame(handle);
+  }
+  const handle = setTimeout(callback, STREAM_FRAME_FALLBACK_MS);
+  return () => clearTimeout(handle);
+}
+
+function createStreamingTurn(): StreamingTurn {
+  return {
+    messageId: null,
+    position: null,
+    text: '',
+    reasoning: '',
+    truncated: false,
+    hasContent: false,
+    pendingUpdate: null,
+    cancelFrame: null,
+    stopped: false,
+    finished: false,
+  };
+}
+
+function compareTurnPosition(left: TurnPosition, right: TurnPosition): number {
+  return left.attempt - right.attempt || left.segment - right.segment || left.seq - right.seq;
+}
 
 /**
  * Single app-local shell state. History comes only from the injected `WorkspaceSource`;
@@ -125,6 +190,8 @@ export class ShellModel {
   desktopStatus: DesktopShellStatus = DESKTOP_UNAVAILABLE_STATUS;
 
   private readonly source: WorkspaceSource;
+  private readonly scheduleFrame: (callback: () => void) => () => void;
+  private readonly reasoningExpansion = observable.map<string, boolean>();
   private readonly localSessionIds = new Set<string>();
   private readonly sendControllers = new Map<string, AbortController>();
   private readonly pendingSends = new Map<string, PendingSend>();
@@ -136,8 +203,12 @@ export class ShellModel {
   private disposed = false;
   private modelCatalogFromLlm = true;
 
-  constructor(source: WorkspaceSource = new UnavailableWorkspaceSource()) {
+  constructor(
+    source: WorkspaceSource = new UnavailableWorkspaceSource(),
+    options: ShellModelOptions = {},
+  ) {
     this.source = source;
+    this.scheduleFrame = options.scheduleFrame ?? defaultScheduleFrame;
     makeObservable(this, {
       sidebarOpen: observableRef,
       search: observableRef,
@@ -157,6 +228,8 @@ export class ShellModel {
       activeAttachments: computed,
       activeSessionTitle: computed,
       activeSessionMessages: computed,
+      activePendingMessage: computed,
+      activeStreamingMessage: computed,
       activeSessionStatus: computed,
       activeSessionError: computed,
       activeSendError: computed,
@@ -200,6 +273,8 @@ export class ShellModel {
       requestContext: actionBound,
       closeContext: actionBound,
       requestModelSelection: actionBound,
+      setReasoningExpanded: actionBound,
+      toggleReasoningExpanded: actionBound,
       dispose: actionBound,
       useExternalModelCatalog: actionBound,
     });
@@ -242,6 +317,16 @@ export class ShellModel {
   get activeSessionMessages(): readonly ShellMessage[] {
     const id = this.activeSessionId;
     return id === null ? EMPTY_MESSAGES : (this.sessionData.get(id)?.messages ?? EMPTY_MESSAGES);
+  }
+
+  get activePendingMessage(): ShellMessage | null {
+    const id = this.activeSessionId;
+    return id === null ? null : (this.sessionData.get(id)?.pendingMessage ?? null);
+  }
+
+  get activeStreamingMessage(): ShellMessage | null {
+    const id = this.activeSessionId;
+    return id === null ? null : (this.sessionData.get(id)?.streamingMessage ?? null);
   }
 
   get activeSessionStatus(): SessionLoadStatus {
@@ -485,6 +570,29 @@ export class ShellModel {
     return this.entryFor(sessionId).messages;
   }
 
+  pendingMessageFor(sessionId: string): ShellMessage | null {
+    return this.entryFor(sessionId).pendingMessage;
+  }
+
+  streamingMessageFor(sessionId: string): ShellMessage | null {
+    return this.entryFor(sessionId).streamingMessage;
+  }
+
+  /** Reasoning disclosure state keyed by message id; default expanded while streaming. */
+  isReasoningExpanded(messageId: string): boolean {
+    const explicit = this.reasoningExpansion.get(messageId);
+    if (explicit !== undefined) return explicit;
+    return this.findMessage(messageId)?.status === 'streaming';
+  }
+
+  setReasoningExpanded(messageId: string, expanded: boolean): void {
+    this.reasoningExpansion.set(messageId, expanded);
+  }
+
+  toggleReasoningExpanded(messageId: string): void {
+    this.setReasoningExpanded(messageId, !this.isReasoningExpanded(messageId));
+  }
+
   contextUsedTokensFor(sessionId: string): number | undefined {
     return this.entryFor(sessionId).contextUsedTokens ?? undefined;
   }
@@ -555,21 +663,41 @@ export class ShellModel {
     const pending = this.pendingSends.get(id);
     this.sendControllers.delete(id);
     this.pendingSends.delete(id);
+    const stoppedMessages = pending === undefined ? null : this.stopPendingTurn(id, pending);
     runInAction(() => {
       if (pending?.retryingRetained) {
-        const entry = this.entryFor(id);
+        if (stoppedMessages !== null) {
+          this.patchSession(id, {
+            busy: false,
+            pendingMessage: null,
+            streamingMessage: null,
+            messages: stoppedMessages,
+            sendError: null,
+            failedSubmission: null,
+            restoredFailure: false,
+          });
+        } else {
+          const entry = this.entryFor(id);
+          this.patchSession(id, {
+            busy: false,
+            pendingMessage: null,
+            streamingMessage: null,
+            sendError: SHELL_SEND_ERROR,
+            failedSubmission: entry.failedSubmission ?? {
+              text: pending.text,
+              attachments: pending.attachments,
+              selection: pending.selection,
+            },
+            restoredFailure: false,
+          });
+        }
+      } else {
         this.patchSession(id, {
           busy: false,
-          sendError: SHELL_SEND_ERROR,
-          failedSubmission: entry.failedSubmission ?? {
-            text: pending.text,
-            attachments: pending.attachments,
-            selection: pending.selection,
-          },
-          restoredFailure: false,
+          pendingMessage: null,
+          streamingMessage: null,
+          ...(stoppedMessages !== null ? { messages: stoppedMessages } : {}),
         });
-      } else {
-        this.patchSession(id, { busy: false });
       }
     });
     controller.abort();
@@ -632,22 +760,33 @@ export class ShellModel {
     if (this.disposed) return;
     this.disposed = true;
     const owned = this.ownedAttachments();
+    for (const pending of this.pendingSends.values()) {
+      this.finishTurnStream(pending.stream, true);
+    }
     for (const [id, controller] of this.sendControllers) {
-      this.patchSession(id, { busy: false });
+      this.patchSession(id, { busy: false, streamingMessage: null });
       controller.abort();
     }
     this.sendControllers.clear();
     this.pendingSends.clear();
     this.acceptedAttachments.clear();
     this.sessionAttachments.clear();
+    this.reasoningExpansion.clear();
     this.homeAttachments = EMPTY_ATTACHMENTS;
     for (const id of this.sessionData.keys()) {
       this.patchSession(id, {
         busy: false,
+        pendingMessage: null,
+        streamingMessage: null,
         sendError: null,
         failedSubmission: null,
         restoredFailure: false,
       });
+    }
+    try {
+      this.source.dispose?.();
+    } catch {
+      // Source teardown must not block attachment release.
     }
     const released = new Set<string>();
     for (const attachment of owned) {
@@ -693,9 +832,12 @@ export class ShellModel {
 
   private recordSendFailure(id: string, pending: PendingSend, error: unknown): void {
     const reason = workspaceSendReason(error, SHELL_SEND_ERROR);
+    this.finishTurnStream(pending.stream, true);
     runInAction(() => {
       if (pending.retryingRetained) {
         this.patchSession(id, {
+          pendingMessage: null,
+          streamingMessage: null,
           sendError: reason,
           failedSubmission: {
             text: pending.text,
@@ -711,6 +853,8 @@ export class ShellModel {
         this.setAttachmentsValue(id, pending.attachments);
         this.bumpDraftRevision(id);
         this.patchSession(id, {
+          pendingMessage: null,
+          streamingMessage: null,
           sendError: reason,
           failedSubmission: null,
           restoredFailure: true,
@@ -718,6 +862,8 @@ export class ShellModel {
         return;
       }
       this.patchSession(id, {
+        pendingMessage: null,
+        streamingMessage: null,
         sendError: reason,
         failedSubmission: {
           text: pending.text,
@@ -869,19 +1015,30 @@ export class ShellModel {
       this.patchSession(id, { sendError: null, restoredFailure: false });
     }
     const controller = new AbortController();
+    const attachments = [...payload.attachments];
+    const learnerMessage: ShellMessage = {
+      id: this.nextMessageId(this.entryFor(id).messages),
+      role: 'learner',
+      text: payload.text,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    };
     const pending: PendingSend = {
       text: payload.text,
-      attachments: [...payload.attachments],
+      attachments,
       selection,
       controller,
       revision,
       retryingRetained: mode === 'retained',
+      learnerMessage,
+      stream: createStreamingTurn(),
     };
     this.sendControllers.set(id, controller);
     this.pendingSends.set(id, pending);
     if (mode === 'consume') this.releaseUnowned(previousAttachments);
     this.patchSession(id, {
       busy: true,
+      pendingMessage: learnerMessage,
+      streamingMessage: null,
       sendError: null,
       ...(mode === 'consume' ? { failedSubmission: null, restoredFailure: false } : {}),
     });
@@ -929,8 +1086,9 @@ export class ShellModel {
     const reasoningLevel = level && levels?.includes(level) ? level : levels?.[0];
     const selection: ModelSelection =
       reasoningLevel !== undefined ? { modelId: model.id, reasoningLevel } : { modelId: model.id };
-    const history = this.entryFor(id).messages;
+    const history = this.historyForSend(id);
     const pending = this.startPendingSend(id, payload, mode, selection);
+    const observer = this.turnObserverFor(id, pending);
     let outcome: 'success' | 'failure' | null = null;
     try {
       const reply: WorkspaceReply | void = await this.source.sendMessage(
@@ -940,34 +1098,38 @@ export class ShellModel {
         pending.controller.signal,
         pending.attachments.length > 0 ? pending.attachments : undefined,
         history,
+        observer,
       );
       if (!this.isCurrentSend(id, pending.controller)) return;
       outcome = 'success';
+      this.finishTurnStream(pending.stream);
       runInAction(() => {
         const patch: {
           messages?: readonly ShellMessage[];
+          pendingMessage: null;
+          streamingMessage: null;
           sendError: string | null;
           failedSubmission: SubmissionPayload | null;
           restoredFailure: boolean;
         } = {
+          pendingMessage: null,
+          streamingMessage: null,
           sendError: null,
           failedSubmission: null,
           restoredFailure: false,
         };
         if (reply !== undefined) {
           const messages = this.entryFor(id).messages;
-          const learnerId = this.nextMessageId(messages);
-          const learnerMessage: ShellMessage = {
-            id: learnerId,
-            role: 'learner',
-            text: pending.text,
-            ...(pending.attachments.length > 0 ? { attachments: pending.attachments } : {}),
-          };
-          const withLearner = [...messages, learnerMessage];
+          const withLearner = [...messages, pending.learnerMessage];
+          const stream = pending.stream;
+          const streamed =
+            stream.hasContent || stream.messageId !== null || stream.reasoning.length > 0;
           const assistantMessage: ShellMessage = {
-            id: this.nextMessageId(withLearner),
+            id: stream.messageId ?? this.nextMessageId(withLearner),
             role: 'assistant',
             text: reply.text,
+            ...(stream.reasoning.length > 0 ? { reasoning: stream.reasoning } : {}),
+            ...(streamed ? { status: 'completed' as const } : {}),
           };
           patch.messages = [...withLearner, assistantMessage];
         }
@@ -980,5 +1142,143 @@ export class ShellModel {
     } finally {
       this.finishPendingSend(id, pending, outcome === 'success');
     }
+  }
+
+  private turnObserverFor(id: string, pending: PendingSend): WorkspaceTurnObserver {
+    return {
+      onUpdate: (update) => {
+        if (!this.isCurrentSend(id, pending.controller)) return;
+        if (pending.stream.finished || pending.stream.stopped) return;
+        this.acceptTurnUpdate(id, pending, update);
+      },
+      onComplete: (update) => {
+        if (!this.isCurrentSend(id, pending.controller)) return;
+        if (pending.stream.finished || pending.stream.stopped) return;
+        this.absorbTurnCompletion(pending.stream, update);
+      },
+      onStopped: () => {
+        if (!this.isCurrentSend(id, pending.controller)) return;
+        this.finishTurnStream(pending.stream, true);
+      },
+    };
+  }
+
+  private acceptTurnUpdate(id: string, pending: PendingSend, update: WorkspaceTurnUpdate): void {
+    const stream = pending.stream;
+    const position: TurnPosition = {
+      attempt: update.attempt,
+      segment: update.segment,
+      seq: update.seq,
+    };
+    if (stream.position !== null && compareTurnPosition(position, stream.position) <= 0) return;
+    stream.position = position;
+    stream.text = update.text;
+    stream.reasoning = update.reasoning;
+    stream.truncated = update.truncated;
+    stream.hasContent = update.text.length > 0 || update.reasoning.length > 0;
+    if (stream.hasContent && stream.messageId === null) {
+      stream.messageId = this.nextMessageId(this.entryFor(id).messages);
+    }
+    if (!stream.hasContent && stream.messageId === null) return;
+    stream.pendingUpdate = update;
+    this.scheduleTurnFlush(id, pending);
+  }
+
+  private absorbTurnCompletion(stream: StreamingTurn, update: WorkspaceTurnUpdate): void {
+    this.cancelTurnFrame(stream);
+    stream.pendingUpdate = null;
+    stream.text = update.text;
+    stream.reasoning = update.reasoning;
+    stream.truncated = update.truncated;
+    stream.hasContent = update.text.length > 0 || update.reasoning.length > 0;
+  }
+
+  private scheduleTurnFlush(id: string, pending: PendingSend): void {
+    const stream = pending.stream;
+    if (stream.cancelFrame !== null) return;
+    stream.cancelFrame = this.scheduleFrame(() => {
+      stream.cancelFrame = null;
+      if (!this.isCurrentSend(id, pending.controller)) return;
+      if (stream.finished || stream.stopped) return;
+      this.flushTurnUpdate(id, pending);
+    });
+  }
+
+  private flushTurnUpdate(id: string, pending: PendingSend): void {
+    const stream = pending.stream;
+    const update = stream.pendingUpdate;
+    stream.pendingUpdate = null;
+    if (update === null || this.disposed) return;
+    runInAction(() => {
+      if (!this.isCurrentSend(id, pending.controller)) return;
+      if (stream.finished || stream.stopped) return;
+      if (update.text.length === 0 && update.reasoning.length === 0) {
+        this.patchSession(id, { streamingMessage: null });
+        return;
+      }
+      const messageId = stream.messageId ?? this.nextMessageId(this.entryFor(id).messages);
+      stream.messageId = messageId;
+      const message: ShellMessage = {
+        id: messageId,
+        role: 'assistant',
+        text: update.text,
+        ...(update.reasoning.length > 0 ? { reasoning: update.reasoning } : {}),
+        status: 'streaming',
+      };
+      this.patchSession(id, { streamingMessage: message });
+    });
+  }
+
+  private cancelTurnFrame(stream: StreamingTurn): void {
+    const cancel = stream.cancelFrame;
+    stream.cancelFrame = null;
+    if (cancel !== null) cancel();
+  }
+
+  private finishTurnStream(stream: StreamingTurn, stopped = false): void {
+    this.cancelTurnFrame(stream);
+    stream.pendingUpdate = null;
+    stream.finished = true;
+    stream.stopped = stopped;
+  }
+
+  private stopPendingTurn(id: string, pending: PendingSend): readonly ShellMessage[] | null {
+    const stream = pending.stream;
+    const hasContent = stream.hasContent || stream.text.length > 0 || stream.reasoning.length > 0;
+    this.finishTurnStream(stream, true);
+    if (!hasContent) return null;
+    const entry = this.entryFor(id);
+    const withLearner = [...entry.messages, pending.learnerMessage];
+    const partial: ShellMessage = {
+      id: stream.messageId ?? this.nextMessageId(withLearner),
+      role: 'assistant',
+      text: stream.text,
+      ...(stream.reasoning.length > 0 ? { reasoning: stream.reasoning } : {}),
+      status: 'stopped',
+    };
+    return [...withLearner, partial];
+  }
+
+  private historyForSend(id: string): readonly ShellMessage[] {
+    const history: ShellMessage[] = [];
+    for (const message of this.entryFor(id).messages) {
+      if (message.role === 'assistant' && message.status === 'stopped') continue;
+      history.push({
+        id: message.id,
+        role: message.role,
+        text: message.text,
+        ...(message.attachments ? { attachments: message.attachments } : {}),
+      });
+    }
+    return history;
+  }
+
+  private findMessage(messageId: string): ShellMessage | undefined {
+    for (const entry of this.sessionData.values()) {
+      if (entry.streamingMessage?.id === messageId) return entry.streamingMessage;
+      const found = entry.messages.find((message) => message.id === messageId);
+      if (found !== undefined) return found;
+    }
+    return undefined;
   }
 }

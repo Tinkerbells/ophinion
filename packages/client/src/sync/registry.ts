@@ -68,6 +68,12 @@ const LOADING_SNAPSHOT: SyncSnapshot<never> = Object.freeze({
   rejected: new Map<string, SyncErrorEnvelope>(),
 });
 
+const TRANSIENT_PERSISTENCE: SyncPersistence = {
+  load: () => null,
+  save: () => {},
+  delete: () => {},
+};
+
 /**
  * Keeps synced resources current over one daemon connection: one host subscription per partition,
  * cursor catch-up after reconnects and gaps, backoff after failures and a cache between uses.
@@ -246,6 +252,7 @@ export class SyncedStoreRegistry {
     const key = partitionKeyOf(resource, args);
     const reducer = options.reducer ?? this.collectionReducer(resource);
     const pageSize = options.pageSize;
+    const transient = options.transient === true;
     const store: SyncStore<TState> & {
       clearRejection(key: string): void;
       readonly partitionKey: string;
@@ -257,7 +264,8 @@ export class SyncedStoreRegistry {
         else this.overlays.clearRejection(key, rejectedKey);
       },
       getSnapshot: () => this.snapshotOf(key) as SyncSnapshot<TState>,
-      subscribe: (listener) => this.subscribe(key, resource, args, reducer, pageSize, listener),
+      subscribe: (listener) =>
+        this.subscribe(key, resource, args, reducer, pageSize, listener, transient),
       retry: () => {
         const entry = this.entries.get(key);
         if (entry) entry.retry();
@@ -269,8 +277,8 @@ export class SyncedStoreRegistry {
       read: (requestOptions) => {
         const entry = this.entries.get(key);
         if (entry) return entry.read(requestOptions) as Promise<TState | null>;
-        const transient = this.createPartition(key, resource, args, reducer, pageSize);
-        return transient.read(requestOptions) as Promise<TState | null>;
+        const reader = this.createPartition(key, resource, args, reducer, pageSize, transient);
+        return reader.read(requestOptions) as Promise<TState | null>;
       },
       optimistic: (overlay) => this.overlays.add(key, overlay as SyncOptimisticOverlay<unknown>),
     };
@@ -294,6 +302,7 @@ export class SyncedStoreRegistry {
     reducer: AnySyncReducer,
     pageSize: number | undefined,
     listener: () => void,
+    transient: boolean,
   ): () => void {
     let entry = this.entries.get(key);
     if (entry && entry.reducer !== reducer) {
@@ -301,7 +310,7 @@ export class SyncedStoreRegistry {
     }
     const created = !entry;
     if (!entry) {
-      entry = this.createPartition(key, resource, args, reducer, pageSize);
+      entry = this.createPartition(key, resource, args, reducer, pageSize, transient);
       this.entries.set(key, entry);
     }
     const subscribed = entry;
@@ -321,6 +330,7 @@ export class SyncedStoreRegistry {
     args: unknown,
     reducer: AnySyncReducer,
     pageSize: number | undefined,
+    transient = false,
   ): SyncPartition<unknown> {
     return new SyncPartition({
       key,
@@ -329,7 +339,7 @@ export class SyncedStoreRegistry {
       reducer,
       ...(pageSize !== undefined ? { pageSize } : {}),
       host: this.host,
-      persistence: this.persistence,
+      persistence: transient ? TRANSIENT_PERSISTENCE : this.persistence,
       retryPolicy: new RetryPolicy(this.backoff),
       overlays: this.overlays,
       ...(this.onError ? { onError: this.onError } : {}),

@@ -629,6 +629,19 @@ export {
   type LlmTaskSubmitClient,
   type LlmTaskWaitOptions,
 } from './tasks.js';
+export {
+  createTaskContentReducer,
+  openTaskContentStream,
+  parseTaskContentDelta,
+  parseTaskContentSnapshot,
+  taskContentReducer,
+  taskContentStateFromResult,
+  type TaskContentReducer,
+  type TaskContentReducerOptions,
+  type TaskContentResult,
+  type TaskContentState,
+  type TaskContentStream,
+} from './task-content.js';
 export type { AsyncKeyValueStorage, ManagedSyncPersistence } from '../sync/index.js';
 export type {
   CallerGrants,
@@ -651,6 +664,10 @@ export type {
   ProviderTypesResult,
   Route,
   RoutingConfig,
+  TaskContentDelta,
+  TaskContentKind,
+  TaskContentSnapshot,
+  TaskContentSyncArgs,
   TaskRecord,
   TaskRequest,
   TaskRoute,
