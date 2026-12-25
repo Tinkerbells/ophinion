@@ -1,0 +1,30 @@
+{
+  "name": "@ophinion/desktop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Ophinion desktop host (Electron wrapper)",
+  "homepage": "https://github.com/Tinkerbells/ophinion",
+  "author": "Ophinion contributors",
+  "desktopName": "Ophinion.desktop",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "pnpm run build:main && pnpm run build:preload",
+    "build:main": "node esbuild.config.mjs",
+    "build:preload": "tsc -p tsconfig.preload.json",
+    "dev": "node scripts/dev.mjs",
+    "package": "electron-builder --config electron-builder.yml --publish never",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@electron/asar": "3.4.1",
+    "@ophinion/client": "workspace:*",
+    "@ophinion/protocol": "workspace:*",
+    "@ophinion/ui": "workspace:*",
+    "@types/ws": "8.18.2",
+    "electron": "44.12.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3",
+    "ws": "8.23.4"
+  }
+}

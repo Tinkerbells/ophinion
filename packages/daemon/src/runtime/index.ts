@@ -13,6 +13,33 @@ export {
   type RuntimeServerOptions,
 } from './server.js';
 export {
+  cleanupUnixEndpoint,
+  isNamedPipePath,
+  prepareUnixEndpoint,
+  resolveRuntimeEndpoint,
+  runtimeEndpointWebSocketUrl,
+  shortUnixSocketDirectory,
+  unixSocketPathTooLong,
+  type ResolveRuntimeEndpointOptions,
+  type RuntimeEndpoint,
+  type RuntimeEndpointKind,
+} from './endpoint.js';
+export {
+  DaemonInstanceError,
+  acquireInstanceLock,
+  createInstanceIdentity,
+  instanceLockPath,
+  instanceRecordPath,
+  parseRuntimeInstanceRecord,
+  publishInstanceRecord,
+  releaseInstanceLock,
+  removeInstanceRecord,
+  runtimeDirectory,
+  type RuntimeInstanceIdentity,
+  type RuntimeInstanceRecord,
+  type RuntimeInstanceRecordInput,
+} from './instance.js';
+export {
   RuntimeDispatcher,
   createRuntimeDispatcher,
   extractRequestId,

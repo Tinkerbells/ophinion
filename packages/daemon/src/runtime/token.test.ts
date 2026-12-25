@@ -58,6 +58,18 @@ describe('runtime token file', () => {
     });
   });
 
+  test('ignores synthesized POSIX mode bits on Windows platforms', async () => {
+    const dataDir = await tempDir();
+    const token = await loadOrCreateRuntimeToken(dataDir);
+    await chmod(join(dataDir, 'runtime'), 0o755);
+    await chmod(join(dataDir, 'runtime', 'token'), 0o644);
+    await expect(loadOrCreateRuntimeToken(dataDir, { platform: 'win32' })).resolves.toBe(token);
+    await expect(loadOrCreateRuntimeToken(dataDir, { platform: 'linux' })).rejects.toMatchObject({
+      name: RuntimeTokenError.name,
+      code: 'insecure_token_file',
+    });
+  });
+
   test('rejects a symlinked token file', async () => {
     const dataDir = await tempDir();
     const runtimeDir = join(dataDir, 'runtime');

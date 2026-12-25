@@ -11,6 +11,13 @@ import { RuntimeHelloSchema } from '@ophinion/protocol/runtime/schemas';
 import { createSyncErrorEnvelope } from '@ophinion/protocol/sync/errors';
 import { SyncDomainError, toInternalErrorEnvelope } from '../sync/index.js';
 import { RuntimeConnection } from './connection.js';
+import {
+  cleanupUnixEndpoint,
+  prepareUnixEndpoint,
+  runtimeEndpointWebSocketUrl,
+  secureUnixSocket,
+  type RuntimeEndpoint,
+} from './endpoint.js';
 import { extractRequestId, sendRuntimeError, type RuntimeDispatcher } from './routes.js';
 import type { RuntimeTokenAuthenticator } from './token.js';
 
@@ -28,12 +35,18 @@ export interface RuntimeAddress {
   readonly host: string;
   readonly port: number;
   readonly url: string;
+  /** Bound local IPC endpoint when the IPC listener is enabled. */
+  readonly endpoint?: RuntimeEndpoint;
 }
 
 export interface RuntimeServerOptions {
   authenticator: RuntimeTokenAuthenticator;
   dispatcher: RuntimeDispatcher;
   serverVersion: string;
+  /** Resolved local IPC endpoint; when present the same protocol is served over it. */
+  endpoint?: RuntimeEndpoint;
+  /** Enables the loopback TCP listener. Defaults to true when no endpoint is configured. */
+  tcp?: boolean;
   host?: string;
   port?: number;
   allowedOrigins?: readonly string[];
@@ -129,6 +142,8 @@ export class RuntimeServer {
   private readonly authenticator: RuntimeTokenAuthenticator;
   private readonly dispatcher: RuntimeDispatcher;
   private readonly serverVersion: string;
+  private readonly endpoint: RuntimeEndpoint | undefined;
+  private readonly tcpEnabled: boolean;
   private readonly host: string;
   private readonly port: number;
   private readonly allowedOrigins: readonly string[] | undefined;
@@ -141,11 +156,13 @@ export class RuntimeServer {
   private readonly onError: (error: unknown, context: string) => void;
   private readonly onConnectionClosed:
     ((connection: RuntimeConnection) => void | Promise<void>) | undefined;
-  private readonly httpServer: HttpServer;
   private readonly wss: WebSocketServer;
   private readonly connections = new Map<WebSocket, RuntimeConnection>();
   private readonly inFlight = new Set<Promise<void>>();
   private readonly pendingCleanups = new Set<Promise<void>>();
+  private tcpServer: HttpServer | undefined;
+  private ipcServer: HttpServer | undefined;
+  private boundEndpoint: RuntimeEndpoint | undefined;
   private started = false;
   private closed = false;
   private currentAddress: RuntimeAddress | undefined;
@@ -166,6 +183,22 @@ export class RuntimeServer {
     this.authenticator = options.authenticator;
     this.dispatcher = options.dispatcher;
     this.serverVersion = options.serverVersion;
+    if (options.endpoint !== undefined) {
+      if (
+        (options.endpoint.kind !== 'unix' && options.endpoint.kind !== 'pipe') ||
+        typeof options.endpoint.path !== 'string' ||
+        options.endpoint.path.length === 0
+      ) {
+        throw new RangeError('RuntimeServer endpoint requires a valid kind and path');
+      }
+      this.endpoint = { kind: options.endpoint.kind, path: options.endpoint.path };
+    } else {
+      this.endpoint = undefined;
+    }
+    this.tcpEnabled = options.tcp ?? this.endpoint === undefined;
+    if (!this.tcpEnabled && this.endpoint === undefined) {
+      throw new TypeError('RuntimeServer requires at least one listener');
+    }
     this.host = options.host ?? DEFAULT_HOST;
     if (this.host.trim().length === 0) throw new RangeError('RuntimeServer host must not be empty');
     this.port = options.port ?? 0;
@@ -214,15 +247,6 @@ export class RuntimeServer {
       options.onError ??
       ((error) => console.error('[ophinion/daemon] runtime server error', error));
     this.onConnectionClosed = options.onConnectionClosed;
-    this.httpServer = createServer((_request, response) => {
-      response.statusCode = 404;
-      response.end();
-    });
-    this.httpServer.on('upgrade', this.handleUpgrade);
-    this.httpServer.on('clientError', (error, socket) => {
-      this.report('clientError', error);
-      socket.destroy();
-    });
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: hardLimit,
@@ -240,6 +264,81 @@ export class RuntimeServer {
     return this.currentAddress;
   }
 
+  private createListenerServer(): HttpServer {
+    const server = createServer((_request, response) => {
+      response.statusCode = 404;
+      response.end();
+    });
+    server.on('upgrade', this.handleUpgrade);
+    server.on('clientError', (error, socket) => {
+      this.report('clientError', error);
+      socket.destroy();
+    });
+    return server;
+  }
+
+  private listenTcp(server: HttpServer): Promise<void> {
+    return new Promise<void>((resolveListen, rejectListen) => {
+      const onError = (error: Error): void => {
+        server.off('listening', onListening);
+        rejectListen(error);
+      };
+      const onListening = (): void => {
+        server.off('error', onError);
+        resolveListen();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(this.port, this.host);
+    });
+  }
+
+  private listenEndpoint(server: HttpServer, endpoint: RuntimeEndpoint): Promise<string> {
+    return new Promise<string>((resolveListen, rejectListen) => {
+      const onError = (error: Error): void => {
+        server.off('listening', onListening);
+        rejectListen(error);
+      };
+      const onListening = (): void => {
+        server.off('error', onError);
+        const bound = server.address();
+        resolveListen(typeof bound === 'string' && bound.length > 0 ? bound : endpoint.path);
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(endpoint.path);
+    });
+  }
+
+  private closeListener(server: HttpServer): Promise<void> {
+    if (!server.listening) return Promise.resolve();
+    return new Promise<void>((resolveClose) => {
+      server.close(() => resolveClose());
+      server.closeAllConnections?.();
+    });
+  }
+
+  private buildAddress(): RuntimeAddress {
+    const tcpBound = this.tcpServer?.address();
+    if (this.tcpEnabled && tcpBound !== null && typeof tcpBound === 'object') {
+      return {
+        host: tcpBound.address,
+        port: tcpBound.port,
+        url: `ws://${bracketHost(tcpBound.address)}:${tcpBound.port}`,
+        ...(this.boundEndpoint !== undefined ? { endpoint: this.boundEndpoint } : {}),
+      };
+    }
+    if (this.boundEndpoint !== undefined) {
+      return {
+        host: '127.0.0.1',
+        port: 0,
+        url: runtimeEndpointWebSocketUrl(this.boundEndpoint),
+        endpoint: this.boundEndpoint,
+      };
+    }
+    throw new Error('Runtime server did not expose a listening address');
+  }
+
   start(): Promise<RuntimeAddress> {
     if (this.stopPromise || this.closed) {
       return Promise.reject(
@@ -248,48 +347,63 @@ export class RuntimeServer {
     }
     if (this.startPromise) return this.startPromise;
     if (this.started && this.currentAddress) return Promise.resolve(this.currentAddress);
-    let resolveStart!: (address: RuntimeAddress) => void;
-    let rejectStart!: (reason: unknown) => void;
-    const promise = new Promise<RuntimeAddress>((resolve, reject) => {
-      resolveStart = resolve;
-      rejectStart = reject;
-    });
-    this.startPromise = promise;
-    const onError = (error: Error): void => {
-      this.httpServer.off('listening', onListening);
+    this.startPromise = this.doStart().catch((error: unknown) => {
       this.startPromise = undefined;
-      rejectStart(error);
-    };
-    const onListening = (): void => {
-      this.httpServer.off('error', onError);
-      if (this.closed) {
-        this.httpServer.close();
-        this.startPromise = undefined;
-        rejectStart(
-          new SyncDomainError({ code: 'unavailable', message: 'Runtime server is shut down' }),
-        );
-        return;
+      throw error;
+    });
+    return this.startPromise;
+  }
+
+  private async doStart(): Promise<RuntimeAddress> {
+    if (this.closed) {
+      throw new SyncDomainError({ code: 'unavailable', message: 'Runtime server is shut down' });
+    }
+    const servers: HttpServer[] = [];
+    let endpointBound = false;
+    try {
+      if (this.endpoint !== undefined) {
+        if (this.endpoint.kind === 'unix') await prepareUnixEndpoint(this.endpoint);
+        const server = this.createListenerServer();
+        this.ipcServer = server;
+        servers.push(server);
+        const boundPath = await this.listenEndpoint(server, this.endpoint);
+        endpointBound = true;
+        this.boundEndpoint = { kind: this.endpoint.kind, path: boundPath };
+        if (this.endpoint.kind === 'unix') await secureUnixSocket(boundPath);
+        if (this.closed) {
+          throw new SyncDomainError({
+            code: 'unavailable',
+            message: 'Runtime server is shut down',
+          });
+        }
       }
-      const bound = this.httpServer.address();
-      if (bound === null || typeof bound === 'string') {
-        this.startPromise = undefined;
-        rejectStart(new Error('Runtime server did not expose a TCP address'));
-        return;
+      if (this.tcpEnabled) {
+        const server = this.createListenerServer();
+        this.tcpServer = server;
+        servers.push(server);
+        await this.listenTcp(server);
+        if (this.closed) {
+          throw new SyncDomainError({
+            code: 'unavailable',
+            message: 'Runtime server is shut down',
+          });
+        }
       }
-      const address: RuntimeAddress = {
-        host: bound.address,
-        port: bound.port,
-        url: `ws://${bracketHost(bound.address)}:${bound.port}`,
-      };
+      const address = this.buildAddress();
       this.started = true;
       this.currentAddress = address;
       this.startHeartbeat();
-      resolveStart(address);
-    };
-    this.httpServer.once('error', onError);
-    this.httpServer.once('listening', onListening);
-    this.httpServer.listen(this.port, this.host);
-    return promise;
+      return address;
+    } catch (error) {
+      await Promise.all(servers.map((server) => this.closeListener(server).catch(() => undefined)));
+      if (endpointBound && this.boundEndpoint?.kind === 'unix') {
+        await cleanupUnixEndpoint(this.boundEndpoint).catch(() => undefined);
+      }
+      this.boundEndpoint = undefined;
+      this.ipcServer = undefined;
+      this.tcpServer = undefined;
+      throw error;
+    }
   }
 
   stop(): Promise<void> {
@@ -579,17 +693,12 @@ export class RuntimeServer {
 
   private async doStop(): Promise<void> {
     this.stopHeartbeat();
-    this.httpServer.off('upgrade', this.handleUpgrade);
-    let resolveListener!: () => void;
-    const listenerClosed = new Promise<void>((resolve) => {
-      resolveListener = resolve;
-    });
-    if (this.started || this.httpServer.listening) {
-      this.httpServer.close(() => resolveListener());
-      this.httpServer.closeAllConnections?.();
-    } else {
-      resolveListener();
-    }
+    const listenerServers = [this.tcpServer, this.ipcServer].filter(
+      (server): server is HttpServer => server !== undefined,
+    );
+    const listenerClosed = Promise.all(
+      listenerServers.map((server) => this.closeListener(server)),
+    ).then(() => undefined);
     const closePromises: Promise<void>[] = [];
     for (const connection of this.connections.values()) {
       connection.clearHandshakeTimer();
@@ -608,6 +717,9 @@ export class RuntimeServer {
       this.shutdownTimeoutMs,
     );
     await this.settleWithin(listenerClosed, this.shutdownTimeoutMs);
+    if (this.boundEndpoint?.kind === 'unix') {
+      await cleanupUnixEndpoint(this.boundEndpoint).catch(() => undefined);
+    }
     try {
       this.wss.close();
     } catch {
@@ -615,6 +727,9 @@ export class RuntimeServer {
     }
     this.started = false;
     this.currentAddress = undefined;
+    this.boundEndpoint = undefined;
+    this.tcpServer = undefined;
+    this.ipcServer = undefined;
   }
 
   private async settleWithin(work: Promise<unknown>, timeoutMs: number): Promise<void> {

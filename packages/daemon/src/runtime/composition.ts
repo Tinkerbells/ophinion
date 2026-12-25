@@ -41,6 +41,15 @@ import {
   type RuntimeDispatcher,
 } from './routes.js';
 import {
+  createInstanceIdentity,
+  acquireInstanceLock,
+  publishInstanceRecord,
+  releaseInstanceLock,
+  removeInstanceRecord,
+  type RuntimeInstanceIdentity,
+} from './instance.js';
+import { resolveRuntimeEndpoint, type RuntimeEndpoint } from './endpoint.js';
+import {
   createRuntimeServer,
   type RuntimeAddress,
   type RuntimeServer,
@@ -59,6 +68,12 @@ export interface DaemonRuntimeOptions {
   dataDir: string;
   /** Injected token; when omitted the runtime loads or creates `<dataDir>/runtime/token`. */
   token?: string;
+  /** Explicit local IPC endpoint path; defaults to `<dataDir>/runtime/daemon.sock`. */
+  endpoint?: string;
+  /** Enables the loopback TCP listener. Defaults to true; desktop launches set false. */
+  tcp?: boolean;
+  /** Marks the instance record as owned by the desktop host. */
+  desktopManaged?: boolean;
   host?: string;
   port?: number;
   allowedOrigins?: readonly string[];
@@ -113,6 +128,7 @@ export interface DaemonRuntime {
   readonly learning: DaemonLearningService;
   start(): Promise<RuntimeAddress>;
   stop(): Promise<void>;
+  whenStopped(): Promise<void>;
   address(): RuntimeAddress | undefined;
   registerResource<TArgs, TSnapshot, TDelta, TLive, TPage extends SyncPageRequest>(
     options: RegisterResourceOptions<TArgs, TSnapshot, TDelta, TLive, TPage>,
@@ -209,6 +225,8 @@ function buildServerOptions(
     authenticator: RuntimeTokenAuthenticator;
     dispatcher: RuntimeDispatcher;
     serverVersion: string;
+    endpoint: RuntimeEndpoint;
+    tcp: boolean;
     shutdownTimeoutMs: number;
     report: (error: unknown, context: string) => void;
     delivery: InMemorySyncDelivery;
@@ -218,6 +236,8 @@ function buildServerOptions(
     authenticator: base.authenticator,
     dispatcher: base.dispatcher,
     serverVersion: base.serverVersion,
+    endpoint: base.endpoint,
+    tcp: base.tcp,
     shutdownTimeoutMs: base.shutdownTimeoutMs,
     onError: base.report,
     onConnectionClosed: (connection) => base.delivery.detachSource(connection),
@@ -307,20 +327,46 @@ function createStopController(deps: {
   };
 }
 
+interface ResolvedRuntimeInstance {
+  dataDir: string;
+  endpoint: RuntimeEndpoint;
+  identity: RuntimeInstanceIdentity;
+}
+
 /**
- * Creates the single daemon runtime instance: shared sequencer and delivery, LLM services,
- * plugin host, route registries, WebSocket server and idempotent bounded shutdown.
+ * Acquires the per-data-directory instance lock before any store opens, resolves the local IPC
+ * endpoint, and releases the lock if runtime construction fails.
  */
 export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promise<DaemonRuntime> {
   if (typeof options.dataDir !== 'string' || options.dataDir.trim().length === 0) {
     throw new RangeError('DaemonRuntime requires a dataDir');
   }
   const dataDir = resolve(options.dataDir);
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  const identity = createInstanceIdentity(options.now ?? Date.now);
+  await acquireInstanceLock(dataDir, identity);
+  try {
+    const endpoint = await resolveRuntimeEndpoint(dataDir, options.endpoint);
+    return await createDaemonRuntimeInstance(options, { dataDir, endpoint, identity });
+  } catch (error) {
+    await releaseInstanceLock(dataDir, identity).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Creates the single daemon runtime instance: shared sequencer and delivery, LLM services,
+ * plugin host, route registries, WebSocket server and idempotent bounded shutdown.
+ */
+async function createDaemonRuntimeInstance(
+  options: DaemonRuntimeOptions,
+  resolved: ResolvedRuntimeInstance,
+): Promise<DaemonRuntime> {
+  const { dataDir, endpoint, identity } = resolved;
   const now = options.now ?? Date.now;
   const report = createReporter(options.onError);
   const serverVersion = options.serverVersion ?? DEFAULT_SERVER_VERSION;
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
-  await mkdir(dataDir, { recursive: true, mode: 0o700 });
   const authenticator = await resolveAuthenticator(options, dataDir);
 
   const sequencer = new SyncSequencer();
@@ -462,9 +508,11 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     return response;
   };
 
+  const shutdownHandler: { request?: () => Promise<void> } = {};
   const dispatcher: RuntimeDispatcher = createRuntimeDispatcher({
     delivery,
     handleSettings,
+    onShutdown: () => shutdownHandler.request?.(),
     ...(options.maxResourceRoutes !== undefined
       ? { maxResourceRoutes: options.maxResourceRoutes }
       : {}),
@@ -516,6 +564,8 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
       authenticator,
       dispatcher,
       serverVersion,
+      endpoint,
+      tcp: options.tcp ?? true,
       shutdownTimeoutMs,
       report,
       delivery,
@@ -559,7 +609,7 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     getRoutingConfig: () => routingConfig,
   };
 
-  const stop = createStopController({
+  const stopController = createStopController({
     server,
     dispatcher,
     settingsRouter,
@@ -571,6 +621,59 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     shutdownTimeoutMs,
     report,
   });
+  let resolveStopped!: () => void;
+  const stopped = new Promise<void>((resolve) => {
+    resolveStopped = resolve;
+  });
+  let fullStopPromise: Promise<void> | undefined;
+  const stop = (): Promise<void> => {
+    if (fullStopPromise) return fullStopPromise;
+    fullStopPromise = (async () => {
+      try {
+        await stopController();
+      } finally {
+        try {
+          await removeInstanceRecord(dataDir, identity);
+        } catch (error) {
+          report(error, 'shutdown:instance-record');
+        }
+        try {
+          await releaseInstanceLock(dataDir, identity);
+        } catch (error) {
+          report(error, 'shutdown:instance-lock');
+        }
+        resolveStopped();
+      }
+    })();
+    return fullStopPromise;
+  };
+  shutdownHandler.request = stop;
+  const start = async (): Promise<RuntimeAddress> => {
+    let address: RuntimeAddress;
+    try {
+      address = await server.start();
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+    if (address.endpoint === undefined) {
+      await stop();
+      throw new Error('Daemon runtime started without a local IPC endpoint');
+    }
+    try {
+      await publishInstanceRecord(dataDir, {
+        pid: identity.pid,
+        startedAt: identity.startedAt,
+        endpoint: address.endpoint,
+        serverVersion,
+        desktopManaged: options.desktopManaged ?? false,
+      });
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+    return address;
+  };
 
   return {
     dataDir,
@@ -579,8 +682,9 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     pluginHost,
     llm,
     learning: learningService,
-    start: () => server.start(),
+    start,
     stop,
+    whenStopped: () => stopped,
     address: () => server.address(),
     registerResource<TArgs, TSnapshot, TDelta, TLive, TPage extends SyncPageRequest>(
       registration: RegisterResourceOptions<TArgs, TSnapshot, TDelta, TLive, TPage>,

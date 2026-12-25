@@ -23,6 +23,7 @@ import {
   observableRef,
   runInAction,
 } from 'mobx';
+import { DESKTOP_UNAVAILABLE_STATUS, type DesktopShellStatus } from './desktop-bootstrap';
 import { UnavailableWorkspaceSource, type WorkspaceSource } from './workspace-source';
 
 export type SessionsStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -84,6 +85,7 @@ export class ShellModel {
   });
   modelMenuRequest = 0;
   registry: ShellRegistryState = EMPTY_SHELL_REGISTRY;
+  desktopStatus: DesktopShellStatus = DESKTOP_UNAVAILABLE_STATUS;
 
   private readonly source: WorkspaceSource;
   private readonly localSessionIds = new Set<string>();
@@ -103,6 +105,7 @@ export class ShellModel {
       modelCatalog: observableRef,
       modelMenuRequest: observableRef,
       registry: observableRef,
+      desktopStatus: observableRef,
       sidebarSessions: computed,
       activeDraft: computed,
       activeSessionTitle: computed,
@@ -124,6 +127,7 @@ export class ShellModel {
       toggleSidebar: actionBound,
       setSidebarOpen: actionBound,
       setSearch: actionBound,
+      setDesktopStatus: actionBound,
       loadSessions: actionBound,
       selectSession: actionBound,
       loadSession: actionBound,
@@ -247,6 +251,10 @@ export class ShellModel {
 
   setSearch(query: string): void {
     this.search = query;
+  }
+
+  setDesktopStatus(status: DesktopShellStatus): void {
+    this.desktopStatus = status;
   }
 
   async loadSessions(): Promise<void> {

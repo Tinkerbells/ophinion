@@ -35,6 +35,14 @@ function hasGroupOrWorldAccess(mode: number): boolean {
   return (mode & 0o077) !== 0;
 }
 
+function hasUnsafePermissions(mode: number, platform: NodeJS.Platform): boolean {
+  return platform !== 'win32' && hasGroupOrWorldAccess(mode);
+}
+
+export interface LoadRuntimeTokenOptions {
+  readonly platform?: NodeJS.Platform;
+}
+
 function validateTokenValue(value: string): string {
   const token = value.trim();
   if (token.length === 0 || token.length > RUNTIME_TOKEN_MAX_LENGTH) {
@@ -67,7 +75,7 @@ export function createRuntimeTokenAuthenticator(token: string): RuntimeTokenAuth
   };
 }
 
-async function readTokenFile(filePath: string): Promise<string> {
+async function readTokenFile(filePath: string, platform: NodeJS.Platform): Promise<string> {
   const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
   let handle;
   try {
@@ -82,7 +90,7 @@ async function readTokenFile(filePath: string): Promise<string> {
     if (!info.isFile()) {
       throw new RuntimeTokenError('invalid_token_file', 'Runtime token path is not a regular file');
     }
-    if (hasGroupOrWorldAccess(info.mode)) {
+    if (hasUnsafePermissions(info.mode, platform)) {
       throw new RuntimeTokenError(
         'insecure_token_file',
         'Runtime token file permissions allow non-owner access',
@@ -100,7 +108,7 @@ async function readTokenFile(filePath: string): Promise<string> {
   }
 }
 
-async function ensureTokenDirectory(directory: string): Promise<void> {
+async function ensureTokenDirectory(directory: string, platform: NodeJS.Platform): Promise<void> {
   let existing = false;
   try {
     const info = await lstat(directory);
@@ -110,7 +118,7 @@ async function ensureTokenDirectory(directory: string): Promise<void> {
         'Runtime token directory is not a regular directory',
       );
     }
-    if (hasGroupOrWorldAccess(info.mode)) {
+    if (hasUnsafePermissions(info.mode, platform)) {
       throw new RuntimeTokenError(
         'insecure_token_file',
         'Runtime token directory permissions allow non-owner access',
@@ -142,7 +150,7 @@ async function ensureTokenDirectory(directory: string): Promise<void> {
   }
 }
 
-async function createTokenFile(filePath: string): Promise<string> {
+async function createTokenFile(filePath: string, platform: NodeJS.Platform): Promise<string> {
   const token = randomBytes(TOKEN_BYTES).toString('base64url');
   try {
     await writeFile(filePath, token, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
@@ -150,7 +158,7 @@ async function createTokenFile(filePath: string): Promise<string> {
     return token;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      return readTokenFile(filePath);
+      return readTokenFile(filePath, platform);
     }
     throw new RuntimeTokenError('token_write_failed', 'Runtime token file could not be created', {
       cause: error,
@@ -162,25 +170,29 @@ async function createTokenFile(filePath: string): Promise<string> {
  * Loads `<dataDir>/runtime/token` or creates one (32-byte base64url). The directory is 0700 and
  * the file 0600; a token file or directory accessible by group or others is rejected.
  */
-export async function loadOrCreateRuntimeToken(dataDir: string): Promise<string> {
+export async function loadOrCreateRuntimeToken(
+  dataDir: string,
+  options: LoadRuntimeTokenOptions = {},
+): Promise<string> {
   if (typeof dataDir !== 'string' || dataDir.trim().length === 0) {
     throw new RuntimeTokenError('invalid_token', 'Runtime data directory is required');
   }
+  const platform = options.platform ?? process.platform;
   const directory = join(dataDir, TOKEN_DIRECTORY);
   const filePath = join(directory, TOKEN_FILE);
-  await ensureTokenDirectory(directory);
+  await ensureTokenDirectory(directory, platform);
   try {
     const info = await lstat(filePath);
     if (!info.isFile() || info.isSymbolicLink()) {
       throw new RuntimeTokenError('invalid_token_file', 'Runtime token path is not a regular file');
     }
-    if (hasGroupOrWorldAccess(info.mode)) {
+    if (hasUnsafePermissions(info.mode, platform)) {
       throw new RuntimeTokenError(
         'insecure_token_file',
         'Runtime token file permissions allow non-owner access',
       );
     }
-    return await readTokenFile(filePath);
+    return await readTokenFile(filePath, platform);
   } catch (error) {
     if (error instanceof RuntimeTokenError) throw error;
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -189,5 +201,5 @@ export async function loadOrCreateRuntimeToken(dataDir: string): Promise<string>
       });
     }
   }
-  return createTokenFile(filePath);
+  return createTokenFile(filePath, platform);
 }

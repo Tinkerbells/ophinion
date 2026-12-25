@@ -4,7 +4,7 @@
 
 import type { SyncErrorEnvelope } from '../sync/descriptor.js';
 
-export const RUNTIME_PROTOCOL_VERSION = 1;
+export const RUNTIME_PROTOCOL_VERSION = 2;
 
 export type RuntimeProtocolVersion = typeof RUNTIME_PROTOCOL_VERSION;
 
@@ -14,6 +14,8 @@ export const RUNTIME_PING_TYPE = 'runtime.ping';
 export const RUNTIME_PONG_TYPE = 'runtime.pong';
 export const RUNTIME_UNSUBSCRIBE_TYPE = 'runtime.unsubscribe';
 export const RUNTIME_UNSUBSCRIBE_RESPONSE_TYPE = 'runtime.unsubscribe.response';
+export const RUNTIME_SHUTDOWN_TYPE = 'runtime.shutdown';
+export const RUNTIME_SHUTDOWN_RESPONSE_TYPE = 'runtime.shutdown.response';
 export const RUNTIME_ERROR_TYPE = 'runtime.error';
 
 /** Published runtime message types. Tuple order is part of the contract. */
@@ -24,6 +26,8 @@ export const RUNTIME_MESSAGE_TYPES = [
   RUNTIME_PONG_TYPE,
   RUNTIME_UNSUBSCRIBE_TYPE,
   RUNTIME_UNSUBSCRIBE_RESPONSE_TYPE,
+  RUNTIME_SHUTDOWN_TYPE,
+  RUNTIME_SHUTDOWN_RESPONSE_TYPE,
   RUNTIME_ERROR_TYPE,
 ] as const;
 
@@ -96,6 +100,22 @@ export interface RuntimeUnsubscribeResponse {
   payload: RuntimeUnsubscribeResponsePayload;
 }
 
+/** Requests a graceful daemon shutdown whose acknowledgement precedes resource teardown. */
+export interface RuntimeShutdownRequest {
+  type: typeof RUNTIME_SHUTDOWN_TYPE;
+  requestId: string;
+}
+
+export interface RuntimeShutdownResponsePayload {
+  requestId: string;
+  shuttingDown: true;
+}
+
+export interface RuntimeShutdownResponse {
+  type: typeof RUNTIME_SHUTDOWN_RESPONSE_TYPE;
+  payload: RuntimeShutdownResponsePayload;
+}
+
 /** Transport/control failure envelope. `requestId` is absent when no request could be correlated. */
 export interface RuntimeErrorPayload {
   requestId?: string;
@@ -108,10 +128,14 @@ export interface RuntimeErrorResponse {
 }
 
 export type RuntimeControlRequest =
-  RuntimeHelloRequest | RuntimePingRequest | RuntimeUnsubscribeRequest;
+  RuntimeHelloRequest | RuntimePingRequest | RuntimeUnsubscribeRequest | RuntimeShutdownRequest;
 
 export type RuntimeControlResponse =
-  RuntimeWelcomeResponse | RuntimePongResponse | RuntimeUnsubscribeResponse | RuntimeErrorResponse;
+  | RuntimeWelcomeResponse
+  | RuntimePongResponse
+  | RuntimeUnsubscribeResponse
+  | RuntimeShutdownResponse
+  | RuntimeErrorResponse;
 
 export type RuntimeMessage = RuntimeControlRequest | RuntimeControlResponse;
 

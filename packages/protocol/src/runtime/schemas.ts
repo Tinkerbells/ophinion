@@ -9,6 +9,8 @@ import {
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_REQUEST_ID_MAX_LENGTH,
   RUNTIME_SERVER_VERSION_MAX_LENGTH,
+  RUNTIME_SHUTDOWN_RESPONSE_TYPE,
+  RUNTIME_SHUTDOWN_TYPE,
   RUNTIME_SUBSCRIPTION_ID_MAX_LENGTH,
   RUNTIME_TIMESTAMP_MAX_LENGTH,
   RUNTIME_TOKEN_MAX_LENGTH,
@@ -92,6 +94,21 @@ export const RuntimeUnsubscribeResponseSchema = z.object({
   payload: RuntimeUnsubscribeResponsePayloadSchema,
 });
 
+export const RuntimeShutdownSchema = z.object({
+  type: z.literal(RUNTIME_SHUTDOWN_TYPE),
+  requestId: requestId(),
+});
+
+export const RuntimeShutdownResponsePayloadSchema = z.object({
+  requestId: requestId(),
+  shuttingDown: z.literal(true),
+});
+
+export const RuntimeShutdownResponseSchema = z.object({
+  type: z.literal(RUNTIME_SHUTDOWN_RESPONSE_TYPE),
+  payload: RuntimeShutdownResponsePayloadSchema,
+});
+
 export const RuntimeErrorPayloadSchema = z.object({
   requestId: requestId().optional(),
   error: SyncErrorEnvelopeSchema,
@@ -109,5 +126,7 @@ export const RuntimeMessageSchema = z.discriminatedUnion('type', [
   RuntimePongSchema,
   RuntimeUnsubscribeSchema,
   RuntimeUnsubscribeResponseSchema,
+  RuntimeShutdownSchema,
+  RuntimeShutdownResponseSchema,
   RuntimeErrorSchema,
 ]);

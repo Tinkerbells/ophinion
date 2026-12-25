@@ -45,8 +45,20 @@ export type WebSocketConstructor = new (url: string) => WebSocketLike;
 
 export type WebSocketFactory = (url: string) => WebSocketLike;
 
+/**
+ * A transport channel that opens {@link WebSocketLike} connections without a browser URL or HTTP
+ * origin. The host calls {@link WebSocketChannel.connect} for the initial connection and on every
+ * reconnect, then owns the returned socket through the regular lifecycle.
+ */
+export interface WebSocketChannel {
+  connect(): WebSocketLike;
+}
+
 export interface WebSocketSyncHostOptions {
-  url: string;
+  /** Browser WebSocket endpoint; required unless `desktopBridge` is provided. */
+  url?: string;
+  /** Explicit desktop bridge channel; replaces browser WebSocket creation and needs no URL. */
+  desktopBridge?: WebSocketChannel;
   token: string;
   clientId?: string;
   /** Injected WebSocket constructor; defaults to `globalThis.WebSocket`. */
@@ -352,10 +364,9 @@ class HostSubscription<T extends { subscriptionId?: string }>
  * There is no offline queue.
  */
 export class WebSocketSyncHost implements SyncHost {
-  private readonly url: string;
   private readonly token: string;
   private readonly clientId: string;
-  private readonly createSocket: WebSocketFactory;
+  private readonly createSocket: () => WebSocketLike;
   private readonly requestTimeoutMs: number;
   private readonly maxPendingRequests: number;
   private readonly scheduler: RetryScheduler;
@@ -382,7 +393,13 @@ export class WebSocketSyncHost implements SyncHost {
     if (!Number.isSafeInteger(maxPendingRequests) || maxPendingRequests < 1) {
       throw new RangeError('maxPendingRequests must be a positive integer');
     }
-    this.url = options.url;
+    const desktopBridge = options.desktopBridge;
+    if (desktopBridge !== undefined && options.url !== undefined) {
+      throw new TypeError('Provide either url or desktopBridge, not both');
+    }
+    if (desktopBridge === undefined && options.url === undefined) {
+      throw new TypeError('WebSocketSyncHost requires a url or a desktopBridge channel');
+    }
     this.token = options.token;
     this.clientId = options.clientId ?? createClientId();
     this.requestTimeoutMs = requestTimeoutMs;
@@ -390,10 +407,20 @@ export class WebSocketSyncHost implements SyncHost {
     this.scheduler = options.scheduler ?? options.backoff?.scheduler ?? defaultScheduler;
     this.retryPolicy = new RetryPolicy({ ...(options.backoff ?? {}), scheduler: this.scheduler });
     this.onError = options.onError;
-    const constructor = options.webSocket;
-    this.createSocket =
-      options.webSocketFactory ??
-      (constructor ? (url) => new constructor(url) : defaultWebSocketFactory);
+    if (desktopBridge !== undefined) {
+      this.createSocket = () => desktopBridge.connect();
+    } else {
+      const url = options.url as string;
+      const constructor = options.webSocket;
+      const factory = options.webSocketFactory;
+      if (factory !== undefined) {
+        this.createSocket = () => factory(url);
+      } else if (constructor !== undefined) {
+        this.createSocket = () => new constructor(url);
+      } else {
+        this.createSocket = () => defaultWebSocketFactory(url);
+      }
+    }
     this.bridge = {
       register: (id, subscription) => {
         this.subscriptions.set(id, subscription);
@@ -553,7 +580,7 @@ export class WebSocketSyncHost implements SyncHost {
     if (this.disposed || this.reconnectPaused) return;
     let socket: WebSocketLike;
     try {
-      socket = this.createSocket(this.url);
+      socket = this.createSocket();
     } catch (error) {
       this.reportError(error, 'socket open');
       this.scheduleReconnect();

@@ -3,3 +3,6 @@ packages:
   - packages/*
 allowBuilds:
   esbuild: true
+  electron: true
+  # electron-winstaller is only used for Squirrel.Windows packaging; the desktop host targets NSIS.
+  electron-winstaller: false

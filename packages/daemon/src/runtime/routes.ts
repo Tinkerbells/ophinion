@@ -1,11 +1,18 @@
-import { RuntimePingSchema, RuntimeUnsubscribeSchema } from '@ophinion/protocol/runtime/schemas';
 import {
+  RuntimePingSchema,
+  RuntimeShutdownSchema,
+  RuntimeUnsubscribeSchema,
+} from '@ophinion/protocol/runtime/schemas';
+import {
+  RUNTIME_CLIENT_ID_MAX_LENGTH,
   RUNTIME_ERROR_TYPE,
   RUNTIME_HELLO_TYPE,
   RUNTIME_MESSAGE_TYPES,
   RUNTIME_PING_TYPE,
   RUNTIME_PONG_TYPE,
   RUNTIME_REQUEST_ID_MAX_LENGTH,
+  RUNTIME_SHUTDOWN_RESPONSE_TYPE,
+  RUNTIME_SHUTDOWN_TYPE,
   RUNTIME_SUBSCRIPTION_ID_MAX_LENGTH,
   RUNTIME_UNSUBSCRIBE_RESPONSE_TYPE,
   RUNTIME_UNSUBSCRIBE_TYPE,
@@ -115,6 +122,8 @@ export type RuntimeErrorReporter = (error: unknown, context: string) => void;
 export interface RuntimeDispatcherOptions {
   delivery: InMemorySyncDelivery;
   handleSettings: (request: unknown) => Promise<unknown>;
+  /** Invoked after an authenticated `runtime.shutdown` acknowledgement has been queued. */
+  onShutdown?: () => void | Promise<void>;
   maxResourceRoutes?: number;
   maxTransactionRoutes?: number;
   now?: () => number;
@@ -235,7 +244,7 @@ export function parseTransactionRequest(
   raw: Record<string, unknown>,
 ): ParsedTransaction | undefined {
   if (!isBoundedString(raw.requestId, RUNTIME_REQUEST_ID_MAX_LENGTH)) return undefined;
-  if (!isBoundedString(raw.clientId, RUNTIME_REQUEST_ID_MAX_LENGTH)) return undefined;
+  if (!isBoundedString(raw.clientId, RUNTIME_CLIENT_ID_MAX_LENGTH)) return undefined;
   if (!isNonNegativeInteger(raw.transactionId)) return undefined;
   if (raw.baseSyncId !== undefined && !isNonNegativeInteger(raw.baseSyncId)) return undefined;
   if (!Object.hasOwn(raw, 'args') || raw.args === undefined) return undefined;
@@ -254,6 +263,8 @@ export function parseTransactionRequest(
 export class RuntimeDispatcher {
   private readonly delivery: InMemorySyncDelivery;
   private readonly handleSettings: (request: unknown) => Promise<unknown>;
+  private readonly onShutdown: (() => void | Promise<void>) | undefined;
+  private shutdownRequested = false;
   private readonly maxResourceRoutes: number;
   private readonly maxTransactionRoutes: number;
   private readonly now: () => number;
@@ -275,6 +286,7 @@ export class RuntimeDispatcher {
     }
     this.delivery = options.delivery;
     this.handleSettings = options.handleSettings;
+    this.onShutdown = options.onShutdown;
     this.maxResourceRoutes = this.positiveBound(
       options.maxResourceRoutes,
       DEFAULT_MAX_RESOURCE_ROUTES,
@@ -434,6 +446,10 @@ export class RuntimeDispatcher {
         await this.handleUnsubscribe(connection, message);
         return;
       }
+      if (type === RUNTIME_SHUTDOWN_TYPE) {
+        this.handleShutdown(connection, message);
+        return;
+      }
       if (type === RUNTIME_HELLO_TYPE) {
         sendRuntimeError(
           connection,
@@ -514,6 +530,27 @@ export class RuntimeDispatcher {
       type: RUNTIME_UNSUBSCRIBE_RESPONSE_TYPE,
       payload: { requestId: parsed.data.requestId, released: true },
     });
+  }
+
+  private handleShutdown(
+    connection: RuntimeConnectionPort,
+    message: Record<string, unknown>,
+  ): void {
+    const parsed = RuntimeShutdownSchema.safeParse(message);
+    if (!parsed.success) {
+      sendRuntimeError(connection, extractRequestId(message), invalidRequestEnvelope());
+      return;
+    }
+    connection.send({
+      type: RUNTIME_SHUTDOWN_RESPONSE_TYPE,
+      payload: { requestId: parsed.data.requestId, shuttingDown: true },
+    });
+    if (this.onShutdown === undefined || this.shutdownRequested) return;
+    this.shutdownRequested = true;
+    // Trigger teardown after the dispatch frame settles so server.stop() never waits on itself.
+    void Promise.resolve()
+      .then(() => this.onShutdown?.())
+      .catch((error: unknown) => this.report(error, 'shutdown'));
   }
 
   private async handleSettingsRequest(

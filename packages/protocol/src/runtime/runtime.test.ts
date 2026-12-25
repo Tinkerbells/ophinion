@@ -14,6 +14,8 @@ import {
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_REQUEST_ID_MAX_LENGTH,
   RUNTIME_SERVER_VERSION_MAX_LENGTH,
+  RUNTIME_SHUTDOWN_RESPONSE_TYPE,
+  RUNTIME_SHUTDOWN_TYPE,
   RUNTIME_SUBSCRIPTION_ID_MAX_LENGTH,
   RUNTIME_TIMESTAMP_MAX_LENGTH,
   RUNTIME_TOKEN_MAX_LENGTH,
@@ -28,6 +30,8 @@ import {
   type RuntimePingRequest,
   type RuntimePongResponse,
   type RuntimeProtocolVersion,
+  type RuntimeShutdownRequest,
+  type RuntimeShutdownResponse,
   type RuntimeUnsubscribeRequest,
   type RuntimeUnsubscribeResponse,
   type RuntimeWelcomeResponse,
@@ -86,6 +90,16 @@ const unsubscribeResponse: RuntimeUnsubscribeResponse = {
   payload: { requestId: 'req-3', released: true },
 };
 
+const shutdown: RuntimeShutdownRequest = {
+  type: 'runtime.shutdown',
+  requestId: 'req-4',
+};
+
+const shutdownResponse: RuntimeShutdownResponse = {
+  type: 'runtime.shutdown.response',
+  payload: { requestId: 'req-4', shuttingDown: true },
+};
+
 const runtimeError: RuntimeErrorResponse = {
   type: 'runtime.error',
   payload: { requestId: 'req-4', error: errorEnvelope },
@@ -142,7 +156,7 @@ function collectSchemas(root: z.ZodType): Array<{ def: SchemaDefRecord; path: st
 
 describe('runtime descriptor contract', () => {
   test('publishes message types, bounds and version guard', () => {
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(1);
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(2);
     expect(RUNTIME_MESSAGE_TYPES).toEqual([
       'runtime.hello',
       'runtime.welcome',
@@ -150,6 +164,8 @@ describe('runtime descriptor contract', () => {
       'runtime.pong',
       'runtime.unsubscribe',
       'runtime.unsubscribe.response',
+      'runtime.shutdown',
+      'runtime.shutdown.response',
       'runtime.error',
     ]);
     expect(RUNTIME_HELLO_TYPE).toBe('runtime.hello');
@@ -158,6 +174,8 @@ describe('runtime descriptor contract', () => {
     expect(RUNTIME_PONG_TYPE).toBe('runtime.pong');
     expect(RUNTIME_UNSUBSCRIBE_TYPE).toBe('runtime.unsubscribe');
     expect(RUNTIME_UNSUBSCRIBE_RESPONSE_TYPE).toBe('runtime.unsubscribe.response');
+    expect(RUNTIME_SHUTDOWN_TYPE).toBe('runtime.shutdown');
+    expect(RUNTIME_SHUTDOWN_RESPONSE_TYPE).toBe('runtime.shutdown.response');
     expect(RUNTIME_ERROR_TYPE).toBe('runtime.error');
     expect(RUNTIME_REQUEST_ID_MAX_LENGTH).toBeGreaterThan(0);
     expect(RUNTIME_CLIENT_ID_MAX_LENGTH).toBeGreaterThan(0);
@@ -175,10 +193,10 @@ describe('runtime descriptor contract', () => {
     }
 
     expect(isSupportedRuntimeProtocolVersion(RUNTIME_PROTOCOL_VERSION)).toBe(true);
-    for (const version of [0, 2, -1, 1.5, '1', null, undefined]) {
+    for (const version of [0, 1, 3, -1, 1.5, '2', null, undefined]) {
       expect(isSupportedRuntimeProtocolVersion(version), String(version)).toBe(false);
     }
-    expectTypeOf<RuntimeProtocolVersion>().toEqualTypeOf<1>();
+    expectTypeOf<RuntimeProtocolVersion>().toEqualTypeOf<2>();
   });
 
   test('descriptor has no runtime imports or zod dependency', () => {
@@ -207,6 +225,8 @@ describe('runtime schemas round-trips and unknown keys', () => {
     expect(schemas.RuntimeUnsubscribeResponseSchema.parse(unsubscribeResponse)).toEqual(
       unsubscribeResponse,
     );
+    expect(schemas.RuntimeShutdownSchema.parse(shutdown)).toEqual(shutdown);
+    expect(schemas.RuntimeShutdownResponseSchema.parse(shutdownResponse)).toEqual(shutdownResponse);
     expect(schemas.RuntimeErrorSchema.parse(runtimeError)).toEqual(runtimeError);
 
     const withoutSentAt: RuntimePingRequest = { type: 'runtime.ping', requestId: 'req-5' };
@@ -231,6 +251,8 @@ describe('runtime schemas round-trips and unknown keys', () => {
       pong,
       unsubscribe,
       unsubscribeResponse,
+      shutdown,
+      shutdownResponse,
       runtimeError,
     ];
     for (const message of messages) {
@@ -265,6 +287,16 @@ describe('runtime schemas round-trips and unknown keys', () => {
         payload: { ...unsubscribeResponse.payload, extra: 'ignored' },
       }),
     ).toEqual(unsubscribeResponse);
+    expect(schemas.RuntimeShutdownSchema.parse({ ...shutdown, extra: 'ignored' })).toEqual(
+      shutdown,
+    );
+    expect(
+      schemas.RuntimeShutdownResponseSchema.parse({
+        ...shutdownResponse,
+        extra: 'ignored',
+        payload: { ...shutdownResponse.payload, extra: 'ignored' },
+      }),
+    ).toEqual(shutdownResponse);
     expect(
       schemas.RuntimeErrorSchema.parse({
         ...runtimeError,
@@ -286,6 +318,8 @@ describe('runtime schemas round-trips and unknown keys', () => {
       ['pong', schemas.RuntimePongSchema],
       ['unsubscribe', schemas.RuntimeUnsubscribeSchema],
       ['unsubscribe.response', schemas.RuntimeUnsubscribeResponseSchema],
+      ['shutdown', schemas.RuntimeShutdownSchema],
+      ['shutdown.response', schemas.RuntimeShutdownResponseSchema],
       ['error', schemas.RuntimeErrorSchema],
       ['message', schemas.RuntimeMessageSchema],
     ];
@@ -337,6 +371,24 @@ describe('runtime schemas reject malformed messages and bounds violations', () =
       }).success,
     ).toBe(false);
     expect(
+      schemas.RuntimeShutdownSchema.safeParse({ ...shutdown, type: 'runtime.error' }).success,
+    ).toBe(false);
+    expect(schemas.RuntimeShutdownSchema.safeParse({ type: 'runtime.shutdown' }).success).toBe(
+      false,
+    );
+    expect(
+      schemas.RuntimeShutdownResponseSchema.safeParse({
+        ...shutdownResponse,
+        payload: { ...shutdownResponse.payload, shuttingDown: false },
+      }).success,
+    ).toBe(false);
+    expect(
+      schemas.RuntimeShutdownResponseSchema.safeParse({
+        ...shutdownResponse,
+        payload: { requestId: 'req-4' },
+      }).success,
+    ).toBe(false);
+    expect(
       schemas.RuntimeErrorSchema.safeParse({ type: 'runtime.error', payload: {} }).success,
     ).toBe(false);
     expect(schemas.RuntimeErrorSchema.safeParse({ ...runtimeError, payload: null }).success).toBe(
@@ -375,7 +427,7 @@ describe('runtime schemas reject malformed messages and bounds violations', () =
       }).success,
     ).toBe(false);
 
-    for (const protocolVersionValue of [0, 2, -1, 1.5, '1', null]) {
+    for (const protocolVersionValue of [0, 1, 3, -1, 1.5, '2', null]) {
       expect(
         schemas.RuntimeHelloSchema.safeParse({ ...hello, protocolVersion: protocolVersionValue })
           .success,
@@ -457,6 +509,15 @@ describe('runtime schemas reject malformed messages and bounds violations', () =
           ...pong.payload,
           receivedAt: 't'.repeat(RUNTIME_TIMESTAMP_MAX_LENGTH + 1),
         },
+      }).success,
+    ).toBe(false);
+    expect(schemas.RuntimeShutdownSchema.safeParse({ ...shutdown, requestId: '' }).success).toBe(
+      false,
+    );
+    expect(
+      schemas.RuntimeShutdownSchema.safeParse({
+        ...shutdown,
+        requestId: 'r'.repeat(RUNTIME_REQUEST_ID_MAX_LENGTH + 1),
       }).success,
     ).toBe(false);
     expect(

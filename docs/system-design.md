@@ -61,6 +61,28 @@ seconds, external dependency, money. It is moved out of the synchronous measurem
 Boundary rule: **a plugin proposes, the core records**. Any state change goes through a core
 transaction; disabling a plugin never leaves the core inconsistent.
 
+### Local runtime endpoint and instance identity
+
+- The daemon serves the authenticated runtime protocol over a local IPC endpoint: a Unix domain
+  socket on POSIX or a named pipe on Windows, reachable only by the current user. Loopback TCP
+  configuration remains supported and keeps the same token handshake, origin allowlist, frame
+  bounds and shutdown rules. On POSIX the default socket is `<dataDir>/runtime/daemon.sock`
+  (runtime directory 0700, socket 0600); a path beyond the platform limit falls back to an
+  owner-only directory under the system temp directory keyed by a hash of the canonical data
+  directory. `OPHINION_DAEMON_ENDPOINT` selects an explicit endpoint and
+  `OPHINION_DAEMON_DESKTOP_MANAGED=1` marks the instance as desktop-managed.
+- One live daemon per data directory: `<dataDir>/runtime/instance.lock` is created exclusively
+  with `{ pid, startedAt }` before stores open. A lock naming a live process refuses a second
+  start with a clear error naming the data directory; a lock left by a dead process is stale and
+  replaced.
+- After accepting connections the daemon atomically publishes `<dataDir>/runtime/instance.json`
+  (mode 0600, temp file + fsync + rename) with `pid`, `startedAt`, endpoint `{ kind, path }`,
+  `protocolVersion`, `serverVersion` and `desktopManaged`. It never contains the runtime token.
+  Clean shutdown removes the record and lock; a crash leaves them to be replaced at next start.
+- The runtime protocol version is 2: an authenticated `runtime.shutdown` request is acknowledged
+  with `runtime.shutdown.response` before the existing graceful shutdown path runs.
+  Unauthenticated or pre-handshake requests are rejected without stopping the daemon.
+
 ## 4. Data and state
 
 - **The journal is the source of truth.** Attempts, feedback, graph edits, and user answers are
@@ -162,7 +184,11 @@ the loop is available without network and whether recorded attempts are lost.
   repaired and reloaded. Do not delete `llm/usage.log` to clear the error.
 
 - Daemon and clients upgrade independently; the protocol is versioned, incompatible pairs
-  are rejected at handshake with a clear message.
+  are rejected at handshake with a clear message. Runtime protocol version 2 adds authenticated
+  graceful shutdown; a version-1 daemon is rejected at handshake. The desktop host ships with its
+  matching bundled daemon: it attaches to a compatible live daemon, leaves an incompatible
+  non-managed daemon running, and replaces an incompatible desktop-managed daemon. Existing
+  loopback TCP configuration stays supported.
 - Plugins declare contract version compatibility and a list of capabilities; an update
   that expands capabilities requires user consent.
 - The daemon state schema migrates forward only; the daemon checks the data version before
