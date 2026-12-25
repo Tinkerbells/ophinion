@@ -8,6 +8,7 @@
 
 import { ActivityIndicator, Text as NativeText, View, type TextStyle } from 'react-native';
 
+import { useReducedMotion } from '../../../motion';
 import { useTheme } from '../../../theme';
 import { typography, type Colors } from '../../../tokens';
 
@@ -105,6 +106,7 @@ export interface LoadingStateProps {
 
 export function LoadingState({ label }: LoadingStateProps) {
   const colors = useTheme();
+  const reduced = useReducedMotion();
   return (
     <View
       accessible
@@ -115,7 +117,7 @@ export function LoadingState({ label }: LoadingStateProps) {
       accessibilityLiveRegion="polite"
       className="flex-1 items-center justify-center gap-3 p-6"
     >
-      <ActivityIndicator size="small" color={colors.accent} />
+      {!reduced && <ActivityIndicator size="small" color={colors.accent} />}
       <NativeText style={[LOADING_LABEL_STYLE, { color: colors.foregroundMuted }]}>
         {label}
       </NativeText>

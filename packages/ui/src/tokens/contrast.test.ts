@@ -14,6 +14,7 @@ import {
   paintHexOver,
   parseHexColor,
   relativeLuminance,
+  stepContrast,
 } from './contrast';
 import { dark, light, paper, type Colors } from './index';
 import { validateColors } from './validate';
@@ -24,8 +25,19 @@ const palettes: ReadonlyArray<readonly [string, Colors]> = [
   ['paper', paper],
 ];
 
-const TEXT_SURFACES = ['surface0', 'surface1', 'surface2', 'accentSoft'] as const;
-const CONTROL_SURFACES = ['surface0', 'surface1', 'surface2'] as const;
+const TEXT_SURFACES = [
+  'surface0',
+  'surface1',
+  'surface2',
+  'sidebar',
+  'sidebarHover',
+  'sidebarSelected',
+  'messageUser',
+  'composer',
+  'accentSoft',
+  'interactionPressed',
+] as const;
+const CONTROL_SURFACES = TEXT_SURFACES;
 const TEXT_ROLES = [
   'foreground',
   'foregroundMuted',
@@ -42,7 +54,7 @@ describe('contrast math', () => {
   it('measures black and white as 21:1 and is symmetric', () => {
     expect(contrastRatio('#000000', '#FFFFFF')).toBeCloseTo(21, 5);
     expect(contrastRatio('#FFFFFF', '#000000')).toBeCloseTo(21, 5);
-    expect(contrastRatio('#0E5C54', '#0E5C54')).toBeCloseTo(1, 5);
+    expect(contrastRatio('#171717', '#171717')).toBeCloseTo(1, 5);
   });
 
   it('computes relative luminance for black and white', () => {
@@ -65,6 +77,13 @@ describe('contrast math', () => {
     expect(mixHexColors('#000000', '#FFFFFF', 0.5)).toBe('#808080');
     expect(paintHexOver('#FFFFFF', '#000000', 0.5)).toBe('#808080');
     expect(() => mixHexColors('#000000', '#FFFFFF', 1.5)).toThrow(RangeError);
+  });
+
+  it('steps colors toward a target by WCAG contrast ratio', () => {
+    expect(stepContrast('#ffffff', '#0a0a0a', 1.35)).toBe('#dedede');
+    expect(contrastRatio('#dedede', '#ffffff')).toBeCloseTo(1.35, 2);
+    expect(stepContrast('#ffffff', '#0a0a0a', 1)).toBe('#ffffff');
+    expect(() => stepContrast('#ffffff', '#0a0a0a', 0.9)).toThrow(RangeError);
   });
 });
 

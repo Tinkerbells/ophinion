@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { observer } from 'mobx-react-lite';
+import PanelRight from 'lucide-react-native/icons/panel-right';
+import { metrics } from '@ophinion/ui/tokens';
 import { ShellModel } from '../src/shell/model';
+import type { WorkspaceSession, WorkspaceSource } from '../src/shell/workspace-source';
 import type { StoryLiteMeta, StoryLiteStoryDefinition } from '@storylite/storylite';
 import {
   Alert,
   Button,
   EmptyState,
+  IconButton,
   Inline,
   ModelSelector,
   Pane,
+  resolveShellLayout,
   SessionWorkspace,
   ShellFrame,
   ShellSidebar,
@@ -17,6 +22,9 @@ import {
   StatusBadge,
   Text,
   useLayout,
+  useTheme,
+  type Appearance,
+  type ComposerAttachment,
   type ModelOption,
   type ModelSelection,
   type ShellMessage,
@@ -34,7 +42,6 @@ interface ShellDemoProps {
   readonly initialBusy?: boolean;
   readonly initialModels?: readonly ModelOption[];
   readonly initialSelection?: ModelSelection;
-  readonly initialFailure?: string | null;
   readonly initialSessionsStatus?: 'ready' | 'loading' | 'error';
   readonly loadingModels?: boolean;
   readonly scheduledSwitch?: boolean;
@@ -45,7 +52,8 @@ const READY_MODEL: ModelOption = {
   label: 'Tutor model',
   providerLabel: 'Local preview',
   status: 'ready',
-  reasoningLevels: ['quick', 'deep'],
+  reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+  contextWindow: 128000,
 };
 
 const SECOND_MODEL: ModelOption = {
@@ -53,7 +61,7 @@ const SECOND_MODEL: ModelOption = {
   label: 'Writing coach',
   providerLabel: 'Local preview',
   status: 'ready',
-  reasoningLevels: ['concise'],
+  reasoningLevels: ['medium', 'high'],
 };
 
 const UNAVAILABLE_MODEL: ModelOption = {
@@ -85,26 +93,51 @@ const LONG_MESSAGES: readonly ShellMessage[] = Array.from({ length: 18 }, (_, in
   text: `Transcript line ${index + 1}. This preview fills the workspace so scroll following and review states can be checked.`,
 }));
 
+function previewSendBlock(
+  busy: boolean,
+  loading: boolean,
+  models: readonly ModelOption[],
+  ready: boolean,
+  draft: string,
+) {
+  if (busy) return 'Wait for the current response to finish or stop it before sending.';
+  if (loading) return 'Wait for the model list to load.';
+  if (models.length === 0) return 'No model is configured yet.';
+  if (!ready) return 'The selected model is unavailable.';
+  return draft.trim() ? null : 'Type a message before sending.';
+}
+
 const ShellDemoContent = observer(function ShellDemoContent({
-  initialSidebarOpen = true,
-  initialContextRequested = true,
+  initialSidebarOpen,
+  initialContextRequested,
   initialSessions = DEFAULT_SESSIONS,
   initialMessages = DEFAULT_MESSAGES,
   initialDraft = '',
   initialBusy = false,
   initialModels = [READY_MODEL, SECOND_MODEL, UNAVAILABLE_MODEL],
-  initialSelection = { modelId: 'model-a', reasoningLevel: 'quick' },
-  initialFailure = null,
+  initialSelection = { modelId: 'model-a', reasoningLevel: 'medium' },
   initialSessionsStatus = 'ready',
   loadingModels = false,
   scheduledSwitch = false,
 }: ShellDemoProps) {
   const layout = useLayout();
-  const [sidebarOpen, setSidebarOpen] = useState(initialSidebarOpen);
-  const [contextRequested, setContextRequested] = useState(initialContextRequested);
+  const colors = useTheme();
+  // Manager zoom changes the preview viewport. Only explicit choices should open a drawer.
+  const embedded = window !== window.parent;
+  const [sidebarChoice, setSidebarOpen] = useState(
+    initialSidebarOpen ?? (embedded ? undefined : !layout.compact),
+  );
+  const sidebarOpen = sidebarChoice ?? !layout.compact;
+  const contextFits =
+    resolveShellLayout({ width: layout.width, sidebarOpen, contextRequested: true }).context ===
+    'docked';
+  const [contextChoice, setContextRequested] = useState(
+    initialContextRequested ?? (embedded ? undefined : contextFits),
+  );
+  const contextRequested = contextChoice ?? contextFits;
   const [overlay, setOverlay] = useState<ShellOverlay>(null);
   const [search, setSearch] = useState('');
-  const [sessions] = useState(initialSessions);
+  const [sessions, setSessions] = useState(initialSessions);
   const [sessionsStatus, setSessionsStatus] = useState(initialSessionsStatus);
   const [shell] = useState(() => {
     const model = new ShellModel();
@@ -115,24 +148,34 @@ const ShellDemoContent = observer(function ShellDemoContent({
     return model;
   });
   const [activeId, setActiveId] = useState(initialSessions[0]?.id ?? '');
-  const [messages, setMessages] = useState(initialMessages);
+  const [threads, setThreads] = useState<Record<string, readonly ShellMessage[]>>(() => ({
+    [initialSessions[0]?.id ?? '']: initialMessages,
+  }));
+  const messages = threads[activeId] ?? [];
+  function appendMessage(message: ShellMessage) {
+    setThreads((current) => ({ ...current, [activeId]: [...(current[activeId] ?? []), message] }));
+  }
   const draft = shell.draftFor(activeId);
+  const attachments = shell.attachmentsFor(activeId);
   const setDraft = (value: string) => shell.setDraft(activeId, value);
-  const [busy, setBusy] = useState(initialBusy);
+  const [responding, setResponding] = useState<Record<string, boolean>>(() => ({
+    [activeId]: initialBusy,
+  }));
+  const busy = responding[activeId] ?? false;
+  function setBusy(value: boolean) {
+    setResponding((current) => ({ ...current, [activeId]: value }));
+  }
   const models = shell.modelCatalog;
   const selection = shell.modelSelectionFor(activeId);
-  const [failureMessage, setFailureMessage] = useState(initialFailure);
   const [configNotice, setConfigNotice] = useState<string | null>(null);
   const [view, setView] = useState<'workspace' | 'reading'>('workspace');
-  const timerRef = useRef<number | null>(null);
+  const timers = useRef(new Map<string, number>());
   const activeSession = sessions.find((session) => session.id === activeId);
 
-  useEffect(
-    () => () => {
-      clearTimeout(timerRef.current ?? undefined);
-    },
-    [],
-  );
+  useEffect(() => {
+    const pending = timers.current;
+    return () => pending.forEach((timer) => window.clearTimeout(timer));
+  }, []);
 
   // Simulate an external route change, including while a modal blocks background controls.
   useEffect(() => {
@@ -147,17 +190,12 @@ const ShellDemoContent = observer(function ShellDemoContent({
 
   const selectedModel = models.find((model) => model.id === selection.modelId);
   const modelReady = selectedModel?.status === 'ready';
-  let disabledReason: string | null = null;
-  if (busy) disabledReason = 'Wait for the current response to finish or stop it before sending.';
-  else if (loadingModels) disabledReason = 'Wait for the model list to load.';
-  else if (models.length === 0) disabledReason = 'No model is configured yet.';
-  else if (!modelReady) disabledReason = 'The selected model is unavailable.';
-  else if (draft.trim().length === 0) disabledReason = 'Type a message before sending.';
+  const disabledReason = previewSendBlock(busy, loadingModels, models, modelReady, draft);
   const canSend = disabledReason === null;
 
   function stop(): void {
-    clearTimeout(timerRef.current ?? undefined);
-    timerRef.current = null;
+    window.clearTimeout(timers.current.get(activeId));
+    timers.current.delete(activeId);
     setBusy(false);
   }
 
@@ -166,21 +204,33 @@ const ShellDemoContent = observer(function ShellDemoContent({
     const text = draft.trim();
     const sentId = `sent-${Date.now()}`;
     setDraft('');
-    setFailureMessage(null);
-    setMessages((current) => [...current, { id: sentId, role: 'learner', text }]);
+    appendMessage({ id: sentId, role: 'learner', text, attachments });
+    shell.setAttachments(activeId, []);
     setBusy(true);
-    timerRef.current = setTimeout(() => {
-      setMessages((current) => [
-        ...current,
-        {
-          id: `reply-${Date.now()}`,
-          role: 'assistant',
-          text: 'Preview response completed without contacting a provider.',
-        },
-      ]);
-      timerRef.current = null;
+    const timer = window.setTimeout(() => {
+      appendMessage({
+        id: `reply-${Date.now()}`,
+        role: 'assistant',
+        text: 'Preview response completed without contacting a provider.',
+      });
+      timers.current.delete(activeId);
       setBusy(false);
     }, 600);
+    timers.current.set(activeId, timer);
+  }
+
+  function createThread(messageId?: string) {
+    const id = shell.newSession();
+    const title = messageId ? `Branch of ${activeSession?.title}` : 'New session';
+    if (messageId) {
+      const end = messages.findIndex((message) => message.id === messageId);
+      setThreads((current) => ({ ...current, [id]: messages.slice(0, end + 1) }));
+      shell.selectModel(id, selection);
+    }
+    setSessions((current) => [{ id, title }, ...current]);
+    setActiveId(id);
+    setView('workspace');
+    closeSidebarIfCompact();
   }
 
   function openContext(): void {
@@ -239,12 +289,7 @@ const ShellDemoContent = observer(function ShellDemoContent({
             setView('workspace');
             closeSidebarIfCompact();
           }}
-          onNewSession={() => {
-            setMessages([]);
-            setDraft('');
-            setView('workspace');
-            closeSidebarIfCompact();
-          }}
+          onNewSession={() => createThread()}
           searchValue={search}
           onSearchChange={setSearch}
           status={sessionsStatus}
@@ -257,7 +302,7 @@ const ShellDemoContent = observer(function ShellDemoContent({
           <ShellTopBar
             title="Session context"
             sidebarOpen={sidebarOpen}
-            onToggleSidebar={() => setSidebarOpen((open) => !open)}
+            onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
             actions={
               <Button variant="quiet" size="sm" onPress={closeContext}>
                 Close context
@@ -285,7 +330,7 @@ const ShellDemoContent = observer(function ShellDemoContent({
           <ShellTopBar
             title="Reading"
             sidebarOpen={sidebarOpen}
-            onToggleSidebar={() => setSidebarOpen((open) => !open)}
+            onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
             actions={
               <Button variant="outline" size="sm" onPress={openContext}>
                 Context
@@ -303,16 +348,21 @@ const ShellDemoContent = observer(function ShellDemoContent({
           title={activeSession?.title ?? 'New session'}
           messages={messages}
           sidebarOpen={sidebarOpen}
-          onToggleSidebar={() => setSidebarOpen((open) => !open)}
+          onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
           actions={
-            <Button variant="outline" size="sm" onPress={openContext}>
-              Context
-            </Button>
+            <IconButton
+              label="Context"
+              icon={<PanelRight size={metrics.iconSize.md} color={colors.foregroundMuted} />}
+              onPress={openContext}
+            />
           }
           modelSelector={
             <ModelSelector
               models={loadingModels ? null : models}
               selection={selection}
+              contextUsedTokens={
+                activeId === 'algebra' && selection.modelId === READY_MODEL.id ? 32000 : undefined
+              }
               onChange={(next) => shell.selectModel(activeId, next)}
               onConfigure={() => setConfigNotice('Configuration is outside this preview.')}
               busy={busy}
@@ -320,12 +370,14 @@ const ShellDemoContent = observer(function ShellDemoContent({
           }
           draft={draft}
           onDraftChange={setDraft}
+          attachments={attachments}
+          onAttachmentsChange={(items) => shell.setAttachments(activeId, items)}
           onSend={send}
+          onForkMessage={createThread}
           onStop={stop}
           busy={busy}
           canSend={canSend}
           disabledReason={busy || loadingModels || modelReady ? disabledReason : null}
-          failureMessage={failureMessage}
         />
       )}
       {configNotice ? (
@@ -337,10 +389,199 @@ const ShellDemoContent = observer(function ShellDemoContent({
   );
 });
 
-function ShellDemo(props: ShellDemoProps) {
+function ShellDemo({ appearance, ...props }: ShellDemoProps & { appearance?: Appearance }) {
   return (
-    <StoryPreview fullscreen viewport>
+    <StoryPreview appearance={appearance ?? 'system'} fullscreen>
       <ShellDemoContent {...props} />
+    </StoryPreview>
+  );
+}
+
+const VERTEX_NOTES: ComposerAttachment = {
+  id: 'preview-vertex-notes',
+  name: 'vertex-notes.txt',
+  uri: 'file:///preview/vertex-notes.txt',
+  mimeType: 'text/plain',
+  size: 420,
+};
+
+const VERTEX_EXTRA_NOTES: ComposerAttachment = {
+  id: 'preview-vertex-extra-notes',
+  name: 'vertex-extra.txt',
+  uri: 'file:///preview/vertex-extra.txt',
+  mimeType: 'text/plain',
+  size: 360,
+};
+
+const FIRST_NOTES: ComposerAttachment = {
+  id: 'preview-first-notes',
+  name: 'first-notes.txt',
+  uri: 'file:///preview/first-notes.txt',
+  mimeType: 'text/plain',
+  size: 510,
+};
+
+const NEXT_NOTES: ComposerAttachment = {
+  id: 'preview-next-notes',
+  name: 'next-notes.txt',
+  uri: 'file:///preview/next-notes.txt',
+  mimeType: 'text/plain',
+  size: 380,
+};
+
+class PreviewFailureSource implements WorkspaceSource {
+  private failuresRemaining: number;
+  private sequence = 0;
+  private readonly onSent: (message: ShellMessage) => void;
+  private readonly onFailed?: () => void;
+
+  constructor(failures: number, onSent: (message: ShellMessage) => void, onFailed?: () => void) {
+    this.failuresRemaining = failures;
+    this.onSent = onSent;
+    this.onFailed = onFailed;
+  }
+
+  listSessions(): Promise<readonly ShellSessionSummary[]> {
+    return Promise.resolve([]);
+  }
+
+  loadSession(id: string): Promise<WorkspaceSession> {
+    return Promise.resolve({ id, title: 'Failure preview', messages: [] });
+  }
+
+  sendMessage(
+    _id: string,
+    text: string,
+    _selection: ModelSelection,
+    _signal: AbortSignal,
+    attachments?: readonly ComposerAttachment[],
+  ): Promise<void> {
+    if (this.failuresRemaining > 0) {
+      this.failuresRemaining -= 1;
+      this.onFailed?.();
+      return Promise.reject(new Error('Preview send failed.'));
+    }
+    this.sequence += 1;
+    this.onSent({
+      id: `preview-sent-${this.sequence}`,
+      role: 'learner',
+      text,
+      ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
+    });
+    return Promise.resolve();
+  }
+}
+
+interface FailureDemoProps {
+  readonly mode: 'restored' | 'previous';
+  readonly initialDraft: string;
+  readonly initialAttachments: readonly ComposerAttachment[];
+  readonly nextDraft?: string;
+  readonly nextAttachments?: readonly ComposerAttachment[];
+  readonly failCount?: number;
+  readonly autoSend?: boolean;
+  readonly unavailableAfterFailure?: boolean;
+}
+
+const FailureDemoContent = observer(function FailureDemoContent({
+  mode,
+  initialDraft,
+  initialAttachments,
+  nextDraft = '',
+  nextAttachments = [],
+  failCount = 1,
+  autoSend = true,
+  unavailableAfterFailure = false,
+}: FailureDemoProps) {
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [messages, setMessages] = useState<readonly ShellMessage[]>([]);
+  const [demo] = useState(() => {
+    let created: ShellModel | null = null;
+    const source = new PreviewFailureSource(
+      failCount,
+      (message) => setMessages((current) => [...current, message]),
+      () => {
+        if (!unavailableAfterFailure || created === null) return;
+        created.updateModelCatalog([
+          { ...READY_MODEL, status: 'unavailable', unavailableReason: 'unreachable' },
+        ]);
+      },
+    );
+    const model = new ShellModel(source);
+    created = model;
+    model.updateModelCatalog([READY_MODEL, SECOND_MODEL]);
+    const sessionId = model.newSession();
+    model.selectModel(sessionId, { modelId: READY_MODEL.id, reasoningLevel: 'medium' });
+    model.setDraft(sessionId, initialDraft);
+    model.setAttachments(sessionId, initialAttachments);
+    if (autoSend) {
+      const pending = model.send();
+      if (mode === 'previous') {
+        model.setDraft(sessionId, nextDraft);
+        model.setAttachments(sessionId, nextAttachments);
+      }
+      void pending.catch(() => undefined);
+    }
+    return { model, sessionId };
+  });
+  const { model, sessionId } = demo;
+  const busy = model.isBusy(sessionId);
+
+  return (
+    <ShellFrame
+      sidebarOpen={sidebarOpen}
+      contextRequested={false}
+      sidebar={
+        <ShellSidebar
+          sessions={model.sessions}
+          activeSessionId={sessionId}
+          onSelectSession={() => undefined}
+          onNewSession={() => undefined}
+          searchValue=""
+          onSearchChange={() => undefined}
+        />
+      }
+      onCloseSidebar={() => setSidebarOpen(false)}
+      onCloseContext={() => undefined}
+    >
+      <SessionWorkspace
+        title="Failure preview"
+        messages={messages}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((open) => !open)}
+        modelSelector={
+          <ModelSelector
+            models={model.modelCatalog}
+            selection={model.modelSelectionFor(sessionId)}
+            onChange={(next) => model.selectModel(sessionId, next)}
+            busy={busy}
+          />
+        }
+        draft={model.draftFor(sessionId)}
+        onDraftChange={(value) => model.setDraft(sessionId, value)}
+        attachments={model.attachmentsFor(sessionId)}
+        onAttachmentsChange={(items) => model.setAttachments(sessionId, items)}
+        onSend={() => void model.send()}
+        onStop={() => model.stop(sessionId)}
+        onRetrySend={() => void model.retry(sessionId)}
+        retryTarget={model.retryTargetFor(sessionId) ?? undefined}
+        retryDisabledReason={model.retryDisabledReasonFor(sessionId) ?? undefined}
+        busy={busy}
+        canSend={model.canSend}
+        disabledReason={model.usableModel ? model.sendDisabledReason : null}
+        failureMessage={model.activeSendError}
+      />
+    </ShellFrame>
+  );
+});
+
+function FailureDemo({
+  appearance = 'light',
+  ...props
+}: FailureDemoProps & { readonly appearance?: Appearance }) {
+  return (
+    <StoryPreview appearance={appearance} fullscreen>
+      <FailureDemoContent {...props} />
     </StoryPreview>
   );
 }
@@ -356,6 +597,142 @@ export default meta;
 type Story = StoryLiteStoryDefinition;
 
 export const Default: Story = { render: () => <ShellDemo /> };
+
+export const Conversation: Story = {
+  render: () => <ShellDemo appearance="system" initialContextRequested={false} />,
+};
+
+const ASTRA_MODEL = {
+  ...READY_MODEL,
+  label: 'GPT-6.3 Astra',
+  providerLabel: 'CLIProxyAPI pool',
+  reasoningLevels: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
+};
+
+export const Reasoning: Story = {
+  render: () => (
+    <ShellDemo
+      initialModels={[ASTRA_MODEL]}
+      initialSidebarOpen={false}
+      initialContextRequested={false}
+    />
+  ),
+};
+
+export const Responding: Story = {
+  render: () => (
+    <ShellDemo
+      appearance="system"
+      initialContextRequested={false}
+      initialSidebarOpen={false}
+      initialBusy
+      initialModels={[ASTRA_MODEL]}
+    />
+  ),
+};
+
+export const LongDraft: Story = {
+  render: () => (
+    <ShellDemo
+      appearance="dark"
+      initialSidebarOpen={false}
+      initialContextRequested={false}
+      initialDraft={
+        'I understand the vertex form, but I keep getting stuck here:\n' +
+        '1. How do I choose the term to add?\n' +
+        '2. Why do I need to subtract it again?\n' +
+        '3. How do I handle a negative leading coefficient?\n\n' +
+        'Can we work through both examples?\n' +
+        'y = 2x² + 8x + 3\ny = −3x² + 6x − 1\n\n' +
+        'Let me try each step before you show the answer.'
+      }
+    />
+  ),
+};
+
+export const RestoredFailure: Story = {
+  render: () => (
+    <FailureDemo
+      mode="restored"
+      initialDraft="How do I find the vertex?"
+      initialAttachments={[VERTEX_NOTES]}
+    />
+  ),
+};
+
+export const MultiAttachmentFailure: Story = {
+  render: () => (
+    <FailureDemo
+      mode="restored"
+      initialDraft="How do I find the vertex?"
+      initialAttachments={[VERTEX_NOTES, VERTEX_EXTRA_NOTES]}
+    />
+  ),
+};
+
+export const PreviousFailure: Story = {
+  render: () => (
+    <FailureDemo
+      mode="previous"
+      initialDraft="First question"
+      initialAttachments={[FIRST_NOTES]}
+      nextDraft="Next draft"
+      nextAttachments={[NEXT_NOTES]}
+    />
+  ),
+};
+
+export const IdenticalFailure: Story = {
+  render: () => (
+    <FailureDemo
+      mode="previous"
+      initialDraft="First question"
+      initialAttachments={[FIRST_NOTES]}
+      nextDraft="First question"
+      nextAttachments={[FIRST_NOTES]}
+    />
+  ),
+};
+
+export const AttachmentOnlyFailure: Story = {
+  render: () => (
+    <FailureDemo
+      mode="previous"
+      initialDraft="First question"
+      initialAttachments={[FIRST_NOTES]}
+      nextDraft=""
+      nextAttachments={[NEXT_NOTES]}
+    />
+  ),
+};
+
+export const PickerFailure: Story = {
+  render: () => (
+    <FailureDemo
+      mode="restored"
+      initialDraft="How do I find the vertex?"
+      initialAttachments={[]}
+      autoSend={false}
+    />
+  ),
+};
+
+export const UnavailableRetryFailure: Story = {
+  render: () => (
+    <FailureDemo
+      mode="restored"
+      initialDraft="How do I find the vertex?"
+      initialAttachments={[VERTEX_NOTES]}
+      unavailableAfterFailure
+    />
+  ),
+};
+
+export const RepeatedFailure: Story = {
+  render: () => (
+    <FailureDemo mode="restored" initialDraft="Try twice" initialAttachments={[]} failCount={2} />
+  ),
+};
 
 export const EmptySession: Story = {
   render: () => (

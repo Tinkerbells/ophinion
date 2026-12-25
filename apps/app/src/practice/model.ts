@@ -25,7 +25,12 @@ import {
   reaction,
   runInAction,
 } from 'mobx';
-import { isUncertainWriteError, type PracticeConnection } from './connection';
+import {
+  isUncertainWriteError,
+  PENDING_CONNECT_ERROR,
+  PENDING_DISCONNECT_ERROR,
+  type PracticeConnection,
+} from './connection';
 
 export type PracticeSnapshot = 'disconnected' | 'loading' | 'ready' | 'failed';
 export type PracticeStage =
@@ -256,7 +261,11 @@ export class PracticeModel {
 
   connect(): void {
     if (this.disposed) return;
-    if (this.writeInFlight || this.connection.status === 'connecting') return;
+    if (this.writeInFlight) {
+      this.connectFailure.set(PENDING_CONNECT_ERROR);
+      return;
+    }
+    if (this.connection.status === 'connecting') return;
     const endpoint = this.endpointDraft.trim();
     const token = this.tokenDraft;
     this.connectFailure.set(null);
@@ -271,7 +280,11 @@ export class PracticeModel {
   }
 
   disconnect(): void {
-    if (this.disposed || this.writeInFlight) return;
+    if (this.disposed) return;
+    if (this.writeInFlight) {
+      this.connectFailure.set(PENDING_DISCONNECT_ERROR);
+      return;
+    }
     this.connectFailure.set(null);
     try {
       this.connection.disconnect();

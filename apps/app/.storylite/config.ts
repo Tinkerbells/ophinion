@@ -24,7 +24,7 @@ const rnwExclude = /\/node_modules\/(?!react-native|@react-native|expo|@expo|nat
 export default defineConfig({
   stories: ['./stories/**/*.stories.tsx'],
   css: ['./global.css'],
-  renderers: [react()],
+  renderers: [{ ...react(), client: './.storylite/renderer.ts' }],
   vitePlugins: [
     cssInteropDoctorStub,
     ...rnw({

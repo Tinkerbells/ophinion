@@ -1,15 +1,20 @@
+import type { ComposerAttachment } from './composer-attachments';
+
 export type ShellMessageRole = 'learner' | 'assistant' | 'system';
 
 export interface ShellMessage {
   readonly id: string;
   readonly role: ShellMessageRole;
   readonly text: string;
+  readonly attachments?: readonly ComposerAttachment[];
 }
 
 export interface ShellSessionSummary {
   readonly id: string;
   readonly title: string;
   readonly busy?: boolean;
+  /** Optional learning goal used to group history; sessions without one stay in Recent. */
+  readonly goal?: string;
 }
 
 export type ModelStatus = 'ready' | 'unavailable';
@@ -21,6 +26,7 @@ export interface ModelOption {
   readonly status: ModelStatus;
   readonly reasoningLevels?: readonly string[];
   readonly unavailableReason?: string;
+  readonly contextWindow?: number;
 }
 
 export interface ModelSelection {

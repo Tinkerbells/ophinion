@@ -89,7 +89,7 @@ test('320-unit width with doubled text wraps labels and actions without horizont
   await page.getByRole('button', { name: 'Review draft' }).click();
   await expect(page.getByRole('dialog', { name: 'Review draft' })).toBeVisible();
   await doubleInlineText(page);
-  const card = page.locator('dialog[open] .bg-surface1').first();
+  const card = page.getByTestId('adaptive-modal-sheet-surface');
   expect((await card.boundingBox())?.width).toBe(320);
   await expectNoHorizontalScroll(page);
   const dialogOverflow = await page

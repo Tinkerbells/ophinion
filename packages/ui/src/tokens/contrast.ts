@@ -2,7 +2,8 @@
  * Copyright 2025-present Mohamed Boudra.
  * Modifications Copyright 2026 Ophinion contributors.
  * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
- * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef,
+ * packages/app/src/utils/color.ts (contrast math and contrast stepping).
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
@@ -35,6 +36,10 @@ function srgbToLinear(channel: number): number {
   return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
 }
 
+function linearToSrgb(channel: number): number {
+  return channel <= 0.0031308 ? channel * 12.92 : 1.055 * channel ** (1 / 2.4) - 0.055;
+}
+
 function toHexChannel(channel: number): string {
   const clamped = Math.min(1, Math.max(0, channel));
   return Math.round(clamped * 255)
@@ -60,6 +65,33 @@ export function contrastRatio(first: string, second: string): number {
   const lighter = Math.max(a, b);
   const darker = Math.min(a, b);
   return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Moves `hex` toward `toward` until it sits at `ratio` WCAG contrast from where it started.
+ * Blends in linear light so hue stays with the base; a ratio the target cannot reach stops there.
+ */
+export function stepContrast(hex: string, toward: string, ratio: number): string {
+  if (!Number.isFinite(ratio) || ratio < 1) {
+    throw new RangeError('Contrast step ratio must be at least 1');
+  }
+  const from = requireRgb(hex);
+  const goal = requireRgb(toward);
+  const fromLuminance = relativeLuminanceOf(from);
+  const goalLuminance = relativeLuminanceOf(goal);
+  if (goalLuminance === fromLuminance) return hex.toLowerCase();
+  const lighter = goalLuminance > fromLuminance;
+  const targetLuminance = lighter
+    ? ratio * (fromLuminance + 0.05) - 0.05
+    : (fromLuminance + 0.05) / ratio - 0.05;
+  const reach = (targetLuminance - fromLuminance) / (goalLuminance - fromLuminance);
+  const amount = Math.min(1, Math.max(0, reach));
+  const channels = from.map((channel, index) => {
+    const start = srgbToLinear(channel);
+    const end = srgbToLinear(goal[index] ?? channel);
+    return toHexChannel(linearToSrgb(start + (end - start) * amount));
+  });
+  return `#${channels.join('')}`;
 }
 
 /** Blends `hex` toward `toward` by `amount` in sRGB: 0 keeps `hex`, 1 returns `toward`. */

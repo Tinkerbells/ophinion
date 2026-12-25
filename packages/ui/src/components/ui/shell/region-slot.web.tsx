@@ -10,6 +10,8 @@ import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
 import { Pressable, View, type ViewStyle } from 'react-native';
 import X from 'lucide-react-native/icons/x';
 
+import Animated from 'react-native-reanimated';
+import { useSurfaceMotion } from './surface-motion';
 import { useTheme } from '../../../theme';
 import { metrics, type Colors } from '../../../tokens';
 import { IconButton } from '../controls';
@@ -173,6 +175,19 @@ export function RegionSlot({
 
   const overlay = presentation === 'overlay';
   const hidden = presentation === 'hidden';
+  const { present, style: surfaceMotion } = useSurfaceMotion(!hidden, side);
+  const hostStyle: ViewStyle =
+    hidden && present
+      ? {
+          position: 'absolute',
+          top: 0,
+          bottom: 0,
+          [side]: 0,
+          width,
+          zIndex: 10,
+          pointerEvents: 'none',
+        }
+      : hostStyleFor(overlay, hidden, side, width);
   const safeWidth = Number.isFinite(width) && width > 0 ? width : 0;
   useOverlayFocus(overlay, surfaceRef, dismissRef);
   useEffect(() => {
@@ -216,17 +231,19 @@ export function RegionSlot({
       };
 
   return (
-    <View style={hostStyleFor(overlay, hidden, side, safeWidth)} {...hostProps}>
+    <View style={hostStyle} {...hostProps} {...(hidden ? { inert: true } : {})}>
       <Pressable
         style={overlay ? backdropStyle : { display: 'none' }}
         accessibilityElementsHidden
         importantForAccessibility="no"
         accessible={false}
+        tabIndex={-1}
+        aria-hidden
         onPress={() => dismissRef.current()}
       />
-      <View
+      <Animated.View
         ref={surfaceRef}
-        style={surfaceStyleFor(overlay, side, safeWidth, colors)}
+        style={[surfaceStyleFor(overlay, side, safeWidth, colors), surfaceMotion]}
         {...dialogProps}
       >
         <View
@@ -245,7 +262,7 @@ export function RegionSlot({
           />
         </View>
         <View style={{ flex: 1, minHeight: 0 }}>{children}</View>
-      </View>
+      </Animated.View>
     </View>
   );
 }

@@ -1,4 +1,17 @@
-// New file (not derived from Paseo): responsive three-region shell frame.
+/*
+ * Copyright 2025-present Mohamed Boudra.
+ * Modifications Copyright 2026 Ophinion contributors.
+ * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
+ * Upstream files:
+ * - packages/app/src/screens/workspace/shell/workspace-shell.tsx (workspace container)
+ * - packages/app/src/screens/workspace/shell/workspace-center-column.tsx (stable center topology)
+ * - packages/app/src/screens/workspace/shell/panel-surface.tsx (three-pane row)
+ * - packages/app/src/shell-layout/region-slot.tsx (persistent region host)
+ * Modifications: Ophinion shell slots, compact overlay ownership, conversation column context and
+ * NativeWind 4 classes; no floating panel portals, tabs, drag scopes or explorer pane.
+ * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
+ */
 
 import { createContext, useContext, useRef, useMemo, type ReactNode, type RefObject } from 'react';
 import { View, type ViewStyle } from 'react-native';
@@ -27,15 +40,16 @@ interface ShellOpeners {
 }
 
 const OpenerContext = createContext<ShellOpeners | null>(null);
+const ConversationWidthContext = createContext<number | null>(null);
 
 /** Only controls inside the main workspace are eligible to receive focus after dismissal. */
 export function useShellOpeners() {
   return useContext(OpenerContext);
 }
 
-function overlayWidth(metric: number, viewportWidth: number): number {
-  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return metric;
-  return Math.min(metric, viewportWidth);
+/** Centered conversation column width resolved once by the enclosing shell frame. */
+export function useShellConversationWidth(): number | null {
+  return useContext(ConversationWidthContext);
 }
 
 /** Resolves the responsive shell once and mounts all three regions persistently. */
@@ -71,17 +85,15 @@ export function ShellFrame({
     shell.sidebar === 'overlay' && shell.overlay !== 'sidebar' ? 'hidden' : shell.sidebar;
   const contextPresentation =
     shell.context === 'overlay' && shell.overlay !== 'context' ? 'hidden' : shell.context;
-  const sidebarWidth =
-    sidebarPresentation === 'docked'
-      ? shell.sidebarWidth
-      : overlayWidth(shellMetrics.sidebarWidth, layout.width);
-  const contextWidth =
-    contextPresentation === 'docked'
-      ? shell.contextWidth
-      : overlayWidth(shellMetrics.contextWidth, layout.width);
+  const sidebarWidth = shell.compact
+    ? layout.width
+    : shell.sidebarWidth || shellMetrics.sidebarWidth;
+  const contextWidth = shell.compact
+    ? layout.width
+    : shell.contextWidth || shellMetrics.contextWidth;
 
   return (
-    <View className="flex-1 flex-row bg-surface0" style={frameStyle}>
+    <View className="flex-1 flex-row items-stretch bg-surface0" style={frameStyle}>
       <RegionSlot
         presentation={sidebarPresentation}
         openerRef={sidebarRef}
@@ -101,7 +113,9 @@ export function ShellFrame({
         accessibilityElementsHidden={shell.overlay !== null}
         importantForAccessibility={shell.overlay ? 'no-hide-descendants' : 'auto'}
       >
-        <OpenerContext.Provider value={openers}>{children}</OpenerContext.Provider>
+        <ConversationWidthContext.Provider value={shell.conversationWidth}>
+          <OpenerContext.Provider value={openers}>{children}</OpenerContext.Provider>
+        </ConversationWidthContext.Provider>
       </View>
       <RegionSlot
         presentation={contextPresentation}

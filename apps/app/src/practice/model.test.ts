@@ -13,7 +13,12 @@ import type {
 } from '@ophinion/protocol/learning/descriptor';
 import { makeObservable, observableRef, runInAction } from 'mobx';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { PracticeWriteError, type PracticeConnection } from './connection.js';
+import {
+  PENDING_CONNECT_ERROR,
+  PENDING_DISCONNECT_ERROR,
+  PracticeWriteError,
+  type PracticeConnection,
+} from './connection.js';
 import {
   ATTEMPT_REFUSED_MESSAGE,
   BLANK_EXPLANATION_ERROR,
@@ -764,10 +769,12 @@ describe('PracticeModel initial concept', () => {
     model.disconnect();
     expect(fake.disconnect).not.toHaveBeenCalled();
     expect(model.connectionStatus).toBe('ready');
+    expect(model.connectError).toBe(PENDING_DISCONNECT_ERROR);
     expect(model.creating).toBe(true);
     expect(model.tokenDraft).toBe('other-token');
     model.connect();
     expect(fake.connect).not.toHaveBeenCalled();
+    expect(model.connectError).toBe(PENDING_CONNECT_ERROR);
     expect(model.tokenDraft).toBe('other-token');
     expect(fake.createConcept).toHaveBeenCalledTimes(1);
 
@@ -1252,7 +1259,7 @@ describe('PracticeModel recall and confirmation', () => {
     fake.refresh.mockImplementationOnce(() => refresh.promise);
     fake.recordAttempt.mockRejectedValueOnce(
       new PracticeWriteError(
-        'The daemon could not confirm the save. Refresh the plan before trying again.',
+        'The daemon could not confirm the save. Refresh and check progress before trying again.',
         'uncertain',
       ),
     );
@@ -1268,7 +1275,7 @@ describe('PracticeModel recall and confirmation', () => {
     expect(model.writeInFlight).toBe(false);
     expect(model.attemptAccepted).toBe(false);
     expect(model.saveError).toBe(
-      'The daemon could not confirm the save. Refresh the plan before trying again.',
+      'The daemon could not confirm the save. Refresh and check progress before trying again.',
     );
     expect(model.draft).toBe('unsure answer');
     expect(model.outcome).toBe('partial');

@@ -5,9 +5,11 @@ import {
   closeContext as closeRegistryContext,
   registerDestination as registerRegistryDestination,
   removeDestination as removeRegistryDestination,
+  releaseAttachmentUri,
   requestContext as requestRegistryContext,
   safeModelReason,
   selectDestination as selectRegistryDestination,
+  type ComposerAttachment,
   type ModelOption,
   type ModelSelection,
   type ShellDestination,
@@ -28,13 +30,13 @@ import { UnavailableWorkspaceSource, type WorkspaceSource } from './workspace-so
 
 export type SessionsStatus = 'idle' | 'loading' | 'ready' | 'error';
 export type SessionLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
+export type RetryTarget = 'draft' | 'previous';
 
 export const SHELL_SESSIONS_ERROR =
   'Session history could not be loaded. Check the connection and try again.';
 export const SHELL_SESSION_ERROR = 'This session could not be loaded. Try again.';
 export const SHELL_SEND_ERROR =
   'The message could not be sent. Check the connection and try again.';
-export const SHELL_NO_SESSION_REASON = 'Start or select a session before sending.';
 export const SHELL_BUSY_REASON =
   'Wait for the current response to finish or stop it before sending.';
 export const SHELL_EMPTY_DRAFT_REASON = 'Type a message before sending.';
@@ -47,22 +49,41 @@ export const SHELL_MODEL_UNAVAILABLE_REASON =
 export const SHELL_MODEL_NOT_CONFIGURED_REASON =
   'The selected model is no longer configured. Choose another model.';
 
+interface SubmissionPayload {
+  readonly text: string;
+  readonly attachments: readonly ComposerAttachment[];
+}
+
+interface PendingSend extends SubmissionPayload {
+  readonly controller: AbortController;
+  readonly revision: number;
+  readonly retryingRetained: boolean;
+}
+
 interface SessionEntry {
   readonly messages: readonly ShellMessage[];
   readonly status: SessionLoadStatus;
   readonly error: string | null;
   readonly sendError: string | null;
+  readonly failedSubmission: SubmissionPayload | null;
+  readonly restoredFailure: boolean;
+  readonly contextUsedTokens: number | null;
   readonly busy: boolean;
 }
 
 const NEW_SESSION_TITLE = 'New session';
+const BRANCH_TITLE_PREFIX = 'Branch of ';
 const EMPTY_MESSAGES: readonly ShellMessage[] = [];
 const EMPTY_SELECTION: ModelSelection = {};
+const EMPTY_ATTACHMENTS: readonly ComposerAttachment[] = [];
 const EMPTY_ENTRY: SessionEntry = {
   messages: EMPTY_MESSAGES,
   status: 'idle',
   error: null,
   sendError: null,
+  failedSubmission: null,
+  restoredFailure: false,
+  contextUsedTokens: null,
   busy: false,
 };
 
@@ -77,8 +98,16 @@ export class ShellModel {
   sessionsStatus: SessionsStatus = 'idle';
   sessionsError: string | null = null;
   activeSessionId: string | null = null;
+  homeDraft = '';
+  homeSelection: ModelSelection = EMPTY_SELECTION;
+  homeAttachments: readonly ComposerAttachment[] = EMPTY_ATTACHMENTS;
   private readonly drafts = observable.map<string, string>();
+  private readonly sessionAttachments = observable.map<string, readonly ComposerAttachment[]>(
+    undefined,
+    { deep: false },
+  );
   private readonly sessionData = observable.map<string, SessionEntry>(undefined, { deep: false });
+  private readonly draftRevisions = new Map<string, number>();
   modelCatalog: readonly ModelOption[] = [];
   private readonly modelSelections = observable.map<string, ModelSelection>(undefined, {
     deep: false,
@@ -90,7 +119,11 @@ export class ShellModel {
   private readonly source: WorkspaceSource;
   private readonly localSessionIds = new Set<string>();
   private readonly sendControllers = new Map<string, AbortController>();
+  private readonly pendingSends = new Map<string, PendingSend>();
+  // Accepted submissions move from pending ownership to the session transcript.
+  private readonly acceptedAttachments = new Map<string, ReadonlyMap<string, ComposerAttachment>>();
   private localSessionCounter = 0;
+  private homeSubmitting = false;
   private disposed = false;
 
   constructor(source: WorkspaceSource = new UnavailableWorkspaceSource()) {
@@ -102,17 +135,24 @@ export class ShellModel {
       sessionsStatus: observableRef,
       sessionsError: observableRef,
       activeSessionId: observableRef,
+      homeDraft: observableRef,
+      homeSelection: observableRef,
+      homeAttachments: observableRef,
       modelCatalog: observableRef,
       modelMenuRequest: observableRef,
       registry: observableRef,
       desktopStatus: observableRef,
       sidebarSessions: computed,
       activeDraft: computed,
+      activeAttachments: computed,
       activeSessionTitle: computed,
       activeSessionMessages: computed,
       activeSessionStatus: computed,
       activeSessionError: computed,
       activeSendError: computed,
+      activeRetryTarget: computed,
+      activeRetryDisabledReason: computed,
+      activeContextUsedTokens: computed,
       activeBusy: computed,
       defaultModelSelection: computed,
       activeModelSelection: computed,
@@ -132,12 +172,18 @@ export class ShellModel {
       selectSession: actionBound,
       loadSession: actionBound,
       newSession: actionBound,
+      forkSession: actionBound,
       setDraft: actionBound,
+      setHomeDraft: actionBound,
+      setAttachments: actionBound,
+      setHomeAttachments: actionBound,
       updateDraft: actionBound,
       send: actionBound,
+      retry: actionBound,
       stop: actionBound,
       updateModelCatalog: actionBound,
       selectModel: actionBound,
+      selectHomeModel: actionBound,
       registerDestination: actionBound,
       selectDestination: actionBound,
       removeDestination: actionBound,
@@ -159,7 +205,12 @@ export class ShellModel {
   }
 
   get activeDraft(): string {
-    return this.activeSessionId === null ? '' : this.draftFor(this.activeSessionId);
+    return this.activeSessionId === null ? this.homeDraft : this.draftFor(this.activeSessionId);
+  }
+
+  get activeAttachments(): readonly ComposerAttachment[] {
+    const id = this.activeSessionId;
+    return id === null ? this.homeAttachments : this.attachmentsFor(id);
   }
 
   get activeSessionTitle(): string | null {
@@ -187,6 +238,21 @@ export class ShellModel {
     return id === null ? null : (this.sessionData.get(id)?.sendError ?? null);
   }
 
+  get activeRetryTarget(): RetryTarget | null {
+    const id = this.activeSessionId;
+    return id === null ? null : this.retryTargetFor(id);
+  }
+
+  get activeRetryDisabledReason(): string | null {
+    const id = this.activeSessionId;
+    return id === null ? null : this.retryDisabledReasonFor(id);
+  }
+
+  get activeContextUsedTokens(): number | undefined {
+    const id = this.activeSessionId;
+    return id === null ? undefined : this.contextUsedTokensFor(id);
+  }
+
   get activeBusy(): boolean {
     const id = this.activeSessionId;
     return id === null ? false : this.isBusy(id);
@@ -199,26 +265,28 @@ export class ShellModel {
 
   get activeModelSelection(): ModelSelection {
     const id = this.activeSessionId;
-    return id === null ? EMPTY_SELECTION : this.modelSelectionFor(id);
+    if (id === null) {
+      return this.homeSelection.modelId === undefined
+        ? this.defaultModelSelection
+        : this.homeSelection;
+    }
+    return this.modelSelectionFor(id);
   }
 
   get usableModel(): ModelOption | null {
-    const id = this.activeSessionId;
-    return id === null ? null : this.usableModelFor(id);
+    return this.usableModelForSelection(this.activeModelSelection);
   }
 
   get modelUnavailableReason(): string | null {
-    const id = this.activeSessionId;
-    return id === null ? SHELL_NO_SESSION_REASON : this.modelReason(id);
+    return this.modelReasonForSelection(this.activeModelSelection);
   }
 
   get sendDisabledReason(): string | null {
     const id = this.activeSessionId;
-    if (id === null) return SHELL_NO_SESSION_REASON;
-    if (this.isBusy(id)) return SHELL_BUSY_REASON;
-    const modelReason = this.modelReason(id);
+    if (id !== null && this.isBusy(id)) return SHELL_BUSY_REASON;
+    const modelReason = this.modelReasonForSelection(this.activeModelSelection);
     if (modelReason !== null) return modelReason;
-    return this.draftFor(id).trim().length === 0 ? SHELL_EMPTY_DRAFT_REASON : null;
+    return this.activeDraft.trim().length === 0 ? SHELL_EMPTY_DRAFT_REASON : null;
   }
 
   get canSend(): boolean {
@@ -294,14 +362,22 @@ export class ShellModel {
     try {
       const session = await this.source.loadSession(id);
       if (this.disposed) return;
+      const previousAccepted = this.acceptedAttachments.get(id);
+      const replacedAttachments = [
+        ...(previousAccepted?.values() ?? []),
+        ...this.entryFor(id).messages.flatMap((message) => message.attachments ?? []),
+      ];
       runInAction(() => {
         this.patchSession(id, {
           messages: session.messages,
           status: 'ready',
           error: null,
+          contextUsedTokens: session.contextUsedTokens ?? null,
         });
+        this.acceptedAttachments.delete(id);
         this.upsertSummary(id, session.title);
       });
+      this.releaseUnowned(replacedAttachments);
     } catch {
       if (this.disposed) return;
       runInAction(() => {
@@ -311,14 +387,40 @@ export class ShellModel {
   }
 
   newSession(): string {
-    let id: string;
-    do {
-      this.localSessionCounter += 1;
-      id = `local-session-${this.localSessionCounter}`;
-    } while (this.sessions.some((session) => session.id === id));
-    this.localSessionIds.add(id);
+    const id = this.nextLocalSessionId();
     this.sessions = [{ id, title: NEW_SESSION_TITLE, busy: false }, ...this.sessions];
     this.patchSession(id, { status: 'ready', busy: false });
+    this.activeSessionId = id;
+    return id;
+  }
+
+  /** Creates an independent local branch ending at the selected message, without sending. */
+  forkSession(sourceSessionId: string, messageId: string): string | null {
+    if (this.disposed) return null;
+    const source = this.entryFor(sourceSessionId);
+    const messageIndex = source.messages.findIndex((message) => message.id === messageId);
+    if (messageIndex < 0) return null;
+    const summary = this.sessions.find((session) => session.id === sourceSessionId);
+    const sourceTitle = summary?.title ?? NEW_SESSION_TITLE;
+    const id = this.nextLocalSessionId();
+    const title = `${BRANCH_TITLE_PREFIX}${sourceTitle}`;
+    const forkSummary: ShellSessionSummary =
+      summary?.goal === undefined
+        ? { id, title, busy: false }
+        : { id, title, busy: false, goal: summary.goal };
+    this.sessions = [forkSummary, ...this.sessions];
+    this.patchSession(id, {
+      messages: source.messages.slice(0, messageIndex + 1),
+      status: 'ready',
+      busy: false,
+      error: null,
+      sendError: null,
+      failedSubmission: null,
+      restoredFailure: false,
+      contextUsedTokens: null,
+    });
+    const selection = this.modelSelectionFor(sourceSessionId);
+    if (selection.modelId !== undefined) this.modelSelections.set(id, { ...selection });
     this.activeSessionId = id;
     return id;
   }
@@ -328,16 +430,42 @@ export class ShellModel {
   }
 
   setDraft(sessionId: string, text: string): void {
-    if (text.length === 0) this.drafts.delete(sessionId);
-    else this.drafts.set(sessionId, text);
+    this.setDraftValue(sessionId, text);
+    this.bumpDraftRevision(sessionId);
+  }
+
+  setHomeDraft(text: string): void {
+    this.homeDraft = text;
+  }
+
+  attachmentsFor(sessionId: string): readonly ComposerAttachment[] {
+    return this.sessionAttachments.get(sessionId) ?? EMPTY_ATTACHMENTS;
+  }
+
+  setAttachments(sessionId: string, items: readonly ComposerAttachment[]): void {
+    const previous = this.attachmentsFor(sessionId);
+    this.setAttachmentsValue(sessionId, items);
+    this.bumpDraftRevision(sessionId);
+    this.releaseUnowned(previous);
+  }
+
+  setHomeAttachments(items: readonly ComposerAttachment[]): void {
+    const previous = this.homeAttachments;
+    this.homeAttachments = items.length === 0 ? EMPTY_ATTACHMENTS : [...items];
+    this.releaseUnowned(previous);
   }
 
   updateDraft(text: string): void {
-    if (this.activeSessionId !== null) this.setDraft(this.activeSessionId, text);
+    if (this.activeSessionId === null) this.setHomeDraft(text);
+    else this.setDraft(this.activeSessionId, text);
   }
 
   messagesFor(sessionId: string): readonly ShellMessage[] {
     return this.entryFor(sessionId).messages;
+  }
+
+  contextUsedTokensFor(sessionId: string): number | undefined {
+    return this.entryFor(sessionId).contextUsedTokens ?? undefined;
   }
 
   isBusy(sessionId: string): boolean {
@@ -346,40 +474,53 @@ export class ShellModel {
   }
 
   async send(): Promise<void> {
+    if (this.disposed) return;
     const id = this.activeSessionId;
-    const model = this.usableModel;
-    if (this.disposed || id === null || !model || !this.canSend) return;
-    const content = this.activeDraft;
-    const level = this.activeModelSelection.reasoningLevel;
-    const levels = model.reasoningLevels;
-    const reasoningLevel = level && levels?.includes(level) ? level : levels?.[0];
-    this.setDraft(id, '');
-
-    const controller = new AbortController();
-    this.sendControllers.set(id, controller);
-    this.patchSession(id, { busy: true, sendError: null });
-    try {
-      await this.source.sendMessage(
-        id,
-        content,
-        { modelId: model.id, reasoningLevel },
-        controller.signal,
-      );
-    } catch {
-      if (this.disposed || controller.signal.aborted) return;
-      if (this.sendControllers.get(id) !== controller) return;
-      runInAction(() => {
-        this.patchSession(id, { sendError: SHELL_SEND_ERROR });
-        if (!this.drafts.has(id)) this.setDraft(id, content);
-      });
-    } finally {
-      if (!this.disposed && this.sendControllers.get(id) === controller) {
-        this.sendControllers.delete(id);
-        runInAction(() => {
-          this.patchSession(id, { busy: false });
-        });
-      }
+    if (id === null) {
+      await this.submitHome();
+      return;
     }
+    const content = this.draftFor(id);
+    if (this.isBusy(id) || this.modelReason(id) !== null || content.trim().length === 0) return;
+    await this.dispatchSend(id, { text: content, attachments: this.attachmentsFor(id) }, 'consume');
+  }
+
+  async retry(sessionId?: string): Promise<void> {
+    if (this.disposed) return;
+    const id = sessionId ?? this.activeSessionId;
+    if (id === null) {
+      await this.submitHome();
+      return;
+    }
+    if (this.isBusy(id) || this.modelReason(id) !== null) return;
+    const entry = this.entryFor(id);
+    if (entry.failedSubmission !== null) {
+      if (entry.failedSubmission.text.trim().length === 0) return;
+      await this.dispatchSend(id, entry.failedSubmission, 'retained');
+      return;
+    }
+    const content = this.draftFor(id);
+    if (content.trim().length === 0) return;
+    await this.dispatchSend(id, { text: content, attachments: this.attachmentsFor(id) }, 'consume');
+  }
+
+  retryTargetFor(sessionId: string): RetryTarget | null {
+    const entry = this.entryFor(sessionId);
+    if (entry.sendError === null) return null;
+    if (entry.failedSubmission !== null) return 'previous';
+    return entry.restoredFailure ? 'draft' : null;
+  }
+
+  retryDisabledReasonFor(sessionId: string): string | null {
+    if (this.retryTargetFor(sessionId) === null) return null;
+    if (this.isBusy(sessionId)) return SHELL_BUSY_REASON;
+    const modelReason = this.modelReason(sessionId);
+    if (modelReason !== null) return modelReason;
+    const entry = this.entryFor(sessionId);
+    if (entry.failedSubmission !== null) {
+      return entry.failedSubmission.text.trim().length === 0 ? SHELL_EMPTY_DRAFT_REASON : null;
+    }
+    return this.draftFor(sessionId).trim().length === 0 ? SHELL_EMPTY_DRAFT_REASON : null;
   }
 
   stop(sessionId?: string): void {
@@ -387,9 +528,27 @@ export class ShellModel {
     if (id === null) return;
     const controller = this.sendControllers.get(id);
     if (!controller) return;
+    const pending = this.pendingSends.get(id);
     this.sendControllers.delete(id);
-    this.patchSession(id, { busy: false });
+    this.pendingSends.delete(id);
+    runInAction(() => {
+      if (pending?.retryingRetained) {
+        const entry = this.entryFor(id);
+        this.patchSession(id, {
+          busy: false,
+          sendError: SHELL_SEND_ERROR,
+          failedSubmission: entry.failedSubmission ?? {
+            text: pending.text,
+            attachments: pending.attachments,
+          },
+          restoredFailure: false,
+        });
+      } else {
+        this.patchSession(id, { busy: false });
+      }
+    });
     controller.abort();
+    if (pending !== undefined) this.releaseUnowned(pending.attachments);
   }
 
   modelSelectionFor(sessionId: string): ModelSelection {
@@ -397,11 +556,7 @@ export class ShellModel {
   }
 
   usableModelFor(sessionId: string): ModelOption | null {
-    if (this.modelCatalog.length === 0) return null;
-    const selection = this.modelSelectionFor(sessionId);
-    if (selection.modelId === undefined) return null;
-    const option = this.modelCatalog.find((item) => item.id === selection.modelId);
-    return option?.status === 'ready' ? option : null;
+    return this.usableModelForSelection(this.modelSelectionFor(sessionId));
   }
 
   updateModelCatalog(options: readonly ModelOption[]): void {
@@ -409,22 +564,13 @@ export class ShellModel {
   }
 
   selectModel(sessionId: string, selection: ModelSelection): void {
-    if (selection.modelId === undefined) {
-      this.modelSelections.delete(sessionId);
-      return;
-    }
-    const option = this.modelCatalog.find((item) => item.id === selection.modelId);
-    const level =
-      selection.reasoningLevel !== undefined &&
-      option?.reasoningLevels?.includes(selection.reasoningLevel) === true
-        ? selection.reasoningLevel
-        : undefined;
-    this.modelSelections.set(
-      sessionId,
-      level === undefined
-        ? { modelId: selection.modelId }
-        : { modelId: selection.modelId, reasoningLevel: level },
-    );
+    const next = this.normalizedSelection(selection);
+    if (next.modelId === undefined) this.modelSelections.delete(sessionId);
+    else this.modelSelections.set(sessionId, next);
+  }
+
+  selectHomeModel(selection: ModelSelection): void {
+    this.homeSelection = this.normalizedSelection(selection);
   }
 
   registerDestination(destination: ShellDestination): void {
@@ -454,11 +600,30 @@ export class ShellModel {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    const owned = this.ownedAttachments();
     for (const [id, controller] of this.sendControllers) {
       this.patchSession(id, { busy: false });
       controller.abort();
     }
     this.sendControllers.clear();
+    this.pendingSends.clear();
+    this.acceptedAttachments.clear();
+    this.sessionAttachments.clear();
+    this.homeAttachments = EMPTY_ATTACHMENTS;
+    for (const id of this.sessionData.keys()) {
+      this.patchSession(id, {
+        busy: false,
+        sendError: null,
+        failedSubmission: null,
+        restoredFailure: false,
+      });
+    }
+    const released = new Set<string>();
+    for (const attachment of owned) {
+      if (released.has(attachment.uri)) continue;
+      released.add(attachment.uri);
+      releaseAttachmentUri(attachment.uri);
+    }
   }
 
   private entryFor(id: string): SessionEntry {
@@ -469,6 +634,128 @@ export class ShellModel {
     this.sessionData.set(id, { ...this.entryFor(id), ...patch });
   }
 
+  private setDraftValue(sessionId: string, text: string): void {
+    if (text.length === 0) this.drafts.delete(sessionId);
+    else this.drafts.set(sessionId, text);
+  }
+
+  private setAttachmentsValue(sessionId: string, items: readonly ComposerAttachment[]): void {
+    if (items.length === 0) this.sessionAttachments.delete(sessionId);
+    else this.sessionAttachments.set(sessionId, [...items]);
+  }
+
+  private bumpDraftRevision(sessionId: string): number {
+    const next = (this.draftRevisions.get(sessionId) ?? 0) + 1;
+    this.draftRevisions.set(sessionId, next);
+    return next;
+  }
+
+  private draftRevision(sessionId: string): number {
+    return this.draftRevisions.get(sessionId) ?? 0;
+  }
+
+  private isCurrentSend(id: string, controller: AbortController): boolean {
+    return (
+      !this.disposed && !controller.signal.aborted && this.sendControllers.get(id) === controller
+    );
+  }
+
+  private recordSendFailure(id: string, pending: PendingSend): void {
+    runInAction(() => {
+      if (pending.retryingRetained) {
+        this.patchSession(id, {
+          sendError: SHELL_SEND_ERROR,
+          failedSubmission: {
+            text: pending.text,
+            attachments: pending.attachments,
+          },
+          restoredFailure: false,
+        });
+        return;
+      }
+      if (this.draftRevision(id) === pending.revision) {
+        this.setDraftValue(id, pending.text);
+        this.setAttachmentsValue(id, pending.attachments);
+        this.bumpDraftRevision(id);
+        this.patchSession(id, {
+          sendError: SHELL_SEND_ERROR,
+          failedSubmission: null,
+          restoredFailure: true,
+        });
+        return;
+      }
+      this.patchSession(id, {
+        sendError: SHELL_SEND_ERROR,
+        failedSubmission: {
+          text: pending.text,
+          attachments: pending.attachments,
+        },
+        restoredFailure: false,
+      });
+    });
+  }
+
+  private clearFailureState(id: string): void {
+    const failed = this.entryFor(id).failedSubmission;
+    this.patchSession(id, {
+      sendError: null,
+      failedSubmission: null,
+      restoredFailure: false,
+    });
+    if (failed !== null) this.releaseUnowned(failed.attachments);
+  }
+
+  private attachmentOwned(id: string): boolean {
+    if ([...this.acceptedAttachments.values()].some((accepted) => accepted.has(id))) return true;
+    const has = (items: readonly ComposerAttachment[] | undefined): boolean =>
+      items?.some((item) => item.id === id) === true;
+    if (has(this.homeAttachments)) return true;
+    for (const items of this.sessionAttachments.values()) {
+      if (has(items)) return true;
+    }
+    for (const pending of this.pendingSends.values()) {
+      if (has(pending.attachments)) return true;
+    }
+    for (const entry of this.sessionData.values()) {
+      if (entry.failedSubmission !== null && has(entry.failedSubmission.attachments)) return true;
+      if (entry.messages.some((message) => has(message.attachments))) return true;
+    }
+    return false;
+  }
+
+  private releaseUnowned(items: readonly ComposerAttachment[]): void {
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      if (!this.attachmentOwned(item.id)) releaseAttachmentUri(item.uri);
+    }
+  }
+
+  private ownedAttachments(): readonly ComposerAttachment[] {
+    const owned = [...this.homeAttachments];
+    for (const accepted of this.acceptedAttachments.values()) owned.push(...accepted.values());
+    for (const items of this.sessionAttachments.values()) owned.push(...items);
+    for (const pending of this.pendingSends.values()) owned.push(...pending.attachments);
+    for (const entry of this.sessionData.values()) {
+      if (entry.failedSubmission !== null) owned.push(...entry.failedSubmission.attachments);
+      for (const message of entry.messages) {
+        if (message.attachments) owned.push(...message.attachments);
+      }
+    }
+    return owned;
+  }
+
+  private nextLocalSessionId(): string {
+    let id: string;
+    do {
+      this.localSessionCounter += 1;
+      id = `local-session-${this.localSessionCounter}`;
+    } while (this.sessions.some((session) => session.id === id));
+    this.localSessionIds.add(id);
+    return id;
+  }
+
   private upsertSummary(id: string, title: string): void {
     const exists = this.sessions.some((item) => item.id === id);
     this.sessions = exists
@@ -477,12 +764,149 @@ export class ShellModel {
   }
 
   private modelReason(sessionId: string): string | null {
+    return this.modelReasonForSelection(this.modelSelectionFor(sessionId));
+  }
+
+  private modelReasonForSelection(selection: ModelSelection): string | null {
     if (this.modelCatalog.length === 0) return SHELL_NO_MODEL_REASON;
-    const selection = this.modelSelectionFor(sessionId);
     if (selection.modelId === undefined) return SHELL_NO_USABLE_MODEL_REASON;
     const option = this.modelCatalog.find((item) => item.id === selection.modelId);
     if (!option) return SHELL_MODEL_NOT_CONFIGURED_REASON;
     if (option.status === 'ready') return null;
     return safeModelReason(option.unavailableReason, SHELL_MODEL_UNAVAILABLE_REASON);
+  }
+
+  private usableModelForSelection(selection: ModelSelection): ModelOption | null {
+    if (selection.modelId === undefined) return null;
+    const option = this.modelCatalog.find((item) => item.id === selection.modelId);
+    return option?.status === 'ready' ? option : null;
+  }
+
+  private normalizedSelection(selection: ModelSelection): ModelSelection {
+    if (selection.modelId === undefined) return EMPTY_SELECTION;
+    const option = this.modelCatalog.find((item) => item.id === selection.modelId);
+    const level =
+      selection.reasoningLevel !== undefined &&
+      option?.reasoningLevels?.includes(selection.reasoningLevel) === true
+        ? selection.reasoningLevel
+        : undefined;
+    return level === undefined
+      ? { modelId: selection.modelId }
+      : { modelId: selection.modelId, reasoningLevel: level };
+  }
+
+  private async submitHome(): Promise<void> {
+    if (this.homeSubmitting || this.disposed) return;
+    if (this.modelReasonForSelection(this.activeModelSelection) !== null) return;
+    if (this.homeDraft.trim().length === 0) return;
+    const content = this.homeDraft;
+    const selection = this.normalizedSelection(this.activeModelSelection);
+    const attachments = this.homeAttachments;
+    this.homeSubmitting = true;
+    try {
+      const id = this.newSession();
+      this.setDraft(id, content);
+      this.selectModel(id, selection);
+      this.setAttachments(id, attachments);
+      this.homeDraft = '';
+      this.homeSelection = EMPTY_SELECTION;
+      this.homeAttachments = EMPTY_ATTACHMENTS;
+      await this.dispatchSend(id, { text: content, attachments }, 'consume');
+    } finally {
+      this.homeSubmitting = false;
+    }
+  }
+
+  private startPendingSend(
+    id: string,
+    payload: SubmissionPayload,
+    mode: 'consume' | 'retained',
+  ): PendingSend {
+    let revision = this.draftRevision(id);
+    let previousAttachments: readonly ComposerAttachment[] = EMPTY_ATTACHMENTS;
+    if (mode === 'consume') {
+      this.clearFailureState(id);
+      previousAttachments = this.attachmentsFor(id);
+      this.setDraftValue(id, '');
+      this.setAttachmentsValue(id, EMPTY_ATTACHMENTS);
+      revision = this.bumpDraftRevision(id);
+    } else {
+      this.patchSession(id, { sendError: null, restoredFailure: false });
+    }
+    const controller = new AbortController();
+    const pending: PendingSend = {
+      text: payload.text,
+      attachments: [...payload.attachments],
+      controller,
+      revision,
+      retryingRetained: mode === 'retained',
+    };
+    this.sendControllers.set(id, controller);
+    this.pendingSends.set(id, pending);
+    if (mode === 'consume') this.releaseUnowned(previousAttachments);
+    this.patchSession(id, {
+      busy: true,
+      sendError: null,
+      ...(mode === 'consume' ? { failedSubmission: null, restoredFailure: false } : {}),
+    });
+    return pending;
+  }
+
+  private finishPendingSend(id: string, pending: PendingSend, succeeded: boolean): void {
+    if (this.disposed || this.sendControllers.get(id) !== pending.controller) return;
+    this.sendControllers.delete(id);
+    this.pendingSends.delete(id);
+    if (succeeded && pending.attachments.length > 0) {
+      // WorkspaceSource.sendMessage returns void and the transcript belongs to the source.
+      // Accepted attachments belong to that session's transcript until it is replaced.
+      // Record ownership before notifying observers so a reaction cannot dispose them unowned.
+      const accepted = new Map(this.acceptedAttachments.get(id) ?? []);
+      for (const attachment of pending.attachments) {
+        accepted.set(attachment.id, attachment);
+      }
+      this.acceptedAttachments.set(id, accepted);
+    }
+    runInAction(() => {
+      this.patchSession(id, { busy: false });
+    });
+  }
+
+  private async dispatchSend(
+    id: string,
+    payload: SubmissionPayload,
+    mode: 'consume' | 'retained',
+  ): Promise<void> {
+    if (this.disposed) return;
+    const model = this.usableModelFor(id);
+    if (model === null || this.isBusy(id)) return;
+    const level = this.modelSelectionFor(id).reasoningLevel;
+    const levels = model.reasoningLevels;
+    const reasoningLevel = level && levels?.includes(level) ? level : levels?.[0];
+    const pending = this.startPendingSend(id, payload, mode);
+    let outcome: 'success' | 'failure' | null = null;
+    try {
+      await this.source.sendMessage(
+        id,
+        pending.text,
+        { modelId: model.id, reasoningLevel },
+        pending.controller.signal,
+        pending.attachments.length > 0 ? pending.attachments : undefined,
+      );
+      if (!this.isCurrentSend(id, pending.controller)) return;
+      outcome = 'success';
+      runInAction(() => {
+        this.patchSession(id, {
+          sendError: null,
+          failedSubmission: null,
+          restoredFailure: false,
+        });
+      });
+    } catch {
+      if (!this.isCurrentSend(id, pending.controller)) return;
+      outcome = 'failure';
+      this.recordSendFailure(id, pending);
+    } finally {
+      this.finishPendingSend(id, pending, outcome === 'success');
+    }
   }
 }

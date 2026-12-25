@@ -2,27 +2,38 @@
  * Copyright 2025-present Mohamed Boudra.
  * Modifications Copyright 2026 Ophinion contributors.
  * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
- * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef,
+ * packages/app/src/styles/theme.ts and packages/app/src/styles/theme-contrast.test.ts
+ * (semantic role validation and contrast gates).
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { contrastRatio, isHexColor, mixHexColors } from './contrast';
+import { contrastRatio, isHexColor, mixHexColors } from './contrast.ts';
 import type { Colors } from './index';
 
 export const COLOR_ROLES = [
   'surface0',
   'surface1',
   'surface2',
+  'sidebar',
+  'sidebarHover',
+  'sidebarSelected',
+  'messageUser',
+  'composer',
+  'composerBorder',
   'foreground',
   'foregroundMuted',
   'accent',
   'onAccent',
   'accentSoft',
+  'interactionPressed',
   'border',
   'borderControl',
   'borderFocus',
   'statusSuccess',
   'statusDanger',
+  'stop',
+  'onStop',
   'statusWarning',
   'backdrop',
   'ocean',
@@ -36,8 +47,19 @@ export type ColorRole = (typeof COLOR_ROLES)[number];
 
 export type ColorValidationResult = { ok: true; colors: Colors } | { ok: false; reason: string };
 
-const TEXT_SURFACES = ['surface0', 'surface1', 'surface2', 'accentSoft'] as const;
-const CONTROL_SURFACES = ['surface0', 'surface1', 'surface2'] as const;
+const TEXT_SURFACES = [
+  'surface0',
+  'surface1',
+  'surface2',
+  'sidebar',
+  'sidebarHover',
+  'sidebarSelected',
+  'messageUser',
+  'composer',
+  'accentSoft',
+  'interactionPressed',
+] as const;
+const CONTROL_SURFACES = TEXT_SURFACES;
 const TEXT_THRESHOLD = 4.5;
 const NON_TEXT_THRESHOLD = 3;
 const HOVER_OVERLAY_ALPHA = 0.08;
@@ -96,16 +118,25 @@ function snapshotColors(input: Record<string, unknown>): Colors {
     surface0: readColor(input, 'surface0'),
     surface1: readColor(input, 'surface1'),
     surface2: readColor(input, 'surface2'),
+    sidebar: readColor(input, 'sidebar'),
+    sidebarHover: readColor(input, 'sidebarHover'),
+    sidebarSelected: readColor(input, 'sidebarSelected'),
+    messageUser: readColor(input, 'messageUser'),
+    composer: readColor(input, 'composer'),
+    composerBorder: readColor(input, 'composerBorder'),
     foreground: readColor(input, 'foreground'),
     foregroundMuted: readColor(input, 'foregroundMuted'),
     accent: readColor(input, 'accent'),
     onAccent: readColor(input, 'onAccent'),
     accentSoft: readColor(input, 'accentSoft'),
+    interactionPressed: readColor(input, 'interactionPressed'),
     border: readColor(input, 'border'),
     borderControl: readColor(input, 'borderControl'),
     borderFocus: readColor(input, 'borderFocus'),
     statusSuccess: readColor(input, 'statusSuccess'),
     statusDanger: readColor(input, 'statusDanger'),
+    stop: readColor(input, 'stop'),
+    onStop: readColor(input, 'onStop'),
     statusWarning: readColor(input, 'statusWarning'),
     backdrop: readColor(input, 'backdrop'),
     ocean: readColor(input, 'ocean'),
@@ -171,6 +202,8 @@ function checkControlStates(colors: Colors): string | undefined {
 }
 
 function checkNonTextContrast(colors: Colors): string | undefined {
+  const stopFailure = checkPair(colors, 'onStop', 'stop', NON_TEXT_THRESHOLD);
+  if (stopFailure) return stopFailure;
   for (const surface of CONTROL_SURFACES) {
     const failure = checkPair(colors, 'borderControl', surface, NON_TEXT_THRESHOLD);
     if (failure) return failure;

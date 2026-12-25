@@ -6,19 +6,17 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { useEffect, useId, useRef, type CSSProperties, type MouseEvent } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { View } from 'react-native';
 
 import { useLayout } from '../../../environment';
-import { spacing } from '../../../tokens';
 import { ThemeSurface } from '../../../theme';
-import { AdaptiveModalSheetContent } from './sheet-content';
+import { AdaptiveModalSheetView } from './adaptive-modal-sheet-view';
+import { useOverlayPresence } from './overlay-motion';
 import type { AdaptiveModalSheetProps } from './types';
 
 const OVERLAY_ROOT_ID = 'overlay-root';
 const DIALOG_STYLE_ID = 'ophinion-dialog-backdrop';
-const BACKDROP_ALPHA = '55%';
 
 function getOverlayRoot(): HTMLElement {
   const existing = document.getElementById(OVERLAY_ROOT_ID);
@@ -38,7 +36,7 @@ function ensureBackdropStyle() {
   if (document.getElementById(DIALOG_STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = DIALOG_STYLE_ID;
-  style.textContent = `dialog[data-ophinion-dialog]::backdrop { background-color: color-mix(in srgb, var(--backdrop) ${BACKDROP_ALPHA}, transparent); }`;
+  style.textContent = 'dialog[data-ophinion-dialog]::backdrop { background-color: transparent; }';
   document.head.appendChild(style);
 }
 
@@ -104,18 +102,46 @@ const DIALOG_STYLE: CSSProperties = {
 
 /** Web host: a native modal dialog in the top layer inside the shared themed portal root. */
 export function AdaptiveModalSheet(props: AdaptiveModalSheetProps) {
-  if (!props.open) return null;
-  return <OpenAdaptiveModalSheet {...props} />;
+  const [mounted, setMounted] = useState(props.open);
+  useEffect(() => {
+    if (props.open) setMounted(true);
+  }, [props.open]);
+  if (!props.open && !mounted) return null;
+  return <OpenAdaptiveModalSheet {...props} onExited={() => setMounted(false)} />;
 }
 
-function OpenAdaptiveModalSheet({ title, onClose, children, footer }: AdaptiveModalSheetProps) {
+interface OpenAdaptiveModalSheetProps extends AdaptiveModalSheetProps {
+  onExited: () => void;
+}
+
+function OpenAdaptiveModalSheet({
+  open,
+  title,
+  subtitle,
+  onClose,
+  children,
+  footer,
+  dismissible = true,
+  snapPoints,
+  onExited,
+}: OpenAdaptiveModalSheetProps) {
   const layout = useLayout();
-  const { compact, insets, keyboardInset, height } = layout;
+  const { compact } = layout;
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
+  const openRef = useRef(open);
+  const dismissibleRef = useRef(dismissible);
   onCloseRef.current = onClose;
+  openRef.current = open;
+  dismissibleRef.current = dismissible;
+  const { shown } = useOverlayPresence({
+    open,
+    rendered: true,
+    compact,
+    onExited,
+  });
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -130,7 +156,7 @@ function OpenAdaptiveModalSheet({ title, onClose, children, footer }: AdaptiveMo
     }
     const onNativeCancel = (event: Event) => {
       event.preventDefault();
-      onCloseRef.current();
+      if (openRef.current && dismissibleRef.current) onCloseRef.current();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Tab') return;
@@ -174,32 +200,6 @@ function OpenAdaptiveModalSheet({ title, onClose, children, footer }: AdaptiveMo
     };
   }, []);
 
-  const bottomClearance = insets.bottom + keyboardInset;
-  const topPadding = insets.top + spacing[4];
-  const containerPadding = compact
-    ? {
-        paddingTop: topPadding,
-        paddingBottom: keyboardInset,
-        paddingLeft: insets.left,
-        paddingRight: insets.right,
-      }
-    : {
-        paddingTop: topPadding,
-        paddingBottom: bottomClearance + spacing[4],
-        paddingLeft: insets.left + spacing[4],
-        paddingRight: insets.right + spacing[4],
-      };
-  const maxHeight = Math.max(
-    0,
-    height - containerPadding.paddingTop - containerPadding.paddingBottom,
-  );
-
-  function handleClick(event: MouseEvent<HTMLDialogElement>) {
-    const target = event.target as Element;
-    const container = event.currentTarget.firstElementChild;
-    if (target === event.currentTarget || target === container) onCloseRef.current();
-  }
-
   return createPortal(
     <ThemeSurface>
       <dialog
@@ -210,24 +210,25 @@ function OpenAdaptiveModalSheet({ title, onClose, children, footer }: AdaptiveMo
         tabIndex={-1}
         aria-modal="true"
         aria-labelledby={titleId}
-        onClick={handleClick}
+        onClick={(event) => {
+          if (event.target === event.currentTarget && openRef.current && dismissibleRef.current) {
+            onCloseRef.current();
+          }
+        }}
       >
-        <View
-          className={compact ? 'flex-1 justify-end' : 'flex-1 items-center justify-center'}
-          style={{ ...containerPadding, pointerEvents: 'box-none' }}
+        <AdaptiveModalSheetView
+          compact={compact}
+          shown={shown}
+          title={title}
+          subtitle={subtitle}
+          titleId={titleId}
+          onClose={() => onCloseRef.current()}
+          dismissible={dismissible}
+          snapPoints={snapPoints}
+          footer={footer}
         >
-          <AdaptiveModalSheetContent
-            compact={compact}
-            title={title}
-            titleId={titleId}
-            onClose={() => onCloseRef.current()}
-            footer={footer}
-            maxHeight={maxHeight}
-            bottomInset={compact ? insets.bottom : 0}
-          >
-            {children}
-          </AdaptiveModalSheetContent>
-        </View>
+          {children}
+        </AdaptiveModalSheetView>
       </dialog>
     </ThemeSurface>,
     getOverlayRoot(),

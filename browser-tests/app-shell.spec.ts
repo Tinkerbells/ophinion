@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test';
 
-const DARK_SURFACE = 'rgb(20, 25, 23)';
+const DARK_SURFACE = 'rgb(10, 10, 10)';
 
-test('default route shows honest empty history and starts a focused new session', async ({
+test('default route shows direct entry and preserves the home draft across configuration', async ({
   page,
 }) => {
   const calls: string[] = [];
@@ -16,35 +16,37 @@ test('default route shows honest empty history and starts a focused new session'
   await page.setViewportSize({ width: 1000, height: 760 });
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Session workspace' })).toBeVisible();
-  await expect(page.getByRole('main').getByText('No session selected')).toBeVisible();
-  await expect(
-    page.getByText('Open the sidebar to start a new session or choose one.'),
-  ).toBeVisible();
-  await expect(page.getByRole('textbox', { name: 'Message' })).toHaveCount(0);
+  await expect(page.getByText('Start a learning session')).toBeVisible();
   await expect(page.getByRole('main')).toHaveCount(1);
+  const message = page.getByRole('textbox', { name: 'Message' });
+  await expect(message).toBeVisible();
+  await expect(message).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
+  await expect(page.getByText(/No models? (are|is) configured/i)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Configure', exact: true })).toHaveCount(1);
   expect(calls).toEqual([]);
 
   await page.getByRole('button', { name: 'Show sidebar' }).click();
   const nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
   await expect(nav).toBeVisible();
   await expect(nav.getByText('No sessions yet')).toBeVisible();
-  const sidebarWidth = (await nav.boundingBox())?.width ?? 0;
-  expect(sidebarWidth).toBeGreaterThanOrEqual(287);
-  expect(sidebarWidth).toBeLessThanOrEqual(288);
-  await nav.getByTestId('new-session').click();
-
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
-  await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
-  await expect(page.getByText('Start a learning session')).toBeVisible();
-  const message = page.getByRole('textbox', { name: 'Message' });
-  await expect(message).toBeVisible();
-  await expect(message).toBeFocused();
-  await expect(page.getByRole('button', { name: 'Model: not configured' })).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
-  await expect(page.getByText('No models are configured for this session.')).toBeVisible();
+  // Measure the content box without the divider or the in-flight drawer transform.
+  await expect(nav).toHaveCSS('width', '319px');
 
   await message.fill('Draft for next time');
+  await page.getByRole('button', { name: 'Add attachment' }).click();
+  const chooser = page.waitForEvent('filechooser');
+  await page.getByText('Upload files', { exact: true }).click();
+  await (
+    await chooser
+  ).setFiles({
+    name: 'lesson.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Review chapter 2'),
+  });
+  await expect(page.getByRole('button', { name: /Remove.*lesson.txt/ })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
+  await expect(nav.getByText('No sessions yet')).toBeVisible();
 
   await page.getByRole('button', { name: 'Configure', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/models$/);
@@ -53,8 +55,11 @@ test('default route shows honest empty history and starts a focused new session'
   await page.getByRole('button', { name: 'Back to session workspace' }).click();
 
   await expect(page).toHaveURL(/\/$/);
-  await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Session workspace' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('Draft for next time');
+  await expect(page.getByRole('button', { name: /Remove.*lesson.txt/ })).toBeVisible();
+  await expect(nav.getByText('No sessions yet')).toBeVisible();
+  expect(calls).toEqual([]);
 });
 
 test('session selection preserves per-session drafts and compact overlay closes on navigation', async ({
@@ -62,13 +67,17 @@ test('session selection preserves per-session drafts and compact overlay closes 
 }) => {
   await page.setViewportSize({ width: 1000, height: 760 });
   await page.goto('/');
+  await page.getByRole('textbox', { name: 'Message' }).fill('Home draft stays');
   await page.getByRole('button', { name: 'Show sidebar' }).click();
   const nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
 
   await nav.getByTestId('new-session').click();
+  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('');
   await nav.getByTestId('new-session').click();
   await expect(page).toHaveURL(/\/sessions\/local-session-2$/);
   const message = page.getByRole('textbox', { name: 'Message' });
+  await expect(message).toHaveValue('');
   await message.fill('Second session draft');
 
   const firstRow = nav.locator('[data-testid="session-row-local-session-1"]');
@@ -83,10 +92,11 @@ test('session selection preserves per-session drafts and compact overlay closes 
   await expect(page).toHaveURL(/\/sessions\/local-session-2$/);
   await expect(message).toHaveValue('Second session draft');
 
+  await nav.getByRole('button', { name: 'Search sessions' }).click();
   const search = nav.getByRole('textbox', { name: 'Search sessions' });
   await search.fill('does not exist');
   await expect(nav.getByText('No matching sessions')).toBeVisible();
-  await nav.getByRole('button', { name: 'Clear search' }).click();
+  await nav.getByRole('button', { name: 'Clear session search' }).click();
   await expect(firstRow).toBeVisible();
   await expect(secondRow).toBeVisible();
 
@@ -118,6 +128,7 @@ test('keyboard shortcuts open sidebar, focus search, start a session and focus m
   await expect(page.getByRole('heading', { name: 'Session workspace' })).toBeVisible();
   const nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
 
+  await page.getByRole('heading', { name: 'Session workspace' }).click();
   await page.keyboard.press('Control+k');
   await expect(nav).toBeVisible();
   const search = nav.getByRole('textbox', { name: 'Search sessions' });
@@ -210,6 +221,7 @@ test('session destination contributes its context pane through the shell registr
   await expect(page.getByRole('heading', { name: 'Session workspace' })).toBeVisible();
   const context = page.getByRole('complementary', { name: 'Context' });
   await expect(context).toHaveCount(0);
+  await page.getByRole('heading', { name: 'Session workspace' }).click();
   await page.keyboard.press('Control+Shift+O');
   const message = page.getByRole('textbox', { name: 'Message' });
   await message.fill('Keep this while inspecting context');
@@ -268,4 +280,23 @@ test('reading destination shares the shell, keeps session draft and reading them
   await expect(page.getByText('Dark', { exact: true }).first()).toBeVisible();
   await nav.getByRole('button', { name: 'Session workspace' }).click();
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('Keep this draft');
+});
+
+test('missing session link identifies the missing session and offers recovery', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 760 });
+  await page.goto('/sessions/missing-session-link');
+  await expect(page.getByRole('heading', { name: 'Session not found' })).toBeVisible();
+  await expect(
+    page.getByText(
+      'This session is not available in this workspace. Start a new session or return to the session workspace.',
+    ),
+  ).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Message' })).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Start a new session' }).click();
+  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeVisible();
 });

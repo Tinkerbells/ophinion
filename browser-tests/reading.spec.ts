@@ -3,8 +3,8 @@ import { doubleInlineText, expectNoHorizontalScroll } from './support';
 
 const ORIGINAL_SAMPLE =
   'High ridges catch passing clouds and turn them into rain, while snowfields slowly release meltwater into streams far below. A mountain shapes every valley it feeds and every field beyond its slopes.';
-const LIGHT_SURFACE = 'rgb(250, 247, 241)';
-const DARK_SURFACE = 'rgb(20, 25, 23)';
+const LIGHT_SURFACE = 'rgb(255, 255, 255)';
+const DARK_SURFACE = 'rgb(10, 10, 10)';
 
 function screen(page: Page): Locator {
   return page.locator('.bg-surface0').first();

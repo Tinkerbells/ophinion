@@ -22,9 +22,9 @@ import {
   Stack,
   StatusBadge,
   Text,
-  type StatusBadgeTone,
 } from '@ophinion/ui';
 
+import { ConnectionPanel, connectionPresentation } from '../learning/connection-panel';
 import { useShellModel } from '../shell/context';
 import type { PracticeModel, PracticePlanItem } from './model';
 import { usePracticeModel } from './provider';
@@ -61,26 +61,6 @@ const UNCERTAIN_ATTEMPT_FALLBACK =
 const UNCERTAIN_CONCEPT_FALLBACK =
   'The concept save could not be confirmed. Refresh before trying again.';
 
-interface ConnectionPresentation {
-  readonly label: string;
-  readonly tone: StatusBadgeTone | undefined;
-}
-
-function connectionPresentation(status: PracticeModel['connectionStatus']): ConnectionPresentation {
-  switch (status) {
-    case 'connecting':
-      return { label: 'Connecting', tone: 'warning' };
-    case 'ready':
-      return { label: 'Connected', tone: 'success' };
-    case 'reconnecting':
-      return { label: 'Reconnecting', tone: 'warning' };
-    case 'error':
-      return { label: 'Connection failed', tone: 'danger' };
-    default:
-      return { label: 'Disconnected', tone: undefined };
-  }
-}
-
 const RefreshFailure = observer(function RefreshFailure({
   model,
   title = 'Plan could not refresh',
@@ -109,64 +89,6 @@ const RefreshFailure = observer(function RefreshFailure({
         </Button>
       </Inline>
     </Stack>
-  );
-});
-
-const ConnectionPanel = observer(function ConnectionPanel({
-  model,
-  focusHeading,
-}: {
-  readonly model: PracticeModel;
-  readonly focusHeading: boolean;
-}) {
-  const badge = connectionPresentation(model.connectionStatus);
-  const busy = model.connecting || model.connectionStatus === 'connecting';
-  const failure = model.connectError ?? model.connectionError;
-
-  return (
-    <Pane scroll>
-      <Stack gap={5}>
-        <Stack gap={2}>
-          <Text variant="title" focusOnMount={focusHeading}>
-            Connect to your daemon
-          </Text>
-          <Inline gap={2}>
-            <StatusBadge label={badge.label} tone={badge.tone} />
-          </Inline>
-          <Text muted measure>
-            Practice uses your own concepts and the daemon's live plan.
-          </Text>
-        </Stack>
-        <Stack gap={3}>
-          <Field
-            label="Daemon endpoint"
-            value={model.endpointDraft}
-            onChangeText={model.setEndpointDraft}
-            placeholder="ws://127.0.0.1:4317"
-          />
-          <Field
-            label="Access token"
-            secureTextEntry
-            value={model.tokenDraft}
-            onChangeText={model.setTokenDraft}
-          />
-        </Stack>
-        {failure ? <Alert title="Connection failed" message={failure} /> : null}
-        <Inline gap={2}>
-          <Button
-            onPress={() => void model.connect()}
-            busy={busy}
-            disabled={busy || model.writeInFlight}
-          >
-            Connect
-          </Button>
-        </Inline>
-        <Text variant="caption" muted>
-          Loopback ws:// or trusted secure wss:// endpoints only. The token stays in memory for this
-          session.
-        </Text>
-      </Stack>
-    </Pane>
   );
 });
 
@@ -915,10 +837,19 @@ export const PracticeScreen = observer(function PracticeScreen() {
           ) : undefined
         }
       />
+      {connected && model.connectError !== null ? (
+        <Pane padding={3} fill={false}>
+          <Alert title="Disconnect refused" message={model.connectError} />
+        </Pane>
+      ) : null}
       {connected ? (
         <ConnectedContent model={model} />
       ) : (
-        <ConnectionPanel model={model} focusHeading={seenConnectedRef.current} />
+        <ConnectionPanel
+          model={model}
+          focusHeading={seenConnectedRef.current}
+          description="Practice uses your own concepts and the daemon's live plan."
+        />
       )}
     </Stack>
   );

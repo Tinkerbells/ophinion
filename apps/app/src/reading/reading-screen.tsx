@@ -44,7 +44,7 @@ const APPEARANCE_LABELS: Record<Appearance, string> = {
 
 const APPEARANCE_DETAILS: Record<Appearance, string> = {
   system: 'Follows your device appearance.',
-  light: 'Warm near-white surfaces with dark ink.',
+  light: 'Neutral white surfaces with dark ink.',
   dark: 'Dark surfaces with high-contrast light ink.',
   paper: 'A warm parchment appearance with dark ink.',
 };

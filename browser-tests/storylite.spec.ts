@@ -1,15 +1,17 @@
 import { expect, test } from '@playwright/test';
 import { openWorkspaceStory } from './support';
 
-const LIGHT_SURFACE = 'rgb(250, 247, 241)';
-const DARK_SURFACE = 'rgb(20, 25, 23)';
-const DARK_FOREGROUND = 'rgb(244, 241, 233)';
-const DARK_SELECTED = 'rgb(29, 57, 52)';
-const DARK_CARD = 'rgb(27, 33, 31)';
-const DARK_ON_ACCENT = 'rgb(6, 32, 28)';
-const PAPER_CARD = 'rgb(255, 251, 242)';
+// Minimal Neutral light and dark tokens, plus built-in paper overrides.
+const LIGHT_SURFACE = 'rgb(255, 255, 255)';
+const LIGHT_FOREGROUND = 'rgb(10, 10, 10)';
+const DARK_SURFACE = 'rgb(10, 10, 10)';
+const DARK_FOREGROUND = 'rgb(250, 250, 250)';
+const DARK_SELECTED = 'rgb(46, 46, 46)';
+const DARK_CARD = 'rgb(23, 23, 23)';
+const DARK_ON_ACCENT = 'rgb(23, 23, 23)';
+const PAPER_SURFACE = 'rgb(244, 235, 217)';
 const PAPER_CARET = 'rgb(42, 35, 26)';
-const PAPER_MUTED = 'rgb(91, 80, 68)';
+const PAPER_MUTED = 'rgb(78, 68, 56)';
 
 test('theme changes update a focused field, selection, icon and feedback without losing the draft', async ({
   page,
@@ -18,7 +20,7 @@ test('theme changes update a focused field, selection, icon and feedback without
   const composer = page.getByRole('textbox', { name: 'Composer draft' });
   await composer.fill('Draft survives theme changes');
   await composer.focus();
-  await expect(composer).toHaveCSS('caret-color', 'rgb(28, 34, 32)');
+  await expect(composer).toHaveCSS('caret-color', LIGHT_FOREGROUND);
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', LIGHT_SURFACE);
 
   await page.getByRole('radio', { name: 'Dark' }).click();
@@ -59,7 +61,8 @@ test('overlay uses the current theme and retains its draft when appearance chang
   await expect(note).toHaveValue('Overlay draft survives');
   await note.focus();
   await expect(note).toHaveCSS('caret-color', PAPER_CARET);
-  await expect(dialog.locator('.bg-surface1').first()).toHaveCSS('background-color', PAPER_CARD);
+  const card = dialog.getByTestId('adaptive-modal-sheet-surface');
+  await expect(card).toHaveCSS('background-color', PAPER_SURFACE);
   await expect(dialog.getByRole('radio', { name: 'Paper' })).toHaveAttribute(
     'aria-checked',
     'true',
@@ -71,7 +74,7 @@ test('overlay uses the current theme and retains its draft when appearance chang
 
   await dialog.getByRole('radio', { name: 'Dark' }).click();
   await expect(note).toHaveValue('Overlay draft survives');
-  await expect(dialog.locator('.bg-surface1').first()).toHaveCSS('background-color', DARK_CARD);
+  await expect(card).toHaveCSS('background-color', DARK_SURFACE);
   await expect(dialog.getByRole('heading', { name: 'Review draft' })).toHaveCSS(
     'color',
     DARK_FOREGROUND,

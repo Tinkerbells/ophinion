@@ -1,11 +1,17 @@
 // New file (not derived from Paseo): workspace data seam for the app-local shell model.
 
-import type { ModelSelection, ShellMessage, ShellSessionSummary } from '@ophinion/ui';
+import type {
+  ComposerAttachment,
+  ModelSelection,
+  ShellMessage,
+  ShellSessionSummary,
+} from '@ophinion/ui';
 
 export interface WorkspaceSession {
   readonly id: string;
   readonly title: string;
   readonly messages: readonly ShellMessage[];
+  readonly contextUsedTokens?: number;
 }
 
 export interface WorkspaceSource {
@@ -16,6 +22,7 @@ export interface WorkspaceSource {
     text: string,
     selection: ModelSelection,
     signal: AbortSignal,
+    attachments?: readonly ComposerAttachment[],
   ): Promise<void>;
 }
 

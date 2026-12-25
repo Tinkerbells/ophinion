@@ -1,4 +1,13 @@
-// New file (not derived from Paseo).
+/*
+ * Copyright 2025-present Mohamed Boudra.
+ * Modifications Copyright 2026 Ophinion contributors.
+ * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef:
+ * packages/app/src/components/ui/combobox.tsx, packages/app/src/components/ui/combobox-trigger.tsx,
+ * packages/app/src/composer/agent-controls/model-sheet.tsx and
+ * packages/app/src/composer/agent-controls/composer-control.tsx.
+ * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
+ */
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Pressable, ScrollView, View, type LayoutChangeEvent, type ViewProps } from 'react-native';
@@ -6,6 +15,8 @@ import Check from 'lucide-react-native/icons/check';
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
 import { metrics, spacing } from '../../../tokens';
+import { AnimatedView } from '../controls/control-motion';
+import { useSurfaceMotion } from './surface-motion';
 import { Text } from '../layout';
 import { AdaptiveModalSheet } from '../overlays';
 
@@ -13,6 +24,7 @@ export interface AnchoredMenuOption {
   readonly value: string;
   readonly label: string;
   readonly description?: string;
+  readonly leadingIcon?: ReactNode;
   readonly disabled?: boolean;
 }
 export interface AnchoredMenuProps {
@@ -23,6 +35,8 @@ export interface AnchoredMenuProps {
   options: readonly AnchoredMenuOption[];
   value?: string;
   onSelect(value: string): void;
+  /** Extra controls rendered below the primary list when the adaptive sheet is used. */
+  sheetExtra?: ReactNode;
 }
 type KeyEvent = { key: string; preventDefault(): void; stopPropagation(): void };
 type FocusableNode = { focus?: () => void };
@@ -65,29 +79,42 @@ function restoreOpener(opener: HTMLElement | null): void {
   if (opener.closest('dialog:not([open])') !== null) return;
   opener.focus({ preventScroll: true });
 }
-/** Single-select menu: anchored listbox on wide viewports, shared modal sheet on compact. */
+/** Keyboard overlap constrains available space; only compact layouts use a sheet. */
 export function AnchoredMenu(props: AnchoredMenuProps) {
-  const { open, onClose, trigger, label, options, value, onSelect } = props;
-  const { compact, controlHeight, height: viewportHeight } = useLayout();
+  const { open, onClose, trigger, label, options, value, onSelect, sheetExtra } = props;
+  const layout = useLayout();
+  const { compact, controlHeight, height: viewportHeight, insets, keyboardInset, width } = layout;
   const colors = useTheme();
+  const useSheet = compact;
+  const dropdown = useSurfaceMotion(open && !useSheet);
   const rootRef = useRef<View>(null);
   const triggerHostRef = useRef<View>(null);
   const optionRefs = useRef<Array<FocusableNode | null>>([]);
-  const [openUpward, setOpenUpward] = useState(false);
+  const [openUpward, setOpenUpward] = useState(true);
+  const [offset, setOffset] = useState(0);
+  const [maxMenuHeight, setMaxMenuHeight] = useState(MENU_MAX_HEIGHT);
   const openerRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [anchor, setAnchor] = useState({ width: 0, height: 0 });
+  const menuWidth = Math.min(
+    Math.max(anchor.width, MENU_MIN_WIDTH),
+    MENU_MAX_WIDTH,
+    width - insets.left - insets.right - spacing[4],
+  );
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const [keyboardFocus, setKeyboardFocus] = useState(false);
   function handleRootFocus(): void {
     if (open || typeof document === 'undefined') return;
     if (document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
   }
   function handleLayout(event: LayoutChangeEvent): void {
-    const { width, height } = event.nativeEvent.layout;
+    const { width: nextWidth, height: nextHeight } = event.nativeEvent.layout;
     setAnchor((current) =>
-      current.width === width && current.height === height ? current : { width, height },
+      current.width === nextWidth && current.height === nextHeight
+        ? current
+        : { width: nextWidth, height: nextHeight },
     );
   }
   function currentIndex(): number {
@@ -128,6 +155,7 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     const next = moveFocus(options, event.key, currentIndex());
     if (next >= 0) {
       event.preventDefault();
+      setKeyboardFocus(true);
       focusIndex(next);
     }
   }
@@ -137,7 +165,7 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
       if (wasOpenRef.current) return;
       wasOpenRef.current = true;
       if (
-        !compact &&
+        !useSheet &&
         openerRef.current === null &&
         typeof document !== 'undefined' &&
         document.activeElement instanceof HTMLElement
@@ -155,25 +183,40 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     wasOpenRef.current = false;
     const opener = openerRef.current;
     openerRef.current = null;
-    if (!compact) restoreOpener(opener);
-  }, [open, compact, options, value]);
+    if (!useSheet) restoreOpener(opener);
+  }, [open, useSheet, options, value]);
   useEffect(() => {
-    if (!open || compact) {
-      setOpenUpward(false);
-      return undefined;
-    }
+    if (!open || useSheet) return undefined;
     let cancelled = false;
-    triggerHostRef.current?.measureInWindow((_x, y, _width, height) => {
-      const below = viewportHeight - y - height;
-      if (!cancelled) setOpenUpward(below < MENU_MAX_HEIGHT + spacing[1] && y > below);
+    triggerHostRef.current?.measureInWindow((x, y, _width, height) => {
+      if (cancelled) return;
+      const safeTop = insets.top;
+      const safeBottom = viewportHeight - insets.bottom - keyboardInset;
+      setOffset(Math.min(0, width - insets.right - spacing[2] - x - menuWidth));
+      const above = Math.max(0, y - safeTop - spacing[2]);
+      const below = Math.max(0, safeBottom - y - height - spacing[2]);
+      const openUp = below < MENU_MAX_HEIGHT && above > below;
+      setOpenUpward(openUp);
+      setMaxMenuHeight(Math.min(MENU_MAX_HEIGHT, openUp ? above : below));
     });
     return () => {
       cancelled = true;
     };
-  }, [compact, open, viewportHeight, anchor.height]);
+  }, [
+    open,
+    useSheet,
+    width,
+    menuWidth,
+    viewportHeight,
+    insets.top,
+    insets.bottom,
+    insets.right,
+    keyboardInset,
+    anchor.height,
+  ]);
 
   useEffect(() => {
-    if (!open || compact || typeof document === 'undefined') return undefined;
+    if (!open || useSheet || typeof document === 'undefined') return undefined;
     const handlePointerDown = (event: PointerEvent) => {
       const root = rootRef.current as unknown as { contains?: (node: Node) => boolean } | null;
       const inside =
@@ -185,23 +228,23 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     };
     document.addEventListener('pointerdown', handlePointerDown, true);
     return () => document.removeEventListener('pointerdown', handlePointerDown, true);
-  }, [open, compact]);
+  }, [open, useSheet]);
 
   const listboxProps = { role: 'listbox', onKeyDown: handleKeyDown } as unknown as ViewProps;
   const focusableIndex = currentIndex();
   const focusStyle = {
     backgroundColor: colors.accentSoft,
-    boxShadow: `0 0 0 ${metrics.focusRingWidth}px ${colors.accent}`,
+    boxShadow: `inset 0 0 0 ${metrics.focusRingWidth}px ${colors.accent}`,
   };
   const items =
-    open &&
+    (open || dropdown.present) &&
     options.map((option, index) => {
       const selected = option.value === value;
       const disabled = option.disabled === true;
       const labelText = option.description
         ? `${option.label}. ${option.description}`
         : option.label;
-      const rowClass = `flex-row items-center gap-3 border-b border-border px-3 ${selected ? 'bg-accentSoft' : 'bg-transparent'} ${disabled ? '' : 'hover:bg-surface2'}`;
+      const rowClass = `flex-row items-center gap-2 px-3 ${selected ? 'bg-accentSoft' : 'bg-transparent'} ${disabled ? 'opacity-50' : 'active:opacity-[0.85]'} ${disabled || selected ? '' : 'hover:bg-surface2'}`;
       return (
         <Pressable
           key={option.value}
@@ -214,20 +257,31 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
           aria-selected={selected}
           aria-disabled={disabled}
           disabled={disabled}
-          tabIndex={!disabled && index === focusableIndex ? 0 : -1}
+          tabIndex={open && !disabled && index === focusableIndex ? 0 : -1}
           onPress={() => choose(index)}
-          onFocus={() => setFocusedIndex(index)}
+          onFocus={(event) => {
+            setFocusedIndex(index);
+            const node: unknown = event.currentTarget;
+            setKeyboardFocus(
+              typeof HTMLElement === 'undefined' ||
+                !(node instanceof HTMLElement) ||
+                node.matches(':focus-visible'),
+            );
+          }}
           onBlur={() => setFocusedIndex((current) => (current === index ? null : current))}
           className={rowClass}
-          style={({ pressed }) => [
+          style={[
             { minHeight: controlHeight },
-            pressed && !disabled ? { opacity: 0.85 } : null,
-            focusedIndex === index ? focusStyle : null,
-            disabled ? { opacity: 0.5 } : null,
+            keyboardFocus && focusedIndex === index ? focusStyle : null,
           ]}
         >
-          <View className="min-w-0 flex-1 gap-1 py-2">
-            <Text variant="body">{option.label}</Text>
+          {option.leadingIcon ? (
+            <View accessible={false} className="items-center justify-center">
+              {option.leadingIcon}
+            </View>
+          ) : null}
+          <View className="min-w-0 flex-1 gap-1 overflow-hidden py-2">
+            <Text variant="label">{option.label}</Text>
             {option.description ? (
               <Text variant="caption" muted>
                 {option.description}
@@ -236,35 +290,48 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
           </View>
           {selected ? (
             <View accessible={false} className="items-center justify-center">
-              <Check size={metrics.iconSize.sm} color={colors.accent} />
+              <Check size={metrics.iconSize.sm} color={colors.foregroundMuted} />
             </View>
           ) : null}
         </Pressable>
       );
     });
-  const menu = open ? (
-    <View
+  const menu = dropdown.present ? (
+    <AnimatedView
       {...listboxProps}
       accessibilityLabel={label}
-      className="rounded-lg border border-border bg-surface1"
-      style={{
-        position: 'absolute',
-        top: openUpward ? undefined : anchor.height + spacing[1],
-        bottom: openUpward ? anchor.height + spacing[1] : undefined,
-        left: 0,
-        width: Math.min(Math.max(anchor.width, MENU_MIN_WIDTH), MENU_MAX_WIDTH),
-        zIndex: 20,
-      }}
+      aria-hidden={!open}
+      className="overflow-hidden rounded-lg border border-border bg-surface0"
+      style={[
+        {
+          position: 'absolute',
+          top: openUpward ? undefined : anchor.height + spacing[2],
+          bottom: openUpward ? anchor.height + spacing[2] : undefined,
+          left: offset,
+          width: menuWidth,
+          zIndex: 20,
+          boxShadow: '0 4px 16px rgba(0, 0, 0, 0.14)',
+          pointerEvents: open ? 'auto' : 'none',
+          transformOrigin: openUpward ? 'left bottom' : 'left top',
+        },
+        dropdown.style,
+      ]}
     >
-      <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: MENU_MAX_HEIGHT }}>
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        style={{ maxHeight: Math.max(0, maxMenuHeight - 2 * metrics.borderWidth) }}
+      >
         {items}
       </ScrollView>
-    </View>
+    </AnimatedView>
   ) : null;
-  const sheet = compact ? (
+  const sheet = useSheet ? (
     <AdaptiveModalSheet open={open} title={label} onClose={onClose}>
-      <View {...listboxProps} accessibilityLabel={label} className="gap-1">
-        {items}
+      <View className="gap-4">
+        <View {...listboxProps} accessibilityLabel={label} className="gap-1">
+          {items}
+        </View>
+        {sheetExtra}
       </View>
     </AdaptiveModalSheet>
   ) : null;
@@ -273,13 +340,13 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     <View
       ref={rootRef}
       onFocus={handleRootFocus}
-      className="self-start max-w-full"
+      className="min-w-0 max-w-full shrink self-start"
       style={{ zIndex: open ? 1 : 0 }}
     >
-      <View ref={triggerHostRef} onLayout={handleLayout}>
+      <View ref={triggerHostRef} onLayout={handleLayout} className="min-w-0 max-w-full">
         {trigger}
       </View>
-      {compact ? sheet : menu}
+      {useSheet ? sheet : menu}
     </View>
   );
 }

@@ -35,7 +35,12 @@ Adapted locations:
 - `packages/ui/src/tokens/` and `theme/` (semantic color roles and contrast from `packages/app/src/styles/`)
 - `packages/ui/src/environment/` (sizing and viewport policies from `packages/app/src/components/ui/control-sizing.ts`, `components/ui/control-size.tsx`, `styles/density.ts` and `packages/app/src/shell-layout/`)
 - `packages/ui/src/components/ui/` (control, field and presentation contracts from `packages/app/src/components/ui/`, `packages/app/src/components/adaptive-modal-sheet.tsx`, `packages/app/src/lib/overlay-root.ts` and `packages/app/src/components/ui/floating-panel-portal.tsx`)
-- `packages/ui/src/components/ui/shell/` (shell geometry, region placement and overlay interaction lessons from `packages/app/src/shell-layout/`, `packages/app/src/components/headers/` and `packages/app/src/components/ui/floating-panel-portal.tsx`)
+- `packages/ui/src/components/ui/controls/` (button, press highlight, field, search field, row and segmented control contracts adapted from `packages/app/src/components/ui/button.tsx`, `press-highlight.tsx`, `form-field.tsx`, `search-field.tsx`, `press-row.tsx` and `segmented-control.tsx`)
+- `packages/ui/src/components/ui/shell/` (shell geometry, region placement and overlay interactions adapted from `packages/app/src/shell-layout/`, `packages/app/src/components/headers/`, `packages/app/src/components/explorer-sidebar-layout.ts`, `packages/app/src/constants/layout.ts`, `packages/app/src/stores/panel-store/state.ts` and `packages/app/src/components/ui/floating-panel-portal.tsx`)
+- `packages/ui/src/components/ui/overlays/` (dialog sizing, sheet header, snap points and dismissal behavior adapted from `packages/app/src/components/adaptive-modal-sheet.tsx` and `packages/app/src/components/ui/dialog-fade/`)
+- `packages/ui/src/components/ui/shell/sidebar.tsx` and `sidebar-model.ts` (sidebar group headers, section headers, workspace rows and grouping from `packages/app/src/components/sidebar/sidebar-group-header.tsx`, `sidebar-section-header.tsx`, `sidebar-workspace-row-content.tsx`, `sidebar-group-visibility.ts`, `workspaces/internal/sidebar-section.tsx` and `workspaces/internal/projection.ts`)
+- `packages/ui/src/components/ui/shell/composer.tsx`, `composer-input.tsx` and `composer-input*.ts` (composer boundary, growing multiline field, keyboard submission, toolbar and presentation contracts adapted from `packages/app/src/composer/index.tsx`, `packages/app/src/composer/input/input.tsx` and `packages/app/src/composer/input/presentation.tsx`)
+- `packages/ui/src/components/ui/shell/model-selector.tsx`, `anchored-menu.tsx` and `reasoning-label.ts` (toolbar model and reasoning triggers, picker lists, thinking-option labels, keyboard navigation and focus restoration adapted from `packages/app/src/composer/agent-controls/model-sheet.tsx`, `packages/app/src/composer/agent-controls/control-items.tsx`, `packages/app/src/composer/agent-controls/composer-control.tsx`, `packages/app/src/components/ui/combobox.tsx`, `packages/app/src/components/ui/combobox-trigger.tsx` and `packages/app/src/agent-controls/labels.ts`)
 
 Every adapted file carries an Apache-2.0 copyright and modification notice. Paseo's
 third-party components are not copied into this repository. No Paseo names, logos,
@@ -53,6 +58,58 @@ Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
 commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
 Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
 ```
+
+## React Native Reusables
+
+This repository contains source code adapted from React Native Reusables:
+
+- Project: React Native Reusables
+- Source: https://github.com/founded-labs/react-native-reusables
+- Commit: `7df9e76c65c6f866a0865aa2697635c162d3484f`
+- License: MIT License
+- Upstream copyright: Copyright (c) 2025 Founded Labs
+
+Adapted locations:
+
+- `packages/ui/src/components/ui/controls/button.tsx` (variant and size class conventions adapted from `packages/registry/src/nativewind/components/ui/button.tsx`)
+- `packages/ui/src/components/ui/controls/field.tsx` (input and label styling contracts adapted from `packages/registry/src/nativewind/components/ui/input.tsx` and `label.tsx`)
+- `packages/ui/src/components/ui/controls/selection*.tsx` (selection option styling adapted from `packages/registry/src/nativewind/components/ui/toggle-group.tsx` and `radio-group.tsx`)
+- `packages/ui/src/components/ui/controls/checkbox.tsx`, `switch.tsx`, `toggle-row.tsx` and `toggle-variants.ts` (checkbox and switch state, label, track and shared row conventions adapted from `packages/registry/src/nativewind/components/ui/checkbox.tsx` and `switch.tsx`)
+
+Adapted files carry an MIT copyright and modification notice. No React Native Reusables
+names, logos, icons, screenshots, marketing assets or brand materials are included.
+
+The adapted source files include this notice reference:
+
+```text
+React Native Reusables portions: Copyright (c) 2025 Founded Labs, MIT License.
+```
+
+## MIT License (React Native Reusables)
+
+Copyright (c) 2025 Founded Labs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## Transitions.dev
+
+Check mark sequencing and switch travel feedback in `packages/ui/src/components/ui/controls/checkbox.tsx`, `switch.tsx`, `toggle-row.tsx` and `toggle-variants.ts` adapt recipes from Transitions.dev (https://transitions.dev), Copyright (c) 2026 Jakub Antalik / Transitions.dev, used under the Transitions.dev License (free for personal and commercial use; see https://transitions.dev/terms.html).
 
 ## Apache License, Version 2.0
 

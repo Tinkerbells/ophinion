@@ -1,3 +1,4 @@
+export * from './motion';
 export * from './theme';
 export * from './environment';
 export * from './components/ui/controls';

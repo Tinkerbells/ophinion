@@ -17,6 +17,8 @@ import {
 } from 'react-native';
 import X from 'lucide-react-native/icons/x';
 
+import Animated from 'react-native-reanimated';
+import { useSurfaceMotion } from './surface-motion';
 import { useTheme } from '../../../theme';
 import { metrics, type Colors } from '../../../tokens';
 import { IconButton } from '../controls';
@@ -117,6 +119,19 @@ export function RegionSlot({
 
   const overlay = presentation === 'overlay';
   const hidden = presentation === 'hidden';
+  const { present, style: surfaceMotion } = useSurfaceMotion(!hidden, side);
+  const hostStyle: ViewStyle =
+    hidden && present
+      ? {
+          position: 'absolute',
+          top: 0,
+          bottom: 0,
+          [side]: 0,
+          width,
+          zIndex: 10,
+          pointerEvents: 'none',
+        }
+      : hostStyleFor(overlay, hidden, side, width);
   const safeWidth = Number.isFinite(width) && width > 0 ? width : 0;
   useNativeOverlay(overlay, titleRef, openerRef, dismissRef);
 
@@ -159,11 +174,7 @@ export function RegionSlot({
       };
 
   return (
-    <View
-      style={hostStyleFor(overlay, hidden, side, safeWidth)}
-      pointerEvents={pointerEvents}
-      {...hostProps}
-    >
+    <View style={hostStyle} pointerEvents={pointerEvents} {...hostProps}>
       <Pressable
         style={overlay ? backdropStyle : [backdropStyle, { display: 'none' }]}
         pointerEvents={overlay ? 'auto' : 'none'}
@@ -172,7 +183,10 @@ export function RegionSlot({
         accessible={false}
         onPress={() => dismissRef.current()}
       />
-      <View style={surfaceStyleFor(overlay, side, safeWidth, colors)} {...surfaceProps}>
+      <Animated.View
+        style={[surfaceStyleFor(overlay, side, safeWidth, colors), surfaceMotion]}
+        {...surfaceProps}
+      >
         <View
           style={{ display: overlay ? 'flex' : 'none' }}
           className="flex-row items-center gap-2 border-b border-border px-4 py-3"
@@ -195,7 +209,7 @@ export function RegionSlot({
           />
         </View>
         <View style={{ flex: 1, minHeight: 0 }}>{children}</View>
-      </View>
+      </Animated.View>
     </View>
   );
 }

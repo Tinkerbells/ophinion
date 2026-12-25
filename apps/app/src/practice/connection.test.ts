@@ -881,4 +881,167 @@ describe('PracticeConnection', () => {
     expect(connection.plan).toEqual([]);
     await waitFor(() => daemon.runtime.learning.conceptView('c1')?.attemptCount === 1, 4000);
   }, 20_000);
+
+  test('updates concepts, sets prerequisites and removes concepts with safe refusal and redaction', async () => {
+    const secret = 'secret-token-graph-writes';
+    const daemon = await startDaemon(secret);
+    const fabric = new TestSocketFabric();
+    fabric.install();
+    const connection = new PracticeConnection();
+    cleanups.push(() => connection.dispose());
+    connection.connect(daemon.url, secret);
+    await waitFor(() => connection.status === 'ready');
+
+    await connection.createConcept({ id: 'a', title: 'Alpha' });
+    await connection.createConcept({ id: 'b', title: 'Beta' });
+    await connection.createConcept({ id: 'c', title: 'Gamma' });
+    await connection.refresh();
+
+    await connection.setPrerequisites('b', ['a']);
+    await connection.refresh();
+    expect(connection.graph.find((concept) => concept.id === 'b')?.prerequisites).toEqual(['a']);
+    expect(daemon.runtime.learning.conceptView('b')?.prerequisites).toEqual(['a']);
+
+    await connection.updateConcept({
+      id: 'a',
+      title: 'Alpha updated',
+      description: 'Updated reference',
+      topic: 'math',
+    });
+    await connection.refresh();
+    expect(connection.graph.find((concept) => concept.id === 'a')).toMatchObject({
+      id: 'a',
+      title: 'Alpha updated',
+      description: 'Updated reference',
+      topic: 'math',
+      prerequisites: [],
+    });
+    expect(connection.graph.find((concept) => concept.id === 'b')?.prerequisites).toEqual(['a']);
+
+    const refusals: Array<{
+      readonly run: () => Promise<void>;
+      readonly domainCode: string;
+    }> = [
+      {
+        run: () => connection.updateConcept({ id: 'a', title: '   ' }),
+        domainCode: 'learning.invalid_input',
+      },
+      {
+        run: () => connection.setPrerequisites('a', ['a']),
+        domainCode: 'learning.prerequisite_cycle',
+      },
+      {
+        run: () => connection.setPrerequisites('a', ['b']),
+        domainCode: 'learning.prerequisite_cycle',
+      },
+      {
+        run: () => connection.setPrerequisites('a', ['ghost']),
+        domainCode: 'learning.prerequisite_missing',
+      },
+      { run: () => connection.removeConcept('ghost'), domainCode: 'learning.concept_missing' },
+      { run: () => connection.removeConcept('a'), domainCode: 'learning.has_dependents' },
+    ];
+    for (const refusal of refusals) {
+      let caught: unknown;
+      try {
+        await refusal.run();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(PracticeWriteError);
+      expect((caught as PracticeWriteError).kind).toBe('refused');
+      expect((caught as PracticeWriteError).domainCode).toBe(refusal.domainCode);
+      expect((caught as Error).message).not.toContain(secret);
+      expect((caught as Error).message.trim().length).toBeGreaterThan(0);
+    }
+    await connection.refresh();
+    expect(connection.graph.map((concept) => concept.id)).toEqual(['a', 'b', 'c']);
+    expect(connection.graph.find((concept) => concept.id === 'b')?.prerequisites).toEqual(['a']);
+
+    fabric.handler = (frame) => {
+      if (frame.type !== 'learning.graph.transaction.response') return undefined;
+      fabric.handler = () => undefined;
+      const payload = frame.payload ?? {};
+      const error = isRecord(payload.error) ? payload.error : {};
+      return {
+        kind: 'rewrite',
+        frame: {
+          type: frame.type,
+          payload: { ...payload, error: { ...error, message: `Refused for ${secret}` } },
+        },
+      };
+    };
+    let redacted: unknown;
+    try {
+      await connection.setPrerequisites('a', ['ghost']);
+    } catch (error) {
+      redacted = error;
+    }
+    expect(redacted).toBeInstanceOf(PracticeWriteError);
+    expect((redacted as PracticeWriteError).kind).toBe('refused');
+    expect((redacted as Error).message).toContain('[redacted]');
+    expect((redacted as Error).message).not.toContain(secret);
+    expect(connection.status).toBe('ready');
+
+    await connection.removeConcept('c');
+    await connection.refresh();
+    expect(connection.graph.map((concept) => concept.id)).toEqual(['a', 'b']);
+    expect(daemon.runtime.learning.conceptView('c')).toBeNull();
+    expect(connection.plan.map((item) => item.conceptId)).not.toContain('c');
+  });
+
+  test('classifies interrupted graph writes as uncertain and blocks disconnect or reconnect while pending', async () => {
+    const secret = 'token-graph-uncertain';
+    const daemon = await startDaemon(secret);
+    const fabric = new TestSocketFabric();
+    fabric.install();
+    let dropType: string | null = null;
+    fabric.handler = (frame, socket) => {
+      if (dropType !== null && frame.type === dropType) {
+        dropType = null;
+        socket.drop();
+        return { kind: 'drop' };
+      }
+      return undefined;
+    };
+    const connection = new PracticeConnection();
+    cleanups.push(() => connection.dispose());
+    connection.connect(daemon.url, secret);
+    await waitFor(() => connection.status === 'ready');
+    await connection.createConcept({ id: 'a', title: 'Alpha' });
+    await connection.createConcept({ id: 'b', title: 'Beta' });
+    await connection.refresh();
+    expect(connection.graph).toHaveLength(2);
+
+    dropType = 'learning.graph.transaction.response';
+    let outcome: unknown = null;
+    const pending = connection.removeConcept('a').then(
+      () => {
+        outcome = 'accepted';
+      },
+      (error: unknown) => {
+        outcome = error;
+      },
+    );
+    await waitFor(() => connection.status === 'reconnecting');
+    expect(outcome).toBeNull();
+    expect(() => connection.disconnect()).toThrow(/pending save/i);
+    expect(() => connection.connect(daemon.url, secret)).toThrow(/pending save/i);
+    expect(connection.status).toBe('reconnecting');
+    expect(connection.graph.map((concept) => concept.id)).toContain('b');
+
+    connection.dispose();
+    await waitFor(() => outcome !== null, 4000);
+    await pending;
+    expect(outcome).toBeInstanceOf(PracticeWriteError);
+    expect((outcome as PracticeWriteError).kind).toBe('uncertain');
+    expect(isUncertainWriteError(outcome)).toBe(true);
+    expect((outcome as Error).message).not.toContain(secret);
+    expect((outcome as Error).message.trim().length).toBeGreaterThan(0);
+    expect(connection.status).toBe('disconnected');
+    expect(connection.error).toBeNull();
+    expect(connection.graph).toEqual([]);
+    expect(connection.plan).toEqual([]);
+    await waitFor(() => daemon.runtime.learning.conceptView('a') === null, 4000);
+  }, 20_000);
 });

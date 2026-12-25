@@ -1,15 +1,25 @@
 import type { StoryLiteMeta, StoryLiteStoryDefinition } from '@storylite/storylite';
-import { Button, Inline, type ButtonProps } from '@ophinion/ui';
+import { useState } from 'react';
+import { View } from 'react-native';
+import { Button, Text, type ButtonProps } from '@ophinion/ui';
 import { StoryPreview } from './StoryPreview';
 
 type ButtonArgs = Pick<ButtonProps, 'children' | 'variant' | 'size' | 'busy' | 'disabled'>;
 
 function ButtonPreview(args: ButtonArgs) {
+  const [presses, setPresses] = useState(0);
   return (
     <StoryPreview>
-      <Inline gap={2}>
-        <Button {...args} onPress={() => undefined} />
-      </Inline>
+      <View className="items-center">
+        <Button {...args} onPress={() => setPresses((count) => count + 1)} />
+        {presses > 0 && (
+          <View className="absolute top-full pt-3" aria-live="polite">
+            <Text variant="caption" muted>
+              Presses: {presses}
+            </Text>
+          </View>
+        )}
+      </View>
     </StoryPreview>
   );
 }

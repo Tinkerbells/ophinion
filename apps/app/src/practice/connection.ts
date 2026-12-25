@@ -34,13 +34,19 @@ export type PracticeWriteErrorKind = 'refused' | 'uncertain';
  * the write before recording it; `uncertain` means the connection closed or the outcome was
  * unknown, so the daemon may have recorded it and a second submission could duplicate work.
  */
+export interface PracticeWriteErrorOptions extends ErrorOptions {
+  readonly domainCode?: string;
+}
+
 export class PracticeWriteError extends Error {
   readonly kind: PracticeWriteErrorKind;
+  readonly domainCode: string | undefined;
 
-  constructor(message: string, kind: PracticeWriteErrorKind, options?: ErrorOptions) {
+  constructor(message: string, kind: PracticeWriteErrorKind, options?: PracticeWriteErrorOptions) {
     super(message, options);
     this.name = 'PracticeWriteError';
     this.kind = kind;
+    this.domainCode = options?.domainCode;
   }
 }
 
@@ -58,18 +64,18 @@ const UNREACHABLE_ERROR =
   "Could not reach the daemon at that endpoint. Check the address and that the daemon accepts this app's origin.";
 const CLOSED_ERROR = 'The connection to the daemon closed. Reconnect to continue.';
 const NOT_CONNECTED_ERROR = 'Not connected to the daemon.';
-const LOADING_ERROR = 'Practice is still loading. Try again when the plan is ready.';
+const LOADING_ERROR = 'Learning data is still loading. Try again when it is ready.';
 const RECONNECTING_ERROR = 'The daemon connection is reconnecting. Try again when it is ready.';
 const UNAVAILABLE_ERROR = 'The daemon connection is not available.';
 const REFUSED_ERROR = 'The daemon refused the request. Check the values and try again.';
 const UNKNOWN_OUTCOME_ERROR =
-  'The daemon could not confirm the save. Refresh the plan before trying again.';
+  'The daemon could not confirm the save. Refresh and check progress before trying again.';
 const UNCERTAIN_WRITE_ERROR =
   'The connection closed before the daemon confirmed the save. Refresh and check your progress before trying again.';
-const REFRESH_ERROR = 'Could not refresh practice data. Try again.';
+const REFRESH_ERROR = 'Could not refresh learning data. Try again.';
 const CLOSED_BEFORE_CONFIRMATION_ERROR = 'Connection closed before the operation completed.';
-const PENDING_DISCONNECT_ERROR = 'Wait for the pending save to finish before disconnecting.';
-const PENDING_CONNECT_ERROR = 'Wait for the pending save to finish before reconnecting.';
+export const PENDING_DISCONNECT_ERROR = 'Wait for the pending save to finish before disconnecting.';
+export const PENDING_CONNECT_ERROR = 'Wait for the pending save to finish before reconnecting.';
 const MAX_ERROR_LENGTH = 240;
 
 interface ValidatedConnection {
@@ -311,6 +317,21 @@ export class PracticeConnection {
     return this.runWrite((session) => session.client.upsertConcept(concept));
   }
 
+  /** Creates or replaces a concept while keeping its identity; daemon acceptance only. */
+  updateConcept(concept: ConceptInput): Promise<void> {
+    return this.runWrite((session) => session.client.upsertConcept(concept));
+  }
+
+  /** Replaces a concept's prerequisite links; daemon acceptance only. */
+  setPrerequisites(conceptId: string, prerequisites: string[]): Promise<void> {
+    return this.runWrite((session) => session.client.setPrerequisites(conceptId, prerequisites));
+  }
+
+  /** Removes a concept once the daemon accepts it; daemon acceptance only. */
+  removeConcept(conceptId: string): Promise<void> {
+    return this.runWrite((session) => session.client.removeConcept(conceptId));
+  }
+
   /** Resolves only after daemon acceptance; rejects with a safe Error on refusal or disposal. */
   recordAttempt(attempt: AttemptInput): Promise<void> {
     return this.runWrite((session) => session.client.recordAttempt(attempt));
@@ -385,7 +406,9 @@ export class PracticeConnection {
     if (envelope.code === 'unavailable' && envelope.message === 'Transaction client disposed') {
       return new PracticeWriteError(UNCERTAIN_WRITE_ERROR, 'uncertain');
     }
-    return new PracticeWriteError(writeResultErrorText(result, session.token), 'refused');
+    return new PracticeWriteError(writeResultErrorText(result, session.token), 'refused', {
+      ...(envelope.domainCode !== undefined ? { domainCode: envelope.domainCode } : {}),
+    });
   }
 
   private requireWritableSession(): ConnectionSession {

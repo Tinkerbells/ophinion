@@ -26,5 +26,16 @@ describe('NativeWind theme variables', () => {
       expect(isHexColor(variables[`--${role}`]), role).toBe(true);
     }
     expect(variables['--foreground']).toBe(colors.foreground);
+    for (const role of [
+      'sidebar',
+      'sidebarHover',
+      'sidebarSelected',
+      'messageUser',
+      'composer',
+      'composerBorder',
+      'interactionPressed',
+    ] as const) {
+      expect(variables[`--${role}`], role).toBe(colors[role]);
+    }
   });
 });

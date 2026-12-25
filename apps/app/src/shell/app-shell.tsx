@@ -19,6 +19,8 @@ const ROUTE_DESTINATIONS = [
   { id: 'practice', label: 'Practice', href: '/practice', order: 1 },
   { id: 'reading', label: 'Reading', href: '/settings/reading', order: 2 },
   { id: 'models', label: 'Models', href: '/settings/models', order: 3 },
+  { id: 'graph', label: 'Graph', href: '/graph', order: 4 },
+  { id: 'placement', label: 'Placement', href: '/placement', order: 5 },
 ] as const;
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -44,6 +46,7 @@ export const AppShell = observer(function AppShell() {
   const layout = useLayout();
   const searchInputRef = useRef<SearchInputHandle | null>(null);
   const [searchFocusRequest, setSearchFocusRequest] = useState(0);
+  const previousPathnameRef = useRef<string | null>(null);
 
   useEffect(() => {
     void model.loadSessions();
@@ -69,6 +72,13 @@ export const AppShell = observer(function AppShell() {
     const exact = model.destinations.find((destination) => destination.href === pathname);
     model.selectDestination(exact?.id ?? 'sessions');
   }, [model, pathname]);
+
+  useEffect(() => {
+    const previousPathname = previousPathnameRef.current;
+    previousPathnameRef.current = pathname;
+    if (previousPathname === null || previousPathname === pathname) return;
+    focusWorkspace();
+  }, [pathname]);
 
   useEffect(() => {
     if (searchFocusRequest === 0) return undefined;

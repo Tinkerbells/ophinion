@@ -183,7 +183,7 @@ export interface TextProps {
 
 function measureStyle(variant: TextVariant): TextStyle {
   const fontSize = TEXT_VARIANT_STYLES[variant].fontSize ?? typography.fontSize.body;
-  return { maxWidth: Math.round(fontSize * typography.measure * 0.55) };
+  return { maxWidth: Math.round(fontSize * typography.measure * 0.53) };
 }
 
 export function Text({

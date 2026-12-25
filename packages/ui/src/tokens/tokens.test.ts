@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { isHexColor, parseHexColor, relativeLuminance } from './contrast';
+import { contrastRatio, isHexColor, parseHexColor, relativeLuminance } from './contrast';
 import { dark, light, metrics, paper, radii, shellMetrics, spacing, typography } from './index';
 import { COLOR_ROLES } from './validate';
 
@@ -26,18 +26,49 @@ describe('semantic color palettes', () => {
     }
   });
 
-  it('gives light warm near-white reading surfaces and dark ink', () => {
-    expect(light.surface1).toBe('#FFFFFF');
+  it('uses the Minimal Neutral light defaults with dark ink', () => {
+    expect(light.surface0).toBe('#ffffff');
+    expect(light.foreground).toBe('#0a0a0a');
+    expect(light.sidebar).toBe('#fafafa');
+    expect(light.accent).toBe('#171717');
+    expect(light.onAccent).toBe('#fafafa');
+    expect(light.border).toBe('#e5e5e5');
     expect(light.surface0).not.toBe(light.surface1);
     expect(relativeLuminance(light.surface0)).toBeGreaterThan(0.8);
     expect(relativeLuminance(light.foreground)).toBeLessThan(0.05);
     expect(relativeLuminance(light.surface2)).toBeLessThan(relativeLuminance(light.surface0));
   });
 
-  it('gives dark high-contrast dark surfaces and light ink', () => {
+  it('uses reversed lightness on the Minimal Neutral dark defaults', () => {
+    expect(dark.surface0).toBe('#0a0a0a');
+    expect(dark.foreground).toBe('#fafafa');
+    expect(dark.sidebar).toBe('#171717');
+    expect(dark.accent).toBe('#e5e5e5');
+    expect(dark.onAccent).toBe('#171717');
+    expect(dark.border).toBe('#282828');
     expect(relativeLuminance(dark.surface0)).toBeLessThan(0.03);
     expect(relativeLuminance(dark.foreground)).toBeGreaterThan(0.8);
     expect(relativeLuminance(dark.surface2)).toBeGreaterThan(relativeLuminance(dark.surface0));
+    expect(relativeLuminance(dark.surface0)).toBeLessThan(relativeLuminance(light.surface0));
+    expect(relativeLuminance(dark.foreground)).toBeGreaterThan(relativeLuminance(light.foreground));
+  });
+
+  it('keeps both neutral accents achromatic while paper preserves its warm teal action', () => {
+    for (const [name, palette] of [
+      ['light', light],
+      ['dark', dark],
+    ] as const) {
+      const accent = parseHexColor(palette.accent);
+      expect(accent, `${name} accent`).not.toBeNull();
+      if (!accent) continue;
+      expect(accent[0], `${name} accent red`).toBe(accent[1]);
+      expect(accent[1], `${name} accent green`).toBe(accent[2]);
+    }
+    const paperAccent = parseHexColor(paper.accent);
+    expect(paperAccent).not.toBeNull();
+    if (!paperAccent) return;
+    expect(paperAccent[1]).toBeGreaterThan(paperAccent[0]);
+    expect(paperAccent[2]).toBeGreaterThan(paperAccent[0]);
   });
 
   it('uses a distinct warm paper appearance', () => {
@@ -47,17 +78,34 @@ describe('semantic color palettes', () => {
     expect(relativeLuminance(paper.surface0)).toBeGreaterThan(relativeLuminance(dark.surface0));
   });
 
-  it('uses a deep teal action and pale teal soft fill on light, dark and paper', () => {
+  it('keeps sidebar hover, selection and press states distinct in every appearance', () => {
     for (const [name, palette] of palettes) {
-      const accent = parseHexColor(palette.accent);
-      expect(accent, name).not.toBeNull();
-      if (!accent) continue;
-      expect(accent[1], `${name} accent green`).toBeGreaterThan(accent[0]);
-      expect(accent[2], `${name} accent blue`).toBeGreaterThan(accent[0]);
-      if (name !== 'dark') {
-        expect(relativeLuminance(palette.accent), `${name} accent depth`).toBeLessThan(0.25);
-        expect(relativeLuminance(palette.accentSoft), `${name} soft fill`).toBeGreaterThan(0.6);
-      }
+      expect(palette.sidebarHover, `${name} sidebar hover`).not.toBe(palette.sidebar);
+      expect(palette.sidebarSelected, `${name} sidebar selected`).not.toBe(palette.sidebar);
+      expect(palette.sidebarSelected, `${name} selected vs hover`).not.toBe(palette.sidebarHover);
+      expect(
+        contrastRatio(palette.sidebarHover, palette.sidebar),
+        `${name} hover visibility`,
+      ).toBeGreaterThan(1.05);
+      expect(
+        contrastRatio(palette.sidebarSelected, palette.sidebar),
+        `${name} selection visibility`,
+      ).toBeGreaterThan(contrastRatio(palette.sidebarHover, palette.sidebar));
+      expect(palette.accentSoft, `${name} selection fill`).not.toBe(palette.surface2);
+      expect(palette.interactionPressed, `${name} press fill`).not.toBe(palette.accentSoft);
+      expect(
+        contrastRatio(palette.interactionPressed, palette.accentSoft),
+        `${name} press vs selection`,
+      ).toBeGreaterThan(1.05);
+    }
+  });
+
+  it('derives conversation, composer and focus roles in every appearance', () => {
+    for (const [name, palette] of palettes) {
+      expect(palette.messageUser, `${name} learner bubble`).not.toBe(palette.surface0);
+      expect(palette.composer, `${name} composer`).not.toBe(palette.surface0);
+      expect(palette.composerBorder, `${name} composer border`).not.toBe(palette.composer);
+      expect(palette.borderFocus, `${name} focus`).not.toBe(palette.accent);
     }
   });
 
@@ -84,17 +132,19 @@ describe('spacing scale', () => {
 });
 
 describe('radii scale', () => {
-  it('defines ascending sm, md, lg and xl values', () => {
+  it('defines ascending sm, md, lg and xl values with 8 for controls and 16 for bubbles', () => {
     expect(Object.keys(radii)).toEqual(['sm', 'md', 'lg', 'xl']);
     expect(radii.sm).toBeGreaterThan(0);
     expect(radii.sm).toBeLessThan(radii.md);
     expect(radii.md).toBeLessThan(radii.lg);
     expect(radii.lg).toBeLessThan(radii.xl);
+    expect(radii.md).toBe(8);
+    expect(radii.xl).toBe(16);
   });
 });
 
 describe('typography and metrics', () => {
-  it('defines system font stacks, a readable body scale and a sixty-character measure', () => {
+  it('defines interface, prose and metadata type roles with a system font stack', () => {
     expect(typography.fontFamily.sans).toContain('system-ui');
     expect(typography.fontFamily.mono).toContain('mono');
     expect(Object.keys(typography.lineHeight)).toEqual(Object.keys(typography.fontSize));
@@ -102,18 +152,29 @@ describe('typography and metrics', () => {
       const lineHeight = typography.lineHeight[key as keyof typeof typography.lineHeight];
       expect(lineHeight, key).toBeGreaterThanOrEqual(size);
     }
-    expect(typography.fontSize.body).toBeGreaterThanOrEqual(14);
-    expect(typography.fontSize.body).toBeLessThanOrEqual(18);
-    expect(typography.fontSize.title).toBeGreaterThan(typography.fontSize.body);
+    expect(typography.fontSize.caption).toBe(12);
+    expect(typography.lineHeight.caption).toBe(16);
+    expect(typography.fontSize.label).toBe(14);
+    expect(typography.lineHeight.label).toBe(20);
+    expect(typography.fontSize.title).toBe(14);
+    expect(typography.lineHeight.title).toBe(20);
+    expect(typography.fontSize.body).toBe(16);
+    expect(typography.lineHeight.body).toBe(24);
+    expect(typography.fontSize.bodyLarge).toBe(18);
+    expect(typography.lineHeight.bodyLarge).toBe(28);
+    expect(typography.fontSize.label).toBeLessThan(typography.fontSize.body);
     expect(typography.measure).toBe(60);
   });
 
-  it('defines shell geometry metrics', () => {
+  it('defines shell geometry metrics with compact header and optional panes', () => {
     expect(shellMetrics).toEqual({
-      sidebarWidth: 288,
+      sidebarWidth: 320,
+      minSidebarWidth: 200,
       contextWidth: 320,
-      topBarHeight: 56,
-      minCenterWidth: 480,
+      minContextWidth: 240,
+      topBarHeight: 36,
+      minCenterWidth: 400,
+      minWorkspaceBodyWidth: 360,
     });
   });
 

@@ -11,7 +11,12 @@ import type { ReactNode } from 'react';
 export interface AdaptiveModalSheetProps {
   open: boolean;
   title: string;
+  subtitle?: string;
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
+  /** False keeps the sheet open: close button, backdrop, drag, and Escape all do nothing. */
+  dismissible?: boolean;
+  /** Compact detents as percentages of the available height. Defaults to 65% and 90%. */
+  snapPoints?: readonly string[];
 }

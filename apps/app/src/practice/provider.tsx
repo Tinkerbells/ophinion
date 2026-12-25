@@ -1,16 +1,16 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { PracticeConnection } from './connection';
+import { useLearningConnection } from '../learning/connection-provider';
 import { PracticeModel } from './model';
 
 const PracticeContext = createContext<PracticeModel | null>(null);
 
 export function PracticeProvider({ children }: { readonly children: ReactNode }) {
-  const [model] = useState(() => new PracticeModel(new PracticeConnection()));
+  const connection = useLearningConnection();
+  const [model] = useState(() => new PracticeModel(connection));
   useEffect(() => {
     model.start();
     return () => {
       model.dispose();
-      model.connection.dispose();
     };
   }, [model]);
   return <PracticeContext.Provider value={model}>{children}</PracticeContext.Provider>;

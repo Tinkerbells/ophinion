@@ -127,13 +127,13 @@ describe('contrast validation', () => {
   });
 
   it('rejects a hover state whose text falls below contrast after compositing', () => {
-    const reason = expectRejected({ ...light, foregroundMuted: '#5F6560' });
-    expect(reason).toContain('foregroundMuted on hovered surface2');
+    const reason = expectRejected({ ...light, foregroundMuted: '#5a5a5a' });
+    expect(reason).toContain('foregroundMuted on hovered interactionPressed');
     expect(reason).toContain('4.5:1');
   });
 
   it('rejects a pressed action label that passes at rest but fails when composited', () => {
-    const reason = expectRejected({ ...light, onAccent: '#C5C5C5' });
+    const reason = expectRejected({ ...light, onAccent: '#808080' });
     expect(reason).toMatch(/onAccent on accent at (92|84)% over surface0/);
     expect(reason).toContain('4.5:1');
   });

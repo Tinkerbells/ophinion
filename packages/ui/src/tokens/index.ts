@@ -2,24 +2,37 @@
  * Copyright 2025-present Mohamed Boudra.
  * Modifications Copyright 2026 Ophinion contributors.
  * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
- * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef,
+ * packages/app/src/styles/theme.ts and packages/app/src/styles/derive-colors.ts
+ * (semantic palette roles and derived interaction states).
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
+
+import { deriveNeutralColors } from './derive-colors.ts';
 
 export interface Colors {
   surface0: string;
   surface1: string;
   surface2: string;
+  sidebar: string;
+  sidebarHover: string;
+  sidebarSelected: string;
+  messageUser: string;
+  composer: string;
+  composerBorder: string;
   foreground: string;
   foregroundMuted: string;
   accent: string;
   onAccent: string;
   accentSoft: string;
+  interactionPressed: string;
   border: string;
   borderControl: string;
   borderFocus: string;
   statusSuccess: string;
   statusDanger: string;
+  stop: string;
+  onStop: string;
   statusWarning: string;
   backdrop: string;
   ocean: string;
@@ -31,23 +44,43 @@ export interface Colors {
 
 export type Appearance = 'system' | 'light' | 'dark' | 'paper';
 
-/** Warm paper-like light appearance with dark ink and a restrained teal action. */
+const lightBases = {
+  surface0: '#ffffff',
+  surface1: '#fafafa',
+  sidebar: '#fafafa',
+  foreground: '#0a0a0a',
+  accent: '#171717',
+  border: '#e5e5e5',
+} as const;
+
+const lightStates = deriveNeutralColors('light', lightBases);
+
+/** Minimal Neutral light appearance with neutral ink, navigation and action colors. */
 export const light: Colors = {
-  surface0: '#FAF7F1',
-  surface1: '#FFFFFF',
-  surface2: '#F2EEE6',
-  foreground: '#1C2220',
-  foregroundMuted: '#555E5A',
-  accent: '#0E5C54',
-  onAccent: '#FFFFFF',
-  accentSoft: '#D9EDE8',
-  border: '#DCD6CA',
-  borderControl: '#7A756D',
-  borderFocus: '#0B4A44',
+  surface0: lightBases.surface0,
+  surface1: lightBases.surface1,
+  surface2: '#f5f5f5',
+  sidebar: lightBases.sidebar,
+  sidebarHover: lightStates.sidebarHover,
+  sidebarSelected: lightStates.sidebarSelected,
+  messageUser: lightStates.messageUser,
+  composer: lightStates.composer,
+  composerBorder: lightStates.composerBorder,
+  foreground: lightBases.foreground,
+  foregroundMuted: '#555555',
+  accent: lightBases.accent,
+  onAccent: '#fafafa',
+  accentSoft: lightStates.accentSoft,
+  interactionPressed: lightStates.interactionPressed,
+  border: lightBases.border,
+  borderControl: '#737373',
+  borderFocus: lightStates.borderFocus,
   statusSuccess: '#2E6B45',
   statusDanger: '#A23A32',
+  stop: '#dc2626',
+  onStop: '#ffffff',
   statusWarning: '#7B5A10',
-  backdrop: '#151B19',
+  backdrop: '#0a0a0a',
   ocean: '#2F7074',
   mist: '#CDDCD7',
   sun: '#E2C28A',
@@ -55,23 +88,43 @@ export const light: Colors = {
   pine: '#2C5A4E',
 };
 
-/** High-contrast dark appearance with a soft teal action and dark ink on accent fills. */
+const darkBases = {
+  surface0: '#0a0a0a',
+  surface1: '#171717',
+  sidebar: '#171717',
+  foreground: '#fafafa',
+  accent: '#e5e5e5',
+  border: '#282828',
+} as const;
+
+const darkStates = deriveNeutralColors('dark', darkBases);
+
+/** Minimal Neutral dark appearance with reversed lightness and neutral interaction states. */
 export const dark: Colors = {
-  surface0: '#141917',
-  surface1: '#1B211F',
-  surface2: '#232A27',
-  foreground: '#F4F1E9',
-  foregroundMuted: '#B2BBB5',
-  accent: '#58BFAF',
-  onAccent: '#06201C',
-  accentSoft: '#1D3934',
-  border: '#303A35',
-  borderControl: '#7F8B86',
-  borderFocus: '#93E3D4',
+  surface0: darkBases.surface0,
+  surface1: darkBases.surface1,
+  surface2: '#262626',
+  sidebar: darkBases.sidebar,
+  sidebarHover: darkStates.sidebarHover,
+  sidebarSelected: darkStates.sidebarSelected,
+  messageUser: darkStates.messageUser,
+  composer: darkStates.composer,
+  composerBorder: darkStates.composerBorder,
+  foreground: darkBases.foreground,
+  foregroundMuted: '#bdbdbd',
+  accent: darkBases.accent,
+  onAccent: '#171717',
+  accentSoft: darkStates.accentSoft,
+  interactionPressed: darkStates.interactionPressed,
+  border: darkBases.border,
+  borderControl: '#8a8a8a',
+  borderFocus: darkStates.borderFocus,
   statusSuccess: '#70C98E',
   statusDanger: '#F08C82',
+  stop: '#dc2626',
+  onStop: '#ffffff',
   statusWarning: '#E2B360',
-  backdrop: '#050807',
+  backdrop: '#000000',
   ocean: '#3F8588',
   mist: '#B7CCC6',
   sun: '#D7B57A',
@@ -79,22 +132,42 @@ export const dark: Colors = {
   pine: '#3B6D5E',
 };
 
-/** Warm parchment appearance supplied at runtime to distinguish custom themes from binary switches. */
-export const paper: Colors = {
+const paperBases = {
   surface0: '#F4EBD9',
   surface1: '#FFFBF2',
-  surface2: '#EADFC9',
+  sidebar: '#EFE5D2',
   foreground: '#2A231A',
-  foregroundMuted: '#5B5044',
   accent: '#1E5A50',
-  onAccent: '#FFFBF2',
-  accentSoft: '#D7E7DF',
   border: '#D6C7AE',
-  borderControl: '#7C6F5C',
-  borderFocus: '#0C463F',
-  statusSuccess: '#3A6A42',
-  statusDanger: '#9B362E',
-  statusWarning: '#76520A',
+} as const;
+
+const paperStates = deriveNeutralColors('light', paperBases);
+
+/** Warm parchment appearance supplied at runtime to distinguish custom themes from binary switches. */
+export const paper: Colors = {
+  surface0: paperBases.surface0,
+  surface1: paperBases.surface1,
+  surface2: '#EADFC9',
+  sidebar: paperBases.sidebar,
+  sidebarHover: paperStates.sidebarHover,
+  sidebarSelected: paperStates.sidebarSelected,
+  messageUser: paperStates.messageUser,
+  composer: paperStates.composer,
+  composerBorder: paperStates.composerBorder,
+  foreground: paperBases.foreground,
+  foregroundMuted: '#4E4438',
+  accent: paperBases.accent,
+  onAccent: '#FFFBF2',
+  accentSoft: paperStates.accentSoft,
+  interactionPressed: paperStates.interactionPressed,
+  border: paperBases.border,
+  borderControl: '#736655',
+  borderFocus: paperStates.borderFocus,
+  statusSuccess: '#2E5A35',
+  statusDanger: '#8E2F28',
+  stop: '#b91c1c',
+  onStop: '#ffffff',
+  statusWarning: '#6A4907',
   backdrop: '#1C1711',
   ocean: '#3A7375',
   mist: '#D6D8C8',
@@ -134,17 +207,17 @@ export const typography = {
   },
   fontSize: {
     caption: 12,
-    label: 13,
-    body: 15,
+    label: 14,
+    body: 16,
     bodyLarge: 18,
-    title: 24,
+    title: 14,
   },
   lineHeight: {
     caption: 16,
-    label: 18,
+    label: 20,
     body: 24,
     bodyLarge: 28,
-    title: 32,
+    title: 20,
   },
   fontWeight: {
     regular: '400',
@@ -171,8 +244,11 @@ export const metrics = {
 } as const;
 
 export const shellMetrics = {
-  sidebarWidth: 288,
+  sidebarWidth: 320,
+  minSidebarWidth: 200,
   contextWidth: 320,
-  topBarHeight: 56,
-  minCenterWidth: 480,
+  minContextWidth: 240,
+  topBarHeight: 36,
+  minCenterWidth: 400,
+  minWorkspaceBodyWidth: 360,
 } as const;

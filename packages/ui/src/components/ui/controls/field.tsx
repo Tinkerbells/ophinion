@@ -2,8 +2,14 @@
  * Copyright 2025-present Mohamed Boudra.
  * Modifications Copyright 2026 Ophinion contributors.
  * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
- * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
- * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
+ * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef:
+ * packages/app/src/components/ui/form-field.tsx, search-field.tsx and press-highlight.tsx.
+ * Input and label styling contracts adapted from React Native Reusables
+ * (https://github.com/founded-labs/react-native-reusables),
+ * commit 7df9e76c65c6f866a0865aa2697635c162d3484f:
+ * packages/registry/src/nativewind/components/ui/input.tsx and label.tsx.
+ * Paseo portions: Apache License, Version 2.0. React Native Reusables portions:
+ * Copyright (c) 2025 Founded Labs, MIT License. See THIRD_PARTY_NOTICES.md.
  */
 
 import { useId, useState, type ReactNode, type Ref } from 'react';
@@ -13,16 +19,19 @@ import {
   View,
   type StyleProp,
   type TextInputProps,
+  type TextStyle,
   type ViewStyle,
 } from 'react-native';
+import { cva } from 'class-variance-authority';
 import AlertCircle from 'lucide-react-native/icons/circle-alert';
 import SearchIcon from 'lucide-react-native/icons/search';
 import X from 'lucide-react-native/icons/x';
 
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
-import { metrics, spacing, typography, type Colors } from '../../../tokens';
+import { metrics, spacing } from '../../../tokens';
 import { PressHighlight } from './button';
+import { AnimatedView, useControlMotion } from './control-motion';
 
 export interface FieldProps {
   label: string;
@@ -46,10 +55,42 @@ export interface SearchFieldProps extends Omit<FieldProps, 'multiline' | 'secure
   inputRef?: Ref<SearchInputHandle>;
 }
 
-function borderClass(error: string | null | undefined, focused: boolean): string {
-  if (error) return 'border-statusDanger';
-  return focused ? 'border-borderFocus' : 'border-borderControl';
-}
+const fieldFrameVariants = cva('flex-row items-center gap-2 rounded-md border bg-surface1 px-3', {
+  variants: {
+    state: {
+      rest: 'border-borderControl',
+      focused: 'border-borderFocus',
+      error: 'border-statusDanger',
+    },
+  },
+  defaultVariants: {
+    state: 'rest',
+  },
+});
+
+const fieldLabelVariants = cva('text-label font-medium text-foreground');
+
+const fieldErrorTextVariants = cva('flex-1 text-label text-statusDanger');
+
+const inputVariants = cva(
+  'min-w-0 flex-1 bg-transparent px-0 font-sans text-foreground outline-none',
+  {
+    variants: {
+      size: {
+        default: 'text-body',
+        large: 'text-large',
+      },
+      multiline: {
+        true: 'py-2',
+        false: 'py-0',
+      },
+    },
+    defaultVariants: {
+      size: 'default',
+      multiline: false,
+    },
+  },
+);
 
 function errorAccessibility(
   error: string | null | undefined,
@@ -63,22 +104,25 @@ function errorAccessibility(
   } as unknown as Partial<TextInputProps>;
 }
 
+function frameState(
+  error: string | null | undefined,
+  focused: boolean,
+): 'error' | 'focused' | 'rest' {
+  if (error) return 'error';
+  if (focused) return 'focused';
+  return 'rest';
+}
+
 function inputMinHeight(large: boolean, multiline: boolean): number | undefined {
   if (!multiline) return undefined;
   return large ? spacing[24] : spacing[20];
 }
 
-function inputStyle(colors: Colors, large: boolean, multiline: boolean) {
+function inputStyle(large: boolean, multiline: boolean): TextStyle {
   return {
     flex: 1,
     minWidth: 0,
-    paddingHorizontal: 0,
-    paddingVertical: multiline ? spacing[2] : 0,
     alignSelf: multiline ? undefined : ('stretch' as const),
-    color: colors.foreground,
-    fontFamily: typography.fontFamily.sans,
-    fontSize: large ? typography.fontSize.bodyLarge : typography.fontSize.body,
-    lineHeight: large ? typography.lineHeight.bodyLarge : typography.lineHeight.body,
     minHeight: inputMinHeight(large, multiline),
     textAlignVertical: multiline ? ('top' as const) : ('center' as const),
   };
@@ -104,31 +148,25 @@ function FieldFrame({
   children,
 }: FieldFrameProps) {
   const colors = useTheme();
+  const state = frameState(error, focused);
+  const motionStyle = useControlMotion({
+    hovered: state !== 'rest',
+    properties: ['borderColor'],
+  });
+  let borderColor = colors.borderControl;
+  if (state === 'error') borderColor = colors.statusDanger;
+  else if (state === 'focused') borderColor = colors.borderFocus;
   const frameStyle: StyleProp<ViewStyle> = [
-    { minHeight },
+    { minHeight, borderColor },
     focused ? { boxShadow: `0 0 0 ${metrics.focusRingWidth}px ${colors.accent}` } : null,
   ];
 
   return (
     <View className="gap-2" testID={testID}>
-      <Text
-        className="font-medium text-foreground"
-        style={{
-          fontSize: typography.fontSize.label,
-          lineHeight: typography.lineHeight.label,
-        }}
-      >
-        {label}
-      </Text>
-      <View
-        className={[
-          'flex-row items-center gap-2 rounded-md border bg-surface1 px-3',
-          borderClass(error, focused),
-        ].join(' ')}
-        style={frameStyle}
-      >
+      <Text className={fieldLabelVariants()}>{label}</Text>
+      <AnimatedView className={fieldFrameVariants({ state })} style={[frameStyle, motionStyle]}>
         {children}
-      </View>
+      </AnimatedView>
       {error ? (
         <View
           accessibilityRole="alert"
@@ -138,14 +176,7 @@ function FieldFrame({
           <View accessible={false} style={{ paddingTop: spacing[1] }}>
             <AlertCircle size={metrics.iconSize.sm} color={colors.statusDanger} />
           </View>
-          <Text
-            nativeID={errorId}
-            className="flex-1 text-statusDanger"
-            style={{
-              fontSize: typography.fontSize.label,
-              lineHeight: typography.lineHeight.label,
-            }}
-          >
+          <Text nativeID={errorId} className={fieldErrorTextVariants()}>
             {error}
           </Text>
         </View>
@@ -194,8 +225,8 @@ export function Field({
         autoFocus={autoFocus}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        className="flex-1 bg-transparent outline-none"
-        style={inputStyle(colors, large, multiline)}
+        className={inputVariants({ size: large ? 'large' : 'default', multiline })}
+        style={inputStyle(large, multiline)}
         {...errorAccessibility(error, errorId)}
       />
     </FieldFrame>
@@ -241,15 +272,15 @@ export function SearchField({
         returnKeyType="search"
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        className="flex-1 bg-transparent outline-none"
-        style={inputStyle(colors, large, false)}
+        className={inputVariants({ size: large ? 'large' : 'default', multiline: false })}
+        style={inputStyle(large, false)}
         {...errorAccessibility(error, errorId)}
       />
       {value.length > 0 ? (
         <PressHighlight
           onPress={() => onChangeText('')}
           accessibilityLabel={clearLabel ?? `Clear ${label}`}
-          className="items-center justify-center rounded-sm"
+          className="items-center justify-center rounded-md"
           style={{ width: smallHeight, height: smallHeight }}
         >
           <X
