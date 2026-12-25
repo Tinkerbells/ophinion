@@ -29,13 +29,34 @@ export interface FakeProviderModel {
   readonly label?: string;
 }
 
-interface FakeProviderChatRequest {
+export interface FakeProviderChatRequest {
   readonly index: number;
   readonly model: string;
   readonly messages: readonly { readonly role: string; readonly content: string }[];
   readonly authorization: string | null;
+  readonly stream: boolean;
   aborted: boolean;
 }
+
+export interface FakeStreamChunk {
+  readonly content?: string;
+  readonly reasoning_content?: string;
+}
+
+export interface FakeStreamScript {
+  readonly chunks: readonly FakeStreamChunk[];
+  /**
+   * When true, the provider waits for `releaseStreamStep(requestIndex, step)` before writing
+   * each chunk (steps 0..chunks.length-1) and before the ending (step chunks.length).
+   */
+  readonly hold?: boolean;
+  /** Ending after the scripted chunks. `hold` keeps the stream open until the client aborts. */
+  readonly ending?: 'done' | 'fail' | 'hold';
+  /** Delay between chunks when not holding; defaults to zero. */
+  readonly intervalMs?: number;
+}
+
+export type FakeStreamPlan = (request: FakeProviderChatRequest) => FakeStreamScript | null;
 
 interface Deferred {
   readonly promise: Promise<void>;
@@ -50,6 +71,22 @@ function jsonResponse(res: ServerResponse, status: number, body: unknown): void 
   const text = typeof body === 'string' ? body : JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(text);
+}
+
+interface ParsedChatBody {
+  readonly model?: unknown;
+  readonly messages?: unknown;
+  readonly stream?: unknown;
+}
+
+function parseChatBody(raw: string): ParsedChatBody | null {
+  try {
+    const value = JSON.parse(raw) as unknown;
+    if (typeof value === 'object' && value !== null) return value as ParsedChatBody;
+  } catch {
+    // Malformed JSON is rejected by the caller.
+  }
+  return null;
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -91,12 +128,14 @@ export class FakeProviderServer {
   modelsMode: 'ok' | 'auth' | 'fail';
   holdModels = false;
   slowMs: number;
+  streamPlan: FakeStreamPlan | null = null;
   reply: (request: FakeProviderChatRequest) => string = (request) =>
     `Reply to: ${lastUserMessage(request.messages)}`;
   baseUrl = '';
   private readonly failedOnce = new Set<string>();
   private modelsGate: Deferred | null = null;
   private readonly chatGates: Deferred[] = [];
+  private readonly streamGates = new Map<number, Map<number, Deferred>>();
   private readonly server: Server;
   private readonly sockets = new Set<Socket>();
 
@@ -139,6 +178,25 @@ export class FakeProviderServer {
 
   releaseHeldChats(): void {
     for (const gate of this.chatGates.splice(0)) gate.resolve();
+  }
+
+  /** Releases one held streaming step for a chat request (chunk index or ending index). */
+  releaseStreamStep(requestIndex: number, step: number): void {
+    this.streamGate(requestIndex, step).resolve();
+  }
+
+  private streamGate(requestIndex: number, step: number): Deferred {
+    let byStep = this.streamGates.get(requestIndex);
+    if (byStep === undefined) {
+      byStep = new Map();
+      this.streamGates.set(requestIndex, byStep);
+    }
+    let gate = byStep.get(step);
+    if (gate === undefined) {
+      gate = createDeferred();
+      byStep.set(step, gate);
+    }
+    return gate;
   }
 
   chatRequestsFor(text: string): readonly FakeProviderChatRequest[] {
@@ -231,17 +289,8 @@ export class FakeProviderServer {
 
   private async handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const raw = await readBody(req);
-    let parsed: {
-      model?: unknown;
-      messages?: unknown;
-      stream?: unknown;
-    } = {};
-    try {
-      const value = JSON.parse(raw) as unknown;
-      if (typeof value === 'object' && value !== null) {
-        parsed = value as typeof parsed;
-      }
-    } catch {
+    const parsed = parseChatBody(raw);
+    if (parsed === null) {
       jsonResponse(res, 400, { error: 'invalid json' });
       return;
     }
@@ -256,6 +305,7 @@ export class FakeProviderServer {
       model: typeof parsed.model === 'string' ? parsed.model : '',
       messages,
       authorization: req.headers.authorization ?? null,
+      stream: parsed.stream === true,
       aborted: false,
     };
     this.chatRequests.push(record);
@@ -275,23 +325,17 @@ export class FakeProviderServer {
       jsonResponse(res, status, body);
     };
     const content = lastUserMessage(messages);
-    if (content.startsWith('Hold:')) {
-      const gate = createDeferred();
-      this.chatGates.push(gate);
-      await Promise.race([gate.promise, closed.promise]);
-      if (record.aborted) return;
-    }
-    if (content.startsWith('Slow:')) {
-      const outcome = await waitEither(this.slowMs, closed.promise);
-      if (outcome === 'closed' || record.aborted) return;
-    }
-    if (!this.authorized(req) || content.startsWith('AuthFail:')) {
-      finish(401, { error: FAKE_PROVIDER_RAW_BODY });
+    const preflight = await this.preflightChat(req, record, content, closed.promise);
+    if (preflight === 'aborted') return;
+    if (preflight !== null) {
+      finish(preflight.status, preflight.body);
       return;
     }
-    if (content.startsWith('FailOnce:') && !this.failedOnce.has(content)) {
-      this.failedOnce.add(content);
-      finish(401, { error: FAKE_PROVIDER_RAW_BODY });
+    const script = record.stream && this.streamPlan !== null ? this.streamPlan(record) : null;
+    if (script !== null) {
+      await this.handleStream(res, record, script, closed.promise, () => {
+        responded = true;
+      });
       return;
     }
     const reply = this.reply(record);
@@ -307,6 +351,108 @@ export class FakeProviderServer {
       ],
       usage: { prompt_tokens: 5, completion_tokens: 7, total_tokens: 12 },
     });
+  }
+
+  private async preflightChat(
+    req: IncomingMessage,
+    record: FakeProviderChatRequest,
+    content: string,
+    closed: Promise<void>,
+  ): Promise<{ readonly status: number; readonly body: unknown } | 'aborted' | null> {
+    if (content.startsWith('Hold:')) {
+      const gate = createDeferred();
+      this.chatGates.push(gate);
+      await Promise.race([gate.promise, closed]);
+      if (record.aborted) return 'aborted';
+    }
+    if (content.startsWith('Slow:')) {
+      const outcome = await waitEither(this.slowMs, closed);
+      if (outcome === 'closed' || record.aborted) return 'aborted';
+    }
+    if (!this.authorized(req) || content.startsWith('AuthFail:')) {
+      return { status: 401, body: { error: FAKE_PROVIDER_RAW_BODY } };
+    }
+    if (content.startsWith('FailOnce:') && !this.failedOnce.has(content)) {
+      this.failedOnce.add(content);
+      return { status: 401, body: { error: FAKE_PROVIDER_RAW_BODY } };
+    }
+    return null;
+  }
+
+  private async handleStream(
+    res: ServerResponse,
+    record: FakeProviderChatRequest,
+    script: FakeStreamScript,
+    closed: Promise<void>,
+    markCompleted: () => void,
+  ): Promise<void> {
+    const hold = script.hold === true;
+    const ending = script.ending ?? 'done';
+    const intervalMs = script.intervalMs ?? 0;
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    });
+    const sendData = (payload: unknown): void => {
+      if (res.destroyed || res.writableEnded) return;
+      const data = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      res.write(`data: ${data}\n\n`);
+    };
+    const sendDelta = (delta: Record<string, unknown>): void => {
+      sendData({
+        id: `fake-completion-${record.index}`,
+        object: 'chat.completion.chunk',
+        model: record.model,
+        choices: [{ index: 0, delta, finish_reason: null }],
+      });
+    };
+    const pause = async (ms: number): Promise<boolean> => {
+      if (ms <= 0) return true;
+      const outcome = await waitEither(ms, closed);
+      return outcome !== 'closed' && !record.aborted && !res.destroyed;
+    };
+    const waitForStep = async (step: number): Promise<boolean> => {
+      if (!hold) return true;
+      const gate = this.streamGate(record.index, step);
+      const outcome = await Promise.race([
+        gate.promise.then(() => 'released' as const),
+        closed.then(() => 'closed' as const),
+      ]);
+      return outcome === 'released' && !record.aborted && !res.destroyed;
+    };
+    for (let index = 0; index < script.chunks.length; index += 1) {
+      if (!(await waitForStep(index))) return;
+      if (index > 0 && !(await pause(intervalMs))) return;
+      const chunk = script.chunks[index];
+      if (chunk === undefined) continue;
+      const delta: Record<string, unknown> = {};
+      if (chunk.reasoning_content !== undefined) {
+        delta.reasoning_content = chunk.reasoning_content;
+      }
+      if (chunk.content !== undefined) delta.content = chunk.content;
+      sendDelta(delta);
+    }
+    if (ending === 'hold') {
+      await closed.promise;
+      return;
+    }
+    if (!(await waitForStep(script.chunks.length))) return;
+    markCompleted();
+    if (ending === 'fail') {
+      res.end();
+      return;
+    }
+    sendDelta({});
+    sendData({
+      id: `fake-completion-${record.index}`,
+      object: 'chat.completion.chunk',
+      model: record.model,
+      choices: [],
+      usage: { prompt_tokens: 5, completion_tokens: 7, total_tokens: 12 },
+    });
+    sendData('[DONE]');
+    res.end();
   }
 }
 
@@ -549,6 +695,7 @@ export interface HttpProviderSetup {
   readonly timeoutMs?: number;
   readonly enabled?: boolean;
   readonly refresh?: boolean;
+  readonly settings?: Readonly<Record<string, boolean | number | string>>;
 }
 
 /** Creates a provider configuration, its write-only secret, and optional catalog refresh. */
@@ -565,6 +712,7 @@ export async function configureHttpProvider(
       baseUrl: setup.baseUrl,
       model: setup.model,
       ...(setup.timeoutMs !== undefined ? { timeoutMs: setup.timeoutMs } : {}),
+      ...(setup.settings ?? {}),
     },
     tools: { enabled: false, disabledTools: [] },
   };

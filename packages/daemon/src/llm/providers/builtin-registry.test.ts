@@ -241,3 +241,38 @@ describe('built-in harness model discovery', () => {
     expect(recovered.diagnostic).toBeUndefined();
   });
 });
+
+describe('built-in HTTP provider streaming defaults', () => {
+  test('config field defaults match each adapter capability default', () => {
+    const registry = createRegistry(new FakePort());
+    const cases = [
+      { type: 'anthropic', reasoningStream: true },
+      { type: 'ollama', reasoningStream: true },
+      { type: 'openai-compatible', reasoningStream: false },
+    ] as const;
+    for (const expected of cases) {
+      const registration = registry.getType(expected.type);
+      expect(registration).not.toBeNull();
+      if (registration === null) continue;
+      const config: ProviderConfig = {
+        id: `${expected.type}-defaults`,
+        type: expected.type,
+        label: expected.type,
+        enabled: true,
+        settings: { baseUrl: 'http://127.0.0.1:1', model: 'model-a' },
+        tools: { enabled: false, disabledTools: [] },
+      };
+      const capabilities = registration
+        .createAdapter(config, { now: () => new Date(0), reportError: () => undefined })
+        .capabilities(config);
+      const reasoningStream = capabilities.reasoningStream === true;
+      expect(reasoningStream).toBe(expected.reasoningStream);
+      expect(
+        registration.configFields.find((field) => field.key === 'supportsStreaming'),
+      ).toMatchObject({ kind: 'toggle', defaultValue: capabilities.streaming });
+      expect(
+        registration.configFields.find((field) => field.key === 'supportsReasoningStream'),
+      ).toMatchObject({ kind: 'toggle', defaultValue: reasoningStream });
+    }
+  });
+});

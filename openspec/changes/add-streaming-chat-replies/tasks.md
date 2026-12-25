@@ -32,9 +32,10 @@
 
 ## 6. Integrated verification
 
-- [ ] 6.1 Add browser acceptance against an isolated local daemon and deterministic fake streaming provider covering incremental text, collapsible reasoning, final-only fallback, gap recovery and duplicate suppression, Stop partial marker and history exclusion, failure partial cleanup and secret redaction, with no external model requests.
-- [ ] 6.2 Smoke the real local `omp` provider for streamed text and hidden-reasoning behavior, plus a real streaming model API provider when credentials are available; record native keyboard, touch and screen-reader evidence as unverified where no native target exists.
-- [ ] 6.3 Run `openspec validate add-streaming-chat-replies --strict` and `pnpm run ci`; record results and any pre-existing failures separately.
+- [x] 6.1 Add browser acceptance against an isolated local daemon and deterministic fake streaming provider covering incremental text, collapsible reasoning, final-only fallback, gap recovery and duplicate suppression, Stop partial marker and history exclusion, failure partial cleanup and secret redaction, with no external model requests.
+- [x] 6.2 Smoke the real local `omp` provider for streamed text and hidden-reasoning behavior, plus a real streaming model API provider when credentials are available; record native keyboard, touch and screen-reader evidence as unverified where no native target exists.
+- [x] 6.3 Run `openspec validate add-streaming-chat-replies --strict` and `pnpm run ci`; record results and any pre-existing failures separately.
+- Manual verification (2026-12-25): real local `omp` 19.8.14 with model `alibaba-token-plan/deepseek-v4.1-flash-1214`; `--thinking low` was requested but persisted as `high` because the catalog minimum is `high`. Daemon smoke streamed live text matching the final result, delivered zero reasoning updates and kept hidden thinking text absent from live output, result and daemon log. A real model API attempt using `OPENAI_API_KEY` returned HTTP 200 for models and HTTP 429 `billing_not_active` for chat, so successful API streaming remains unverified. `pnpm run ci` passed; the existing `llm-catalog` browser test failure comes from uncommitted user model-settings changes; native keyboard, touch and screen-reader evidence remains unverified.
 
 ## Workflow follow-up
 

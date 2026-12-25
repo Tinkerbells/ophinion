@@ -86,11 +86,11 @@ const numberField = (
   defaultValue,
 });
 
-const toggleField = (key: string, label: string): ProviderConfigField => ({
+const toggleField = (key: string, label: string, defaultValue = false): ProviderConfigField => ({
   kind: 'toggle',
   key,
   label,
-  defaultValue: false,
+  defaultValue,
 });
 
 const selectField = (
@@ -172,12 +172,16 @@ function httpRegistration(options: {
   };
 }
 
-const HTTP_FIELDS: readonly ProviderConfigField[] = [
-  { ...textField('baseUrl', 'Base URL', 'https://api.example.com/v1'), required: true },
-  secretField('apiKey', 'API key'),
-  textField('model', 'Default model'),
-  numberField('timeoutMs', 'Request timeout (ms)', 1000, 300_000, 30_000),
-];
+function httpFields(reasoningStreamDefault: boolean): readonly ProviderConfigField[] {
+  return [
+    { ...textField('baseUrl', 'Base URL', 'https://api.example.com/v1'), required: true },
+    secretField('apiKey', 'API key'),
+    textField('model', 'Default model'),
+    numberField('timeoutMs', 'Request timeout (ms)', 1000, 300_000, 30_000),
+    toggleField('supportsStreaming', 'Stream assistant replies', true),
+    toggleField('supportsReasoningStream', 'Stream displayable reasoning', reasoningStreamDefault),
+  ];
+}
 
 const HARNESS_FIELDS: readonly ProviderConfigField[] = [
   { ...commandField('command', 'Executable', 'omp'), required: true, defaultValue: 'omp' },
@@ -375,21 +379,21 @@ export function registerBuiltinProviderTypes(
     httpRegistration({
       type: 'openai-compatible',
       label: 'OpenAI-compatible API',
-      fields: HTTP_FIELDS,
+      fields: httpFields(false),
       createAdapter: (runtime) => createOpenAiCompatibleAdapter(runtime),
       deps,
     }),
     httpRegistration({
       type: 'anthropic',
       label: 'Anthropic API',
-      fields: HTTP_FIELDS,
+      fields: httpFields(true),
       createAdapter: (runtime) => createAnthropicAdapter(runtime),
       deps,
     }),
     httpRegistration({
       type: 'ollama',
       label: 'Ollama',
-      fields: HTTP_FIELDS,
+      fields: httpFields(true),
       createAdapter: (runtime) => createOllamaAdapter(runtime),
       deps,
     }),
