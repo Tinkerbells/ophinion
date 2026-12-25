@@ -46,8 +46,12 @@ import {
   type SyncTransactionHandler,
   type SyncTransactionReceiptResolver,
 } from '../sync/index.js';
-import type { RuntimeConnectionPort } from './connection.js';
-import { LLM_SETTINGS_RESPONSE_TYPE, LLM_SETTINGS_REQUEST_TYPE } from '../llm/settings.js';
+import type { RuntimeConnectionIdentity, RuntimeConnectionPort } from './connection.js';
+import {
+  LLM_SETTINGS_RESPONSE_TYPE,
+  LLM_SETTINGS_REQUEST_TYPE,
+  LOCAL_RUNTIME_CALLER_ID,
+} from '../llm/settings.js';
 
 const MAX_CURSOR_EPOCH_LENGTH = 128;
 const DEFAULT_MAX_RESOURCE_ROUTES = 256;
@@ -62,8 +66,8 @@ export interface RegisterResourceOptions<
 > {
   resource: SyncResource<string, TArgs, TSnapshot, TDelta, TLive, TPage>;
   backend: SyncBackend<TArgs, TSnapshot, TDelta, TLive, TPage>;
-  authorize?: (args: TArgs) => void | Promise<void>;
-  allow?: (args: TArgs) => boolean;
+  authorize?: (args: TArgs, identity: RuntimeConnectionIdentity) => void | Promise<void>;
+  allow?: (args: TArgs, identity: RuntimeConnectionIdentity) => boolean;
   projectResponse?: HandleSyncRequestOptions<
     TArgs,
     TSnapshot,
@@ -99,8 +103,8 @@ type StoredBackend = SyncBackend<unknown, unknown, unknown, unknown, SyncPageReq
 interface ResourceEntry {
   resource: StoredResource;
   backend: StoredBackend;
-  authorize?: (args: unknown) => void | Promise<void>;
-  allow?: (args: unknown) => boolean;
+  authorize?: (args: unknown, identity: RuntimeConnectionIdentity) => void | Promise<void>;
+  allow?: (args: unknown, identity: RuntimeConnectionIdentity) => boolean;
   projectResponse?: HandleSyncRequestOptions<
     unknown,
     unknown,
@@ -137,6 +141,8 @@ export interface RuntimeDispatcherOptions {
   /** Shared bounds for transaction identities and completed outcomes across every route. */
   transactionLimits?: SyncTransactionCoordinatorOptions;
   now?: () => number;
+  /** Derives the caller identity used by resource authorization from the connection. */
+  resolveConnectionIdentity?: (connection: RuntimeConnectionPort) => RuntimeConnectionIdentity;
   onError?: RuntimeErrorReporter;
 }
 
@@ -279,6 +285,9 @@ export class RuntimeDispatcher {
   private readonly maxTransactionRoutes: number;
   private readonly transactionCoordinator: SyncTransactionCoordinator;
   private readonly now: () => number;
+  private readonly resolveConnectionIdentity: (
+    connection: RuntimeConnectionPort,
+  ) => RuntimeConnectionIdentity;
   private readonly onError: (error: unknown, context: string) => void;
   private readonly resources = new Map<string, ResourceEntry>();
   private readonly transactions = new Map<string, TransactionEntry>();
@@ -310,6 +319,9 @@ export class RuntimeDispatcher {
     );
     this.transactionCoordinator = createSyncTransactionCoordinator(options.transactionLimits);
     this.now = options.now ?? Date.now;
+    this.resolveConnectionIdentity =
+      options.resolveConnectionIdentity ??
+      (() => ({ callerId: LOCAL_RUNTIME_CALLER_ID, admin: true }));
     this.onError =
       options.onError ?? ((error) => console.error('[ophinion/daemon] runtime error', error));
   }
@@ -368,9 +380,18 @@ export class RuntimeDispatcher {
       resource: resource as unknown as StoredResource,
       backend: options.backend as unknown as StoredBackend,
       ...(options.authorize
-        ? { authorize: options.authorize as (args: unknown) => void | Promise<void> }
+        ? {
+            authorize: options.authorize as (
+              args: unknown,
+              identity: RuntimeConnectionIdentity,
+            ) => void | Promise<void>,
+          }
         : {}),
-      ...(options.allow ? { allow: options.allow as (args: unknown) => boolean } : {}),
+      ...(options.allow
+        ? {
+            allow: options.allow as (args: unknown, identity: RuntimeConnectionIdentity) => boolean,
+          }
+        : {}),
       ...(options.projectResponse
         ? {
             projectResponse: options.projectResponse as ResourceEntry['projectResponse'],
@@ -592,6 +613,7 @@ export class RuntimeDispatcher {
       return;
     }
     const request = parsed.request;
+    const identity = this.resolveConnectionIdentity(connection);
     const emitForSource = (outbound: SyncDeliveryMessage, source?: object): void => {
       if (source === undefined || source === connection) connection.send(outbound);
       else this.delivery.emitForSource(outbound, source);
@@ -607,12 +629,12 @@ export class RuntimeDispatcher {
         if (!connection.isOpen) {
           throw new SyncDomainError({ code: 'unavailable', message: 'Connection is closed' });
         }
-        if (entry.authorize) await entry.authorize(args);
+        if (entry.authorize) await entry.authorize(args, identity);
         if (!connection.isOpen) {
           throw new SyncDomainError({ code: 'unavailable', message: 'Connection is closed' });
         }
       },
-      ...(entry.allow ? { allow: entry.allow } : {}),
+      ...(entry.allow ? { allow: (args: unknown) => entry.allow!(args, identity) } : {}),
       ...(entry.projectResponse ? { projectResponse: entry.projectResponse } : {}),
       ...(entry.projectLive ? { projectLive: entry.projectLive } : {}),
       ...(entry.maxBufferedFrames !== undefined

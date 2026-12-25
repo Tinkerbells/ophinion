@@ -2,6 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import type { SyncDeliveryMessage } from '../sync/index.js';
 
+/** Caller identity derived from the authenticated runtime connection, never from request args. */
+export interface RuntimeConnectionIdentity {
+  callerId?: string;
+  admin: boolean;
+}
+
 /** Connection surface used by the routed dispatcher; no transport internals leak into routes. */
 export interface RuntimeConnectionPort {
   readonly id: string;

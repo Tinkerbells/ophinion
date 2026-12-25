@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import type { TaskRecord } from '@ophinion/protocol/llm';
+import type { TaskContentDelta, TaskContentSnapshot, TaskRecord } from '@ophinion/protocol/llm';
 import {
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_WELCOME_TYPE,
@@ -263,11 +263,12 @@ async function connectClient(url: string, options: { origin?: string } = {}): Pr
 async function authenticate(
   client: TestClient,
   token = TEST_TOKEN,
+  clientId = 'client-1',
 ): Promise<RuntimeWelcomeResponse> {
   client.send({
     type: 'runtime.hello',
     requestId: 'hello-1',
-    clientId: 'client-1',
+    clientId,
     token,
     protocolVersion: RUNTIME_PROTOCOL_VERSION,
   });
@@ -1528,6 +1529,336 @@ describe('runtime routing and lifecycle', () => {
     }
   });
 
+  test('observes task content for the owner with ordered frames, gap catch-up and terminal release', async () => {
+    const provider = await startStreamingProviderServer();
+    try {
+      const { runtime, url } = await startRuntime();
+      const client = await connectClient(url);
+      await authenticate(client);
+      await configureLogTestProvider(client, 'cfg-stream', provider.baseUrl);
+      expect(
+        (
+          await sendLlmSettings(client, 'grant-stream', 'setGrant', {
+            target: 'caller',
+            callerId: 'local',
+            grants: ['llm.generate'],
+          })
+        ).error,
+      ).toBeNull();
+      const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+      const submit = async (requestId: string, key: string) => {
+        const response = await sendLlmSettings(client, requestId, 'submitTask', {
+          idempotencyKey: key,
+          purpose: 'chat',
+          messages: [{ role: 'user', content: key }],
+          budget: { maxWallMs: 60_000 },
+          deadlineAt,
+          route: { configId: 'cfg-stream', model: 'log-model' },
+        });
+        expect(response.error).toBeNull();
+        return (response.result as { taskId: string }).taskId;
+      };
+
+      const taskId = await submit('submit-stream', 'stream-1');
+      const controller = await provider.nextRequest();
+      client.send({
+        type: 'llm.taskContent.sync.request',
+        requestId: 'tc-sub-1',
+        args: { taskId },
+        subscribe: {},
+      });
+      const firstResponse = await client.next(
+        (message) =>
+          message.type === 'llm.taskContent.sync.response' &&
+          payloadOf(message).requestId === 'tc-sub-1',
+      );
+      const firstPayload = payloadOf(firstResponse);
+      expect(firstPayload.error).toBeNull();
+      const subscriptionId = firstPayload.subscriptionId as string;
+      const snapshot = firstPayload.snapshot as TaskContentSnapshot;
+      const syncMeta = firstPayload.sync as { epoch: string; headSyncId: number };
+      expect(snapshot).toMatchObject({ status: 'running' });
+      expect(runtime.delivery.owners()).toHaveLength(1);
+
+      controller.send({ content: 'Hel' });
+      controller.send({ content: 'lo' });
+      const firstUpdate = await client.next(
+        (message) =>
+          message.type === 'llm.taskContent.update' &&
+          payloadOf(message).subscriptionId === subscriptionId,
+      );
+      const secondUpdate = await client.next(
+        (message) =>
+          message.type === 'llm.taskContent.update' &&
+          payloadOf(message).subscriptionId === subscriptionId,
+      );
+      const decodeUpdate = (message: WireMessage) => {
+        const payload = payloadOf(message) as {
+          epoch: string;
+          prevSyncId: number;
+          syncId: number;
+          event: TaskContentDelta;
+        };
+        return payload;
+      };
+      const firstFrame = decodeUpdate(firstUpdate);
+      const secondFrame = decodeUpdate(secondUpdate);
+      expect(firstFrame.epoch).toBe(syncMeta.epoch);
+      expect(firstFrame.prevSyncId).toBe(syncMeta.headSyncId);
+      expect(firstFrame.event).toMatchObject({ kind: 'text', delta: 'Hel', seq: 1 });
+      expect(secondFrame.prevSyncId).toBe(firstFrame.syncId);
+      expect(secondFrame.syncId).toBeGreaterThan(firstFrame.syncId);
+      expect(secondFrame.event).toMatchObject({ kind: 'text', delta: 'lo', seq: 2 });
+
+      // Unsubscribe, let content advance without a subscriber, then catch up from the old cursor.
+      client.send({
+        type: 'runtime.unsubscribe',
+        requestId: 'tc-unsub-1',
+        subscriptionId,
+      });
+      await client.next(
+        (message) =>
+          message.type === 'runtime.unsubscribe.response' &&
+          payloadOf(message).requestId === 'tc-unsub-1',
+      );
+      expect(runtime.delivery.owners()).toHaveLength(0);
+      controller.send({ content: '!' });
+      await waitFor(() => runtime.llm.taskContent.snapshot(taskId)?.text === 'Hello!');
+      controller.send({ content: '?' });
+      await waitFor(() => runtime.llm.taskContent.snapshot(taskId)?.text === 'Hello!?');
+      client.send({
+        type: 'llm.taskContent.sync.request',
+        requestId: 'tc-gap',
+        args: { taskId },
+        sync: { epoch: syncMeta.epoch, afterSyncId: firstFrame.syncId },
+      });
+      const catchUpResponse = await client.next(
+        (message) =>
+          message.type === 'llm.taskContent.sync.response' &&
+          payloadOf(message).requestId === 'tc-gap',
+      );
+      const catchUpPayload = payloadOf(catchUpResponse);
+      expect(catchUpPayload.error).toBeNull();
+      expect(catchUpPayload.snapshot).toMatchObject({
+        text: 'Hello!?',
+        reasoning: '',
+        status: 'running',
+      });
+      const caughtUpSnapshot = catchUpPayload.snapshot as TaskContentSnapshot;
+      expect(caughtUpSnapshot.seq).toBeGreaterThan(secondFrame.event.seq);
+
+      // A new subscription starts from the accumulated snapshot and releases on success.
+      client.send({
+        type: 'llm.taskContent.sync.request',
+        requestId: 'tc-sub-2',
+        args: { taskId },
+        subscribe: {},
+      });
+      const secondResponse = await client.next(
+        (message) =>
+          message.type === 'llm.taskContent.sync.response' &&
+          payloadOf(message).requestId === 'tc-sub-2',
+      );
+      const secondPayload = payloadOf(secondResponse);
+      expect(secondPayload.error).toBeNull();
+      expect(secondPayload.snapshot).toMatchObject({
+        seq: caughtUpSnapshot.seq,
+        text: 'Hello!?',
+      });
+      expect(runtime.delivery.owners()).toHaveLength(1);
+
+      controller.finish();
+      await waitFor(() => runtime.llm.taskStore.get(taskId)?.status === 'succeeded');
+      expect(runtime.llm.taskStore.get(taskId)?.result?.text).toBe('Hello!?');
+      await waitFor(() => runtime.delivery.owners().length === 0);
+      expect(runtime.llm.taskContent.hasActiveEntry(taskId)).toBe(false);
+      const lateSnapshot = await runtime.llm.taskContent.read({ taskId });
+      expect(lateSnapshot).toMatchObject({
+        mode: 'snapshot',
+        snapshot: { status: 'succeeded', text: '', seq: 0 },
+      });
+    } finally {
+      await provider.close();
+    }
+  });
+
+  test('refuses non-owner task content observation and cleans up on disconnect', async () => {
+    const provider = await startStreamingProviderServer();
+    try {
+      const { runtime, url } = await startRuntime({
+        connectionIdentity: (connection) =>
+          connection.clientId === 'intruder'
+            ? { callerId: 'intruder', admin: false }
+            : { callerId: 'local', admin: false },
+      });
+      const owner = await connectClient(url);
+      await authenticate(owner, TEST_TOKEN, 'owner-client');
+      await configureLogTestProvider(owner, 'cfg-priv', provider.baseUrl);
+      await sendLlmSettings(owner, 'grant-priv', 'setGrant', {
+        target: 'caller',
+        callerId: 'local',
+        grants: ['llm.generate'],
+      });
+      const submitted = await sendLlmSettings(owner, 'submit-priv', 'submitTask', {
+        idempotencyKey: 'priv-1',
+        purpose: 'chat',
+        messages: [{ role: 'user', content: 'private' }],
+        budget: { maxWallMs: 60_000 },
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+        route: { configId: 'cfg-priv', model: 'log-model' },
+      });
+      expect(submitted.error).toBeNull();
+      const taskId = (submitted.result as { taskId: string }).taskId;
+      const controller = await provider.nextRequest();
+      controller.send({ content: 'private-content' });
+      await waitFor(() => runtime.llm.taskContent.snapshot(taskId)?.text === 'private-content');
+
+      owner.send({
+        type: 'llm.taskContent.sync.request',
+        requestId: 'owner-read',
+        args: { taskId },
+      });
+      const ownerRead = await owner.next(
+        (message) =>
+          message.type === 'llm.taskContent.sync.response' &&
+          payloadOf(message).requestId === 'owner-read',
+      );
+      expect(payloadOf(ownerRead).error).toBeNull();
+      expect(payloadOf(ownerRead).snapshot).toMatchObject({ text: 'private-content' });
+
+      const intruder = await connectClient(url);
+      await authenticate(intruder, TEST_TOKEN, 'intruder');
+      intruder.send({
+        type: 'llm.taskContent.sync.request',
+        requestId: 'intruder-read',
+        args: { taskId },
+      });
+      const intruderRead = await intruder.next(
+        (message) =>
+          message.type === 'llm.taskContent.sync.response' &&
+          payloadOf(message).requestId === 'intruder-read',
+      );
+      const intruderReadPayload = payloadOf(intruderRead);
+      expect(intruderReadPayload.error).toMatchObject({ code: 'not_found' });
+      expect(intruderReadPayload.snapshot).toBeUndefined();
+      expect(JSON.stringify(intruderReadPayload)).not.toContain('private-content');
+
+      intruder.send({
+        type: 'llm.taskContent.sync.request',
+        requestId: 'intruder-sub',
+        args: { taskId },
+        subscribe: {},
+      });
+      const intruderSub = await intruder.next(
+        (message) =>
+          message.type === 'llm.taskContent.sync.response' &&
+          payloadOf(message).requestId === 'intruder-sub',
+      );
+      expect(payloadOf(intruderSub).error).toMatchObject({ code: 'not_found' });
+      expect(payloadOf(intruderSub).subscriptionId).toBeUndefined();
+      expect(runtime.delivery.owners()).toHaveLength(0);
+
+      owner.send({
+        type: 'llm.taskContent.sync.request',
+        requestId: 'owner-sub',
+        args: { taskId },
+        subscribe: {},
+      });
+      await owner.next(
+        (message) =>
+          message.type === 'llm.taskContent.sync.response' &&
+          payloadOf(message).requestId === 'owner-sub',
+      );
+      expect(runtime.delivery.owners()).toHaveLength(1);
+      owner.ws.close();
+      await owner.waitClosed();
+      await waitFor(() => runtime.delivery.owners().length === 0);
+      expect(runtime.llm.taskContent.subscriberCount(taskId)).toBe(0);
+      controller.finish();
+      await waitFor(() => runtime.llm.taskStore.get(taskId)?.status === 'succeeded');
+    } finally {
+      await provider.close();
+    }
+  });
+
+  test('releases task content observers on cancellation and serves concurrent tasks independently', async () => {
+    const provider = await startStreamingProviderServer();
+    try {
+      const { runtime, url } = await startRuntime();
+      const client = await connectClient(url);
+      await authenticate(client);
+      await configureLogTestProvider(client, 'cfg-concurrent', provider.baseUrl);
+      await sendLlmSettings(client, 'grant-concurrent', 'setGrant', {
+        target: 'caller',
+        callerId: 'local',
+        grants: ['llm.generate'],
+      });
+      const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+      const submit = async (requestId: string, key: string) => {
+        const response = await sendLlmSettings(client, requestId, 'submitTask', {
+          idempotencyKey: key,
+          purpose: 'chat',
+          messages: [{ role: 'user', content: key }],
+          budget: { maxWallMs: 60_000 },
+          deadlineAt,
+          route: { configId: 'cfg-concurrent', model: 'log-model' },
+        });
+        expect(response.error).toBeNull();
+        return (response.result as { taskId: string }).taskId;
+      };
+      const firstTask = await submit('submit-c1', 'concurrent-1');
+      const firstController = await provider.nextRequest();
+      const secondTask = await submit('submit-c2', 'concurrent-2');
+      const secondController = await provider.nextRequest();
+
+      const subscribe = async (requestId: string, taskId: string) => {
+        client.send({
+          type: 'llm.taskContent.sync.request',
+          requestId,
+          args: { taskId },
+          subscribe: {},
+        });
+        const response = await client.next(
+          (message) =>
+            message.type === 'llm.taskContent.sync.response' &&
+            payloadOf(message).requestId === requestId,
+        );
+        return payloadOf(response).subscriptionId as string;
+      };
+      const firstSub = await subscribe('sub-c1', firstTask);
+      const secondSub = await subscribe('sub-c2', secondTask);
+      firstController.send({ content: 'first-reply' });
+      secondController.send({ content: 'second-reply' });
+      const updateFor = async (subscriptionId: string) =>
+        payloadOf(
+          await client.next(
+            (message) =>
+              message.type === 'llm.taskContent.update' &&
+              payloadOf(message).subscriptionId === subscriptionId,
+          ),
+        ).event as TaskContentDelta;
+      expect(await updateFor(firstSub)).toMatchObject({ delta: 'first-reply' });
+      expect(await updateFor(secondSub)).toMatchObject({ delta: 'second-reply' });
+
+      await sendLlmSettings(client, 'cancel-c2', 'cancelTask', { taskId: secondTask });
+      await waitFor(() => runtime.llm.taskStore.get(secondTask)?.status === 'cancelled');
+      await waitFor(() => runtime.delivery.owners().length === 1);
+      expect(runtime.llm.taskContent.hasActiveEntry(secondTask)).toBe(false);
+
+      firstController.finish();
+      await waitFor(() => runtime.llm.taskStore.get(firstTask)?.status === 'succeeded');
+      await waitFor(() => runtime.delivery.owners().length === 0);
+      expect(runtime.llm.taskStore.get(firstTask)?.result?.text).toBe('first-reply');
+      expect(runtime.llm.taskContent.hasActiveEntry(firstTask)).toBe(false);
+      // Cancelled provider output after terminal status is ignored.
+      secondController.finish();
+      await delay(20);
+      expect(runtime.llm.taskContent.hasActiveEntry(secondTask)).toBe(false);
+    } finally {
+      await provider.close();
+    }
+  });
+
   test('streams llm recovery snapshot and live degradation and recovery after storage restore', async () => {
     const { runtime, url } = await startRuntime({
       storageRecovery: { initialDelayMs: 10, maxDelayMs: 40, multiplier: 2 },
@@ -2113,6 +2444,91 @@ describe('runtime routing and lifecycle', () => {
   });
 });
 
+interface StreamingProviderController {
+  send(delta: { content?: string; reasoning?: string }): void;
+  finish(): void;
+}
+
+async function startStreamingProviderServer(): Promise<{
+  baseUrl: string;
+  nextRequest: () => Promise<StreamingProviderController>;
+  close: () => Promise<void>;
+}> {
+  const pendingControllers: StreamingProviderController[] = [];
+  const waiters: Array<(controller: StreamingProviderController) => void> = [];
+  const server = createServer((request, response) => {
+    if (request.method === 'GET' && request.url?.endsWith('/models')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ data: [{ id: 'log-model', name: 'Log Model' }] }));
+      return;
+    }
+    if (request.method === 'POST' && request.url?.endsWith('/chat/completions')) {
+      request.resume();
+      request.once('end', () => {
+        response.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        response.flushHeaders();
+        let finished = false;
+        const controller: StreamingProviderController = {
+          send(delta) {
+            if (finished || response.destroyed || response.writableEnded) return;
+            const wireDelta: Record<string, string> = {};
+            if (delta.content !== undefined) wireDelta.content = delta.content;
+            if (delta.reasoning !== undefined) wireDelta.reasoning_content = delta.reasoning;
+            response.write(`data: ${JSON.stringify({ choices: [{ delta: wireDelta }] })}\n\n`);
+          },
+          finish() {
+            if (finished) return;
+            finished = true;
+            if (!response.destroyed && !response.writableEnded) {
+              response.write(
+                `data: ${JSON.stringify({
+                  choices: [{ delta: {}, finish_reason: 'stop' }],
+                  usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+                })}\n\n`,
+              );
+              response.write('data: [DONE]\n\n');
+              response.end();
+            }
+          },
+        };
+        const waiter = waiters.shift();
+        if (waiter) waiter(controller);
+        else pendingControllers.push(controller);
+      });
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  const listening = deferred<void>();
+  server.once('error', (error) => listening.reject(error));
+  server.listen(0, '127.0.0.1', () => listening.resolve(undefined));
+  await listening.promise;
+  const address = server.address();
+  if (typeof address !== 'object' || address === null) {
+    throw new Error('Streaming test provider server did not bind a port');
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    nextRequest: () => {
+      const existing = pendingControllers.shift();
+      if (existing) return Promise.resolve(existing);
+      return new Promise<StreamingProviderController>((resolve) => {
+        waiters.push(resolve);
+      });
+    },
+    close: () => {
+      const closed = deferred<void>();
+      server.close((error) => (error ? closed.reject(error) : closed.resolve(undefined)));
+      return closed.promise;
+    },
+  };
+}
+
 async function startLogTestProviderServer(responseText: string): Promise<{
   baseUrl: string;
   close: () => Promise<void>;
@@ -2232,6 +2648,7 @@ async function configureLogTestProvider(
   client: TestClient,
   configId: string,
   baseUrl: string,
+  extraSettings: Record<string, string | number | boolean> = {},
 ): Promise<void> {
   const sendSettings = async (requestId: string, action: string, args: unknown) => {
     expect((await sendLlmSettings(client, requestId, action, args)).error).toBeNull();
@@ -2242,7 +2659,7 @@ async function configureLogTestProvider(
       type: 'openai-compatible',
       label: 'Log Test Provider',
       enabled: true,
-      settings: { baseUrl, model: 'log-model' },
+      settings: { baseUrl, model: 'log-model', ...extraSettings },
       tools: { enabled: false, disabledTools: [] },
     },
   });

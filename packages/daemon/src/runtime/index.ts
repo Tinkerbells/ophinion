@@ -56,7 +56,11 @@ export {
   type RuntimeDispatcherOptions,
   type RuntimeErrorReporter,
 } from './routes.js';
-export { RuntimeConnection, type RuntimeConnectionPort } from './connection.js';
+export {
+  RuntimeConnection,
+  type RuntimeConnectionIdentity,
+  type RuntimeConnectionPort,
+} from './connection.js';
 export {
   RuntimeTokenError,
   createRuntimeTokenAuthenticator,

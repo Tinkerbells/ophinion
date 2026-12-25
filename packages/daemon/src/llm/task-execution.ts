@@ -3,6 +3,7 @@
 // gateway facade; modules report attempt outcomes through this owner.
 
 import {
+  LLM_SECRET_VALUE_MAX_LENGTH,
   LLM_TASK_RESULT_MAX_LENGTH,
   type CatalogModel,
   type JsonValue,
@@ -10,6 +11,7 @@ import {
   type LlmErrorEnvelope,
   type ModelPricing,
   type TaskRecord,
+  type TaskResult,
   type TaskUsage,
   type ToolCallSummary,
   type TaskContentKind,
@@ -26,8 +28,17 @@ import type { PermissionDecision } from './permissions.js';
 import type { CanonicalMessage } from './providers/types.js';
 import type { TaskQueueScheduler } from './task-queue.js';
 import type { TaskToolkit } from './tools.js';
+import {
+  appendBoundedTaskContent,
+  DEFAULT_TASK_CONTENT_MAX_ACCUMULATED_BYTES,
+  TASK_CONTENT_MAX_CHARS,
+} from './task-content-bounds.js';
 import { estimateMessagesTokens, TaskBudgetTracker, type ProviderUsageReport } from './usage.js';
 import type { WorkspaceHandle } from './workspace.js';
+
+const CONTENT_ACCUMULATION_MAX_CHARS = TASK_CONTENT_MAX_CHARS + LLM_SECRET_VALUE_MAX_LENGTH;
+const CONTENT_ACCUMULATION_MAX_BYTES =
+  DEFAULT_TASK_CONTENT_MAX_ACCUMULATED_BYTES + LLM_SECRET_VALUE_MAX_LENGTH * 4;
 
 export interface GatewayActiveState {
   readonly taskId: string;
@@ -229,6 +240,9 @@ export class TaskExecution implements GatewayActiveState {
   private abortCleanup: (() => void) | null = null;
   private providerCallSequence = 0;
   private contentSegment = 0;
+  private contentSegmentText = '';
+  private contentSegmentBytes = 0;
+  private contentSegmentEmittedText = false;
 
   constructor(options: TaskExecutionOptions) {
     this.record = options.record;
@@ -436,6 +450,9 @@ export class TaskExecution implements GatewayActiveState {
     if (afterAdmissionDeadline) throw gatewayErrorFromEnvelope(afterAdmissionDeadline);
     this.providerCallSequence += 1;
     this.contentSegment = this.providerCallSequence;
+    this.contentSegmentText = '';
+    this.contentSegmentBytes = 0;
+    this.contentSegmentEmittedText = false;
     this.emitContentEvent({
       type: 'segment_start',
       taskId: this.taskId,
@@ -450,14 +467,49 @@ export class TaskExecution implements GatewayActiveState {
     if (delta.length === 0 || this.contentSegment === 0 || this.signal.aborted) return;
     const redacted = this.redact(delta);
     if (redacted.length === 0) return;
+    if (kind === 'text') {
+      const appended = appendBoundedTaskContent(
+        this.contentSegmentText,
+        this.contentSegmentBytes,
+        redacted,
+        {
+          maxChars: CONTENT_ACCUMULATION_MAX_CHARS,
+          maxBytes: CONTENT_ACCUMULATION_MAX_BYTES,
+        },
+      );
+      this.contentSegmentText = appended.text;
+      this.contentSegmentBytes = appended.bytes;
+      this.contentSegmentEmittedText = true;
+    }
+    const eventDelta =
+      redacted.length > TASK_CONTENT_MAX_CHARS
+        ? redacted.slice(0, TASK_CONTENT_MAX_CHARS)
+        : redacted;
     this.emitContentEvent({
       type: 'delta',
       taskId: this.taskId,
       attempt: this.record.attempts,
       segment: this.contentSegment,
       kind,
-      delta: redacted,
+      delta: eventDelta,
     });
+  }
+
+  /**
+   * Reconciles a successful terminal result with the final segment's streamed assistant text.
+   * Redaction runs over the combined segment text so split secrets cannot reach the result;
+   * providers without streamed text keep their final-only result and reasoning is never included.
+   */
+  reconcileResult(result: TaskResult): TaskResult {
+    if (!this.contentSegmentEmittedText) return result;
+    const redacted = this.redact(this.contentSegmentText);
+    const candidate = finalResultText(redacted, result.structured);
+    const text = appendBoundedTaskContent('', 0, candidate, {
+      maxChars: TASK_CONTENT_MAX_CHARS,
+      maxBytes: DEFAULT_TASK_CONTENT_MAX_ACCUMULATED_BYTES,
+    }).text;
+    if (text === result.text) return result;
+    return { ...result, text };
   }
 
   private emitContentEvent(event: TaskContentEvent): void {

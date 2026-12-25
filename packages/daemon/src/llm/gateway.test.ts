@@ -8,6 +8,7 @@ import type {
   ProviderCapabilities,
   ProviderConfig,
   RoutingConfig,
+  TaskContentDelta,
   TaskRecord,
   TaskSubmitRequest,
   TaskUsage,
@@ -21,6 +22,7 @@ import { ProviderRegistry } from './registry.js';
 import { nodeTaskStoreFs, TaskStore, type TaskStoreFs } from './task-store.js';
 import { ToolRegistry, type ToolRegistration } from './tools.js';
 import { createLlmSyncProjections } from './sync-projection.js';
+import { SecretStore } from './secrets.js';
 import { SyncSequencer } from '../sync/index.js';
 import { WorkspaceManager } from './workspace.js';
 import { providerError } from './providers/types.js';
@@ -2199,6 +2201,349 @@ describe('LlmGateway harness streaming observation', () => {
       const record = await env.gateway.getTask('caller', submitted.taskId);
       expect(record.result?.text).toBe('final-only');
       expect(contentDeltas(seen)).toEqual([]);
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+describe('LlmGateway task content reconciliation and privacy', () => {
+  test('reconciles a streaming success to final segment text and keeps reasoning out of records', async () => {
+    let onEvent: GenerateOptions['onEvent'];
+    const gate = new Deferred<ProviderResponse>();
+    const provider = makeClient(async (_request, _attempt, options) => {
+      onEvent = options?.onEvent;
+      return gate.promise;
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true, reasoningStream: true },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => onEvent !== undefined, 'provider stream observer');
+      const frames: TaskContentDelta[] = [];
+      let ended = 0;
+      env.gateway.taskContent.subscribe(
+        { taskId: submitted.taskId },
+        (frame) => frames.push(frame.event),
+        () => {
+          ended += 1;
+        },
+      );
+      expect(env.gateway.taskContent.hasActiveEntry(submitted.taskId)).toBe(true);
+
+      onEvent?.({ type: 'output_delta', text: 'live ' });
+      onEvent?.({ type: 'reasoning_delta', text: 'hidden-reasoning' });
+      onEvent?.({ type: 'output_delta', text: 'text' });
+      expect(env.scheduler.runMin()).toBe(60);
+      expect(frames.map((delta) => [delta.kind, delta.delta, delta.seq])).toEqual([
+        ['text', 'live ', 1],
+        ['reasoning', 'hidden-reasoning', 2],
+        ['text', 'text', 3],
+      ]);
+
+      gate.resolve(response('different-provider-text'));
+      await waitFor(
+        () => env.taskStore.get(submitted.taskId)?.status === 'succeeded',
+        'task completion',
+      );
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('live text');
+      expect(record.result?.text).not.toContain('hidden-reasoning');
+      expect(JSON.stringify(record)).not.toContain('hidden-reasoning');
+      expect(ended).toBe(1);
+      expect(env.gateway.taskContent.hasActiveEntry(submitted.taskId)).toBe(false);
+      expect(env.gateway.taskContent.activeEntryCount).toBe(0);
+
+      const events = env.gateway.taskEvents(submitted.taskId, 'caller').events;
+      const eventText = JSON.stringify(events);
+      expect(eventText).not.toContain('live text');
+      expect(eventText).not.toContain('hidden-reasoning');
+      expect(eventText).not.toContain('different-provider-text');
+      const logText = JSON.stringify(env.logs);
+      expect(logText).not.toContain('live text');
+      expect(logText).not.toContain('hidden-reasoning');
+      expect(logText).not.toContain('different-provider-text');
+
+      const lateFrames = frames.length;
+      env.gateway.taskContent.apply({
+        type: 'delta',
+        taskId: submitted.taskId,
+        attempt: 1,
+        segment: 1,
+        kind: 'text',
+        delta: 'late',
+      });
+      expect(frames).toHaveLength(lateFrames);
+      const snapshot = await env.gateway.taskContent.read({ taskId: submitted.taskId });
+      expect(snapshot).toMatchObject({
+        mode: 'snapshot',
+        snapshot: { status: 'succeeded', text: '', seq: 0 },
+      });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('redacts secrets split across leading and trailing flush boundaries in live content and result', async () => {
+    const secret = 'supersecret-token';
+    const first = secret.slice(0, 5);
+    const rest = secret.slice(5);
+    let onEvent: GenerateOptions['onEvent'];
+    const gate = new Deferred<ProviderResponse>();
+    const provider = makeClient(async (_request, _attempt, options) => {
+      onEvent = options?.onEvent;
+      return gate.promise;
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true, reasoningStream: true },
+      gatewayExtras: { redactionSecrets: [secret] },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => onEvent !== undefined, 'provider stream observer');
+      const frames: TaskContentDelta[] = [];
+      env.gateway.taskContent.subscribe({ taskId: submitted.taskId }, (frame) =>
+        frames.push(frame.event),
+      );
+
+      onEvent?.({ type: 'output_delta', text: `lead ${first}` });
+      expect(frames.map((frame) => [frame.kind, frame.delta])).toEqual([['text', 'lead ']]);
+      const leadingSnapshot = env.gateway.taskContent.snapshot(submitted.taskId);
+      expect(leadingSnapshot?.text).toBe('lead ');
+      expect(JSON.stringify(leadingSnapshot)).not.toContain(first);
+
+      onEvent?.({ type: 'output_delta', text: `${rest} tail` });
+      expect(env.scheduler.runMin()).toBe(60);
+      expect(frames.map((frame) => [frame.kind, frame.delta])).toEqual([
+        ['text', 'lead '],
+        ['text', '[redacted] tail'],
+      ]);
+
+      onEvent?.({ type: 'reasoning_delta', text: `think ${first}` });
+      expect(env.scheduler.runMin()).toBe(60);
+      env.clock.now += 60;
+      onEvent?.({ type: 'reasoning_delta', text: `${rest}!` });
+      const snapshot = env.gateway.taskContent.snapshot(submitted.taskId);
+      expect(snapshot).toMatchObject({
+        text: 'lead [redacted] tail',
+        reasoning: 'think [redacted]!',
+      });
+      for (const output of [JSON.stringify(frames), JSON.stringify(snapshot)]) {
+        expect(output).not.toContain(secret);
+        expect(output).not.toContain(first);
+        expect(output).not.toContain(rest);
+      }
+
+      gate.resolve(response('provider-final'));
+      await waitFor(
+        () => env.taskStore.get(submitted.taskId)?.status === 'succeeded',
+        'task completion',
+      );
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('lead [redacted] tail');
+      expect(record.result?.text).not.toContain('think');
+      const persisted = JSON.stringify(record);
+      const logs = JSON.stringify(env.logs);
+      const events = JSON.stringify(env.gateway.taskEvents(submitted.taskId, 'caller').events);
+      for (const output of [persisted, logs, events]) {
+        expect(output).not.toContain(secret);
+        expect(output).not.toContain(first);
+        expect(output).not.toContain(rest);
+      }
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('redacts secret-store values split across flush boundaries in live content', async () => {
+    const secret = 'store-supersecret';
+    const first = secret.slice(0, 5);
+    const rest = secret.slice(5);
+    const secretDir = await mkdtemp(join(tmpdir(), 'ophinion-content-secrets-'));
+    const store = new SecretStore({ dataDir: secretDir });
+    await store.set('token', secret);
+    let onEvent: GenerateOptions['onEvent'];
+    const gate = new Deferred<ProviderResponse>();
+    const provider = makeClient(async (_request, _attempt, options) => {
+      onEvent = options?.onEvent;
+      return gate.promise;
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true },
+      gatewayExtras: { secrets: store },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => onEvent !== undefined, 'provider stream observer');
+      const frames: TaskContentDelta[] = [];
+      env.gateway.taskContent.subscribe({ taskId: submitted.taskId }, (frame) =>
+        frames.push(frame.event),
+      );
+      onEvent?.({ type: 'output_delta', text: `pre ${first}` });
+      env.clock.now += 60;
+      onEvent?.({ type: 'output_delta', text: `${rest} end` });
+      expect(frames.map((frame) => frame.delta)).toEqual(['pre ', '[REDACTED] end']);
+      gate.resolve(response('ignored-provider-text'));
+      await waitFor(
+        () => env.taskStore.get(submitted.taskId)?.status === 'succeeded',
+        'task completion',
+      );
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('pre [REDACTED] end');
+      for (const output of [
+        JSON.stringify(frames),
+        JSON.stringify(record),
+        JSON.stringify(env.logs),
+      ]) {
+        expect(output).not.toContain(secret);
+        expect(output).not.toContain(first);
+        expect(output).not.toContain(rest);
+      }
+    } finally {
+      await env.cleanup();
+      await rm(secretDir, { recursive: true, force: true });
+    }
+  });
+
+  test('reconciles truncated streaming content with the snapshot prefix and protocol limit', async () => {
+    let onEvent: GenerateOptions['onEvent'];
+    const gate = new Deferred<ProviderResponse>();
+    const provider = makeClient(async (_request, _attempt, options) => {
+      onEvent = options?.onEvent;
+      return gate.promise;
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      capabilities: { ...CAPS, streaming: true },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => onEvent !== undefined, 'provider stream observer');
+      const frames: TaskContentDelta[] = [];
+      env.gateway.taskContent.subscribe({ taskId: submitted.taskId }, (frame) =>
+        frames.push(frame.event),
+      );
+      const first = 'a'.repeat(600_000);
+      const second = 'b'.repeat(600_000);
+      onEvent?.({ type: 'output_delta', text: first });
+      onEvent?.({ type: 'output_delta', text: second });
+      const snapshot = env.gateway.taskContent.snapshot(submitted.taskId);
+      expect(snapshot).toMatchObject({ truncated: true });
+      expect(snapshot?.text).toHaveLength(1_000_000);
+      expect(snapshot?.text).toBe(`${first}${'b'.repeat(400_000)}`);
+      expect(frames.every((frame) => frame.delta.length <= 1_000_000)).toBe(true);
+
+      gate.resolve(response('ignored-provider-text'));
+      await waitFor(
+        () => env.taskStore.get(submitted.taskId)?.status === 'succeeded',
+        'task completion',
+      );
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe(snapshot?.text);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('releases content state and observers on cancellation and shutdown', async () => {
+    const gates: Deferred<ProviderResponse>[] = [];
+    const env = await setupEnvironment({
+      client: {
+        generate(_request, options) {
+          const gate = new Deferred<ProviderResponse>();
+          gates.push(gate);
+          options?.signal?.addEventListener(
+            'abort',
+            () => gate.reject(providerError('llm_cancelled', 'aborted', { retryable: false })),
+            { once: true },
+          );
+          return gate.promise;
+        },
+      },
+      capabilities: { ...CAPS, streaming: true },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => gates.length === 1, 'provider call');
+      let ended = 0;
+      const frames: TaskContentDelta[] = [];
+      env.gateway.taskContent.subscribe(
+        { taskId: submitted.taskId },
+        (frame) => frames.push(frame.event),
+        () => {
+          ended += 1;
+        },
+      );
+      env.gateway.taskContent.apply({
+        type: 'segment_start',
+        taskId: submitted.taskId,
+        attempt: 1,
+        segment: 1,
+      });
+      env.gateway.taskContent.apply({
+        type: 'delta',
+        taskId: submitted.taskId,
+        attempt: 1,
+        segment: 1,
+        kind: 'text',
+        delta: 'partial',
+      });
+      expect(frames).toHaveLength(1);
+      await env.gateway.cancelTask('caller', submitted.taskId);
+      await waitFor(
+        () => env.taskStore.get(submitted.taskId)?.status === 'cancelled',
+        'task cancellation',
+      );
+      expect(ended).toBe(1);
+      expect(env.gateway.taskContent.hasActiveEntry(submitted.taskId)).toBe(false);
+      env.gateway.taskContent.apply({
+        type: 'delta',
+        taskId: submitted.taskId,
+        attempt: 1,
+        segment: 1,
+        kind: 'text',
+        delta: 'after-cancel',
+      });
+      expect(frames).toHaveLength(1);
+
+      const second = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => gates.length === 2, 'second provider call');
+      let shutdownEnded = 0;
+      env.gateway.taskContent.subscribe(
+        { taskId: second.taskId },
+        () => undefined,
+        () => {
+          shutdownEnded += 1;
+        },
+      );
+      await env.gateway.shutdown();
+      expect(shutdownEnded).toBe(1);
+      expect(env.gateway.taskContent.activeEntryCount).toBe(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('keeps non-streaming tasks final-only with an empty live snapshot', async () => {
+    const provider = makeClient(async () => response('plain'));
+    const env = await setupEnvironment({ client: provider.client });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(
+        () => env.taskStore.get(submitted.taskId)?.status === 'succeeded',
+        'task completion',
+      );
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('plain');
+      const snapshot = await env.gateway.taskContent.read({ taskId: submitted.taskId });
+      expect(snapshot).toMatchObject({
+        mode: 'snapshot',
+        snapshot: { status: 'succeeded', text: '', reasoning: '', seq: 0 },
+      });
     } finally {
       await env.cleanup();
     }

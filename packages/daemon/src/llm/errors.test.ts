@@ -4,6 +4,7 @@ import {
   createRedactor,
   createSafeLogger,
   redactSecrets,
+  redactSecretsWithMarker,
   toGatewayErrorEnvelope,
 } from './errors.js';
 import { TaskEventBuffer } from './events.js';
@@ -31,6 +32,32 @@ describe('gateway error helpers', () => {
     expect(createRedactor([secret]).value({ nested: [secret] })).toEqual({
       nested: ['[redacted]'],
     });
+  });
+
+  test('redaction preserves replacement markers across repeated passes', () => {
+    expect(redactSecrets(`a${'secret'}b`, ['secret'])).toBe('a[redacted]b');
+    const once = redactSecrets('redact', ['redact']);
+    expect(once).toBe('[redacted]');
+    expect(redactSecrets(once, ['redact'])).toBe('[redacted]');
+    expect(redactSecrets('keep [redacted] and [REDACTED] ok', ['secret'])).toBe(
+      'keep [redacted] and [REDACTED] ok',
+    );
+    expect(redactSecrets('literal [redacted] token', ['token'])).toBe(
+      'literal [redacted] [redacted]',
+    );
+  });
+
+  test('redaction preserves markers whose text overlaps a secret across repeated passes', () => {
+    expect(redactSecrets('keep [redacted] and [REDACTED]', ['redacted', 'REDACTED'])).toBe(
+      'keep [redacted] and [REDACTED]',
+    );
+    const once = redactSecretsWithMarker(
+      'REDACTED and redacted',
+      ['REDACTED', 'redacted'],
+      '[REDACTED]',
+    );
+    expect(once).toBe('[REDACTED] and [REDACTED]');
+    expect(redactSecretsWithMarker(once, ['REDACTED', 'redacted'], '[REDACTED]')).toBe(once);
   });
 
   test('structured logger reports sink failures instead of swallowing', () => {

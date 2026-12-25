@@ -18,6 +18,7 @@ import {
   PermissionEngine,
   ProviderSnapshotCache,
   SecretStore,
+  TaskContentService,
   TaskStore,
   ToolRegistry,
   PluginToolRegistrar,
@@ -32,6 +33,7 @@ import {
   type StorageRecoveryOptions,
   type StructuredLogSink,
 } from '../llm/index.js';
+import type { RuntimeConnectionIdentity, RuntimeConnectionPort } from './connection.js';
 import { createBoundedFileLogSink, createRedactingLogSink } from './logging.js';
 import {
   createInMemorySyncDelivery,
@@ -105,6 +107,8 @@ export interface DaemonRuntimeOptions {
   storageRecovery?: StorageRecoveryOptions;
   /** Overrides the bounded local log sink; defaults to `<dataDir>/runtime/daemon.log`. */
   logSink?: StructuredLogSink;
+  /** Derives resource authorization identity from the authenticated connection. */
+  connectionIdentity?: (connection: RuntimeConnectionPort) => RuntimeConnectionIdentity;
 }
 
 export interface DaemonLlmServices {
@@ -121,6 +125,7 @@ export interface DaemonLlmServices {
   readonly mcp: McpManager;
   readonly webTools: BuiltinWebTools;
   readonly gateway: LlmGateway;
+  readonly taskContent: TaskContentService;
   readonly projections: LlmSyncProjections;
   readonly settingsRouter: LlmSettingsRouter;
   getRoutingConfig(): RoutingConfig | undefined;
@@ -532,6 +537,16 @@ async function createDaemonRuntimeInstance(
     routingConfig = (await configStore.getRouting()) ?? undefined;
   };
 
+  const gatewayRef: { current: LlmGateway | undefined } = { current: undefined };
+  const taskContent = new TaskContentService({
+    sequencer,
+    resolveTask: (taskId) => {
+      const record = gatewayRef.current?.queue.getTask(taskId) ?? taskStore.get(taskId);
+      if (!record) return undefined;
+      return { callerId: record.callerId, status: record.status, attempts: record.attempts };
+    },
+    onError: (error, taskId) => report(error, contextWithTask('task-content', taskId)),
+  });
   const gateway = new LlmGateway({
     clock: now,
     providers: providerRegistry,
@@ -545,12 +560,14 @@ async function createDaemonRuntimeInstance(
     mcp,
     secrets,
     projections,
+    taskContent,
     logSink,
     ...(options.storageRecovery !== undefined ? { storageRecovery: options.storageRecovery } : {}),
     getWebConfig: () => webTools.getConfigSnapshot(),
     onError: (error, context) =>
       report(error, contextWithTask(`gateway:${context.operation}`, context.taskId)),
   });
+  gatewayRef.current = gateway;
 
   const settingsRouter = createLlmSettingsRouter({
     configStore,
@@ -600,6 +617,9 @@ async function createDaemonRuntimeInstance(
       ? { transactionLimits: options.transactionLimits }
       : {}),
     now,
+    ...(options.connectionIdentity !== undefined
+      ? { resolveConnectionIdentity: options.connectionIdentity }
+      : {}),
     onError: report,
   });
   dispatcher.registerResource({
@@ -625,6 +645,12 @@ async function createDaemonRuntimeInstance(
   dispatcher.registerResource({
     resource: llmSyncResources.recovery,
     backend: projections.recovery.backend,
+  });
+  dispatcher.registerResource({
+    resource: llmSyncResources.taskContent,
+    backend: taskContent,
+    authorize: (args, identity) => taskContent.authorize(args.taskId, identity),
+    allow: (args, identity) => taskContent.allow(args.taskId, identity),
   });
 
   learning.register({
@@ -678,6 +704,7 @@ async function createDaemonRuntimeInstance(
     mcp,
     webTools,
     gateway,
+    taskContent,
     projections,
     settingsRouter,
     getRoutingConfig: () => routingConfig,

@@ -31,6 +31,7 @@ Adapted locations:
 - `apps/desktop/electron-builder.yml` (packaging structure reduced to the Ophinion desktop host adapted from `packages/desktop/electron-builder.yml`)
 - `packages/protocol/src/sync/` (descriptors, schemas and tests adapted from `packages/protocol/src/sync/`)
 - `packages/daemon/src/sync/` (versioned collection, memory collection, sync handler and tests adapted from `packages/server/src/server/sync/`)
+- `packages/daemon/src/llm/task-content.ts` (leading-plus-trailing task content coalescer and flush/release lifecycle adapted from `packages/server/src/server/agent/agent-stream-coalescer.ts`)
 - `packages/client/src/sync/` (registry, reducers, persistence, optimistic overlays and tests adapted from `packages/client/src/sync/`)
 - `packages/client/src/sync/persistent-persistence.ts` (versioned bounded index, oldest-first byte eviction, serialized writes and corrupt-record recovery adapted from `packages/app/src/data/provider-snapshot-cache.ts`)
 - `packages/client/src/llm/provider-catalog.ts` (stale/freshness classification and coalesced refresh orchestration adapted from `packages/app/src/hooks/use-providers-snapshot.ts`, `packages/app/src/data/providers-snapshot.ts` and `packages/app/src/data/provider-snapshot-cache.ts`)

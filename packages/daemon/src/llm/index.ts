@@ -21,6 +21,7 @@ export * from './secrets.js';
 export * from './settings.js';
 export * from './structured-output.js';
 export * from './sync-projection.js';
+export * from './task-content.js';
 export * from './task-queue.js';
 export * from './task-store.js';
 export * from './usage-ledger.js';

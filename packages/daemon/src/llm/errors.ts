@@ -75,14 +75,54 @@ const MAX_REDACT_DEPTH = 8;
 const MAX_DIAGNOSTIC_LENGTH = 512;
 const DEFAULT_INTERNAL_MESSAGE = 'The gateway could not complete the task.';
 
+const REDACTION_MARKER_PATTERN = /\[(?:redacted|REDACTED)\]/g;
+
+function unusedMarkerChar(sources: readonly string[]): string {
+  for (let code = 0xe000; code <= 0xf8ff; code += 1) {
+    const char = String.fromCharCode(code);
+    if (sources.every((source) => !source.includes(char))) return char;
+  }
+  for (let code = 0; code <= 0x1f; code += 1) {
+    const char = String.fromCharCode(code);
+    if (sources.every((source) => !source.includes(char))) return char;
+  }
+  return '\u0000';
+}
+
+/**
+ * Replaces every secret value with `marker` while preserving existing replacement markers,
+ * so repeated redaction passes never expand or re-redact an already-redacted marker.
+ */
+export function redactSecretsWithMarker(
+  text: string,
+  secrets: readonly string[],
+  marker: string,
+): string {
+  const values = [...new Set(secrets.filter((secret) => secret.length > 0))].sort(
+    (left, right) => right.length - left.length,
+  );
+  if (text.length === 0 || values.length === 0) return text;
+  const placeholder = unusedMarkerChar([text, marker, ...values]);
+  const redactSegment = (segment: string): string => {
+    let result = segment;
+    for (const secret of values) result = result.split(secret).join(placeholder);
+    return result;
+  };
+  let result = '';
+  let lastIndex = 0;
+  for (const match of text.matchAll(REDACTION_MARKER_PATTERN)) {
+    const index = match.index ?? 0;
+    result += redactSegment(text.slice(lastIndex, index));
+    result += match[0];
+    lastIndex = index + match[0].length;
+  }
+  result += redactSegment(text.slice(lastIndex));
+  return result.split(placeholder).join(marker);
+}
+
 /** Replaces every known secret value in a string. Empty secrets are ignored. */
 export function redactSecrets(text: string, secrets: readonly string[]): string {
-  let result = text;
-  for (const secret of secrets) {
-    if (secret.length === 0) continue;
-    result = result.split(secret).join('[redacted]');
-  }
-  return result;
+  return redactSecretsWithMarker(text, secrets, '[redacted]');
 }
 
 /** Recursively redacts string values for log payloads; bounded depth and arrays. */

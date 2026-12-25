@@ -98,6 +98,8 @@ import type { TaskMcpTokenRegistry } from './token-registry.js';
 import type { LlmSyncProjections } from './sync-projection.js';
 import { ModelToolLoop } from './model-tool-loop.js';
 import { HarnessExecution } from './harness-execution.js';
+import { TaskContentService } from './task-content.js';
+import { SyncSequencer } from '../sync/index.js';
 import {
   gatewayErrorFromEnvelope,
   nowIso,
@@ -162,6 +164,8 @@ export interface LlmGatewayOptions {
   onPermissionResolved?: (resolution: PermissionResolution) => void;
   /** Observes ephemeral task content segment/delta events; never persisted or logged. */
   onTaskContent?: (event: TaskContentEvent) => void;
+  /** Shared ephemeral task content service; defaults to an isolated in-memory instance. */
+  taskContent?: TaskContentService;
   projections?: LlmSyncProjections;
   maxToolCalls?: number;
   toolTimeoutMs?: number;
@@ -238,6 +242,7 @@ export class LlmGateway {
   readonly queue: TaskQueue;
   readonly clock: () => number;
   readonly scheduler: TaskQueueScheduler;
+  readonly taskContent: TaskContentService;
   private readonly options: LlmGatewayOptions;
   private readonly idFactory: () => string;
   private readonly logger: SafeLogger;
@@ -291,6 +296,23 @@ export class LlmGateway {
     this.providers = options.providers;
     this.grants = options.grants;
     this.taskStore = options.taskStore;
+    this.taskContent =
+      options.taskContent ??
+      new TaskContentService({
+        sequencer: new SyncSequencer(),
+        scheduler: this.scheduler,
+        now: () => this.clock(),
+        resolveTask: (taskId) => {
+          const record = this.queue.getTask(taskId) ?? this.taskStore.get(taskId);
+          if (!record) return undefined;
+          return { callerId: record.callerId, status: record.status, attempts: record.attempts };
+        },
+        onError: (error, taskId) => this.report('task-content', error, taskId),
+      });
+    this.taskContent.setRedactor(
+      (text) => this.redact(text),
+      () => this.streamRedactionSecrets(),
+    );
     this.taskStore.setUsageRetentionGuard((taskId) => this.hasPendingUsageSettlement(taskId));
     this.secrets = options.secrets;
     this.idFactory = options.idFactory ?? randomUUID;
@@ -911,6 +933,14 @@ export class LlmGateway {
     return [...this.knownSecrets, ...(this.options.redactionSecrets ?? [])];
   }
 
+  private streamRedactionSecrets(): string[] {
+    const values = new Set<string>(this.secretList());
+    for (const secret of this.secrets?.redactionValuesSync() ?? []) {
+      if (secret.length > 0) values.add(secret);
+    }
+    return [...values];
+  }
+
   private redact(text: string): string {
     let result = redactSecrets(text, this.secretList());
     if (this.secrets) result = this.secrets.redact(result);
@@ -1073,6 +1103,7 @@ export class LlmGateway {
   }
 
   private handleQueueStateChange(record: TaskRecord): void {
+    this.taskContent.updateStatus(record.id, record.status, record.attempts);
     const previous = this.lastStatus.get(record.id);
     if (previous !== record.status) {
       this.lastStatus.set(record.id, record.status);
@@ -2265,6 +2296,20 @@ export class LlmGateway {
     });
   }
 
+  private observeTaskContent(event: TaskContentEvent): void {
+    try {
+      this.taskContent.apply(event);
+    } catch (error) {
+      this.report('task-content', error, event.taskId);
+    }
+    if (!this.options.onTaskContent) return;
+    try {
+      this.options.onTaskContent(event);
+    } catch (error) {
+      this.report('task-content-callback', error, event.taskId);
+    }
+  }
+
   private async attemptWithProvider(
     record: TaskRecord,
     execution: TaskExecution,
@@ -2390,9 +2435,7 @@ export class LlmGateway {
         if (!executionRef) return;
         await this.updateRunContext(context, { usage }, executionRef, 'usage-update');
       },
-      ...(this.options.onTaskContent !== undefined
-        ? { observeContent: this.options.onTaskContent }
-        : {}),
+      observeContent: (event) => this.observeTaskContent(event),
       redact: (text) => this.redact(text),
     });
     executionRef = execution;
@@ -2528,6 +2571,11 @@ export class LlmGateway {
               attemptPolicy,
               activeToolkit,
             );
+            const reconciled = {
+              ...outcome,
+              result: execution.reconcileResult(outcome.result),
+            };
+            outcome.result = reconciled.result;
             this.logger.info('llm.task.attempt', {
               taskId: record.id,
               provider: config.id,
@@ -2817,6 +2865,7 @@ export class LlmGateway {
       }
       this.unsubscribePermissions();
       this.unsubscribeGrants();
+      this.taskContent.shutdown();
       this.eventSubscriptions.close();
       for (const buffer of this.eventBuffers.values()) buffer.close();
       this.lastStatus.clear();

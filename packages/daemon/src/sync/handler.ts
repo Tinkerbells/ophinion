@@ -42,8 +42,11 @@ export interface SyncBackend<
 > {
   /** The state after `cursor`: changes when the cursor is still valid, otherwise a snapshot. */
   read(args: TArgs, cursor?: SyncCursor, page?: TPage): Promise<SyncReadResult<TSnapshot, TDelta>>;
-  /** Publishes every change made after this call. Returns the detach function. */
-  subscribe(args: TArgs, emit: (frame: SyncLiveFrame<TLive>) => void): () => void;
+  /**
+   * Publishes every change made after this call. Returns the detach function. A stream may call
+   * `end` when it reaches a terminal state so the transport releases the subscription.
+   */
+  subscribe(args: TArgs, emit: (frame: SyncLiveFrame<TLive>) => void, end?: () => void): () => void;
 }
 
 export interface HandleSyncRequestOptions<
@@ -197,7 +200,15 @@ export async function handleSyncRequest<
       created,
       () => respond({ error: overflowError() }),
     );
-    detach = backend.subscribe(request.args, relay.receive);
+    let responseSent = false;
+    let subscriptionEnded = false;
+    const endSubscription = (): void => {
+      if (subscriptionEnded) return;
+      subscriptionEnded = true;
+      relay.detach();
+      if (responseSent) void created.release();
+    };
+    detach = backend.subscribe(request.args, relay.receive, endSubscription);
     if (owner.signal.aborted) {
       // Overflow or release could fire while backend.subscribe was still returning its detach.
       const stop = detach;
@@ -219,7 +230,11 @@ export async function handleSyncRequest<
       return;
     }
     respond({ subscriptionId: owner.responseId, ...toPayload(result) });
+    responseSent = true;
     relay.start(result);
+    if (subscriptionEnded) {
+      await owner.release();
+    }
   } catch (error) {
     const aborted = owner?.signal.aborted === true;
     try {

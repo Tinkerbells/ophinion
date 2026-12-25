@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { LLM_SECRET_VALUE_MAX_LENGTH } from '@ophinion/protocol/llm/descriptor';
+import { redactSecretsWithMarker } from './errors.js';
 
 export type ErrorReporter = (error: unknown, context: string) => void;
 
@@ -336,17 +337,19 @@ export class SecretStore {
     return present;
   }
 
+  /**
+   * Snapshot of configured secret values for bounded stream-safe redaction holdback.
+   * Values stay inside the daemon and are never logged or exposed through protocol responses.
+   */
+  redactionValuesSync(): readonly string[] {
+    if (this.disabled || this.secrets.size === 0) return [];
+    return [...this.secrets.values()].filter((value) => value.length > 0);
+  }
+
   /** Replaces every configured secret value in a diagnostic string. */
   redact(text: string): string {
     if (text.length === 0 || this.secrets.size === 0) return text;
-    const values = [...this.secrets.values()]
-      .filter((value) => value.length > 0)
-      .sort((a, b) => b.length - a.length);
-    let result = text;
-    for (const value of values) {
-      result = result.split(value).join(REDACTED_SECRET);
-    }
-    return result;
+    return redactSecretsWithMarker(text, [...this.secrets.values()], REDACTED_SECRET);
   }
 
   private async ensureLoaded(): Promise<void> {
