@@ -4,12 +4,11 @@
 
 import { randomUUID } from 'node:crypto';
 import {
-  LLM_TASK_RESULT_MAX_LENGTH,
   TaskSubmitRequestSchema,
   type CatalogModel,
-  type JsonValue,
   type LlmErrorCode,
   type LlmErrorEnvelope,
+  type LlmRecoveryStatus,
   type PermissionRequest,
   type PermissionResolution,
   type PermissionResponse,
@@ -25,14 +24,8 @@ import {
   type TaskStatus,
   type TaskSubmitRequest,
   type TaskSubmitResponse,
-  type ToolCall,
-  type ToolCallsSummary,
-  type ToolCategory,
-  type ToolDefinition,
+  type ToolGrants,
   type ToolPolicy,
-  type ToolRef,
-  type ToolResult,
-  type ToolSourceRef,
 } from '@ophinion/protocol/llm';
 import { createLlmErrorEnvelope } from '@ophinion/protocol/llm/errors';
 import {
@@ -44,7 +37,7 @@ import {
   type SafeLogger,
   type StructuredLogSink,
 } from './errors.js';
-import { TaskEventBuffer, type TaskEvent } from './events.js';
+import { TaskEventBuffer, TaskEventSubscriptions, type TaskEvent } from './events.js';
 import { GrantStore, requestedRequiresTools, type GrantRevocation } from './grants.js';
 import {
   isValidToolPolicyShape,
@@ -64,36 +57,28 @@ import {
   TaskQueue,
   type TaskQueueScheduler,
   type TaskQueueState,
+  type TaskQueueStorageFailure,
   type TaskRunContext,
   type TaskRunOutcome,
 } from './task-queue.js';
 import { hashTaskPayload, TASK_STORE_SCHEMA_VERSION, TaskStore } from './task-store.js';
+import { usageDeltaKey, UsageLedgerUnavailableError } from './usage-ledger.js';
 import {
   createTaskToolkit,
-  createToolErrorResult,
-  matchesToolRef,
-  policyPreapprovesTool,
   ToolRegistry,
   type TaskToolkit,
-  type TaskToolkitEntry,
   type ToolRegistration,
-  truncateToolText,
 } from './tools.js';
 import { WorkspaceError, WorkspaceManager, type WorkspaceHandle } from './workspace.js';
-import {
-  estimateMessagesTokens,
-  PeriodSpendTracker,
-  TaskBudgetTracker,
-  type ProviderUsageReport,
-} from './usage.js';
+import { PeriodSpendTracker, TaskBudgetTracker } from './usage.js';
 import {
   createRetryController,
   isTransientFailure,
   RetryController,
   type RetryPolicyOptions,
 } from './retry.js';
-import { StructuredOutputSession, validateResponseSchema } from './structured-output.js';
-import { LlmProviderError, type ProviderClient, type ProviderRequest } from './providers/types.js';
+import { validateResponseSchema } from './structured-output.js';
+import { LlmProviderError, type ProviderClient } from './providers/types.js';
 import type { FetchLike, ProviderRuntimeDeps } from './providers/types.js';
 import { createOpenAiCompatibleAdapter } from './providers/openai-compatible.js';
 import { createAnthropicAdapter } from './providers/anthropic.js';
@@ -103,15 +88,7 @@ import { createCodexAdapter } from './providers/codex.js';
 import { createOmpAdapter } from './providers/omp.js';
 import { createPiAdapter } from './providers/pi.js';
 import { createAcpAdapter } from './providers/acp.js';
-import {
-  createNodeProcessPort,
-  type HarnessAdapter,
-  type HarnessPermissionDecision,
-  type HarnessPermissionHandlerRequest,
-  type HarnessRunDeps,
-  type HarnessRunTask,
-  type ProcessPort,
-} from './providers/harness-process.js';
+import type { HarnessAdapter, HarnessRunDeps } from './providers/harness-process.js';
 import type { ProviderRegistry } from './registry.js';
 import type { SecretStore } from './secrets.js';
 import type { BuiltinWebTools } from './web-tools.js';
@@ -119,6 +96,17 @@ import type { McpManager } from './mcp.js';
 import type { TaskMcpEndpoint } from './mcp-server.js';
 import type { TaskMcpTokenRegistry } from './token-registry.js';
 import type { LlmSyncProjections } from './sync-projection.js';
+import { ModelToolLoop } from './model-tool-loop.js';
+import { HarnessExecution } from './harness-execution.js';
+import {
+  gatewayErrorFromEnvelope,
+  nowIso,
+  TaskExecution,
+  type AttemptPermissionRequest,
+  type ProviderUsageDelta,
+} from './task-execution.js';
+
+export type { GatewayActiveState } from './task-execution.js';
 
 export const DEFAULT_GATEWAY_MAX_TOOL_CALLS = 8;
 export const MAX_GATEWAY_TOOL_CALLS = 64;
@@ -126,7 +114,14 @@ export const DEFAULT_GATEWAY_TOOL_TIMEOUT_MS = 15_000;
 export const DEFAULT_GATEWAY_RESULT_CAP_BYTES = 32 * 1024;
 export const DEFAULT_GATEWAY_PERMISSION_TIMEOUT_MS = 60_000;
 export const DEFAULT_GATEWAY_MAX_EVENT_BUFFERS = 128;
-
+export const DEFAULT_GATEWAY_MAX_EVENT_SUBSCRIPTIONS = 1024;
+export const DEFAULT_GATEWAY_MAX_PENDING_SUBMISSIONS = 1024;
+export const DEFAULT_STORAGE_RECOVERY_INITIAL_DELAY_MS = 1_000;
+export const DEFAULT_STORAGE_RECOVERY_MAX_DELAY_MS = 30_000;
+export const DEFAULT_STORAGE_RECOVERY_MULTIPLIER = 2;
+const MAX_STORAGE_RECOVERY_DELAY_MS = 600_000;
+const MAX_PENDING_USAGE_SETTLEMENTS = 1024;
+const MAX_USAGE_REPLAY_ROUNDS = 64;
 const HARNESS_PROVIDER_TYPES = new Set(['claude-code', 'codex', 'omp', 'pi', 'acp']);
 
 export interface LlmGatewayOptions {
@@ -175,36 +170,33 @@ export interface LlmGatewayOptions {
   retry?: RetryPolicyOptions;
   spendingCap?: SpendingCapConfig | (() => SpendingCapConfig | undefined);
   maxEventBuffers?: number;
+  maxTaskEventSubscriptions?: number;
+  maxPendingSubmissions?: number;
   unattended?: boolean | ((task: TaskRecord) => boolean);
+  storageRecovery?: StorageRecoveryOptions;
 }
 
-export interface GatewayActiveState {
-  readonly taskId: string;
-  readonly callerId: string;
-  readonly routeKey: string;
-  readonly signal: AbortSignal;
-  controller: AbortController;
-  deadlineTimer: unknown | null;
-  deadlineExceeded: boolean;
-  cancelled: boolean;
-  toolCalls: ToolCallsSummary;
-  permissionSummary: TaskRecord['permissionSummary'];
-  permissionRequested: boolean;
-  permissionInterrupted: boolean;
-  outputEmitted: boolean;
-  toolCalled: boolean;
-  usage: TaskRecord['usage'];
-  workspace: WorkspaceHandle | null;
-  toolkit: TaskToolkit | null;
-  endpointToken: boolean;
-  harnessPortCleanup: (() => void) | null;
-  effectiveGrants: import('@ophinion/protocol/llm').ToolGrants;
-  permissionErrorCode: LlmErrorCode | null;
+export interface StorageRecoveryOptions {
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  multiplier?: number;
+}
+
+interface PendingPermissionMutation {
+  request: PermissionRequest;
+  putPending: boolean;
+  awaitingPending: boolean;
+  resolution?: PermissionResolution;
+}
+
+interface PendingUsageSettlement {
+  delta: ProviderUsageDelta;
+  nowMs: number;
 }
 
 interface ActiveMeta {
   routeKey: string;
-  effectiveGrants: import('@ophinion/protocol/llm').ToolGrants;
+  effectiveGrants: ToolGrants;
 }
 
 function policyRequestsTools(policy: ToolPolicy | undefined): boolean {
@@ -215,10 +207,6 @@ function policyRequestsTools(policy: ToolPolicy | undefined): boolean {
   if (Array.isArray(policy.coreTools) && policy.coreTools.length > 0) return true;
   if ((policy.pluginTools?.length ?? 0) > 0) return true;
   return policy.harnessTier === 'workspace' || policy.harnessTier === 'host';
-}
-
-function nowIso(clock: () => number): string {
-  return new Date(clock()).toISOString();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -237,166 +225,6 @@ function errorEnvelopeFromFailure(failure: RouteResolutionFailure): GatewayError
     ...(failure.error.domainCode !== undefined ? { domainCode: failure.error.domainCode } : {}),
     ...(failure.error.details !== undefined ? { details: failure.error.details } : {}),
   });
-}
-
-function gatewayErrorFromEnvelope(envelope: LlmErrorEnvelope): GatewayError {
-  return new GatewayError({
-    code: envelope.code,
-    message: envelope.message,
-    retryable: envelope.retryable,
-    ...(envelope.domainCode !== undefined ? { domainCode: envelope.domainCode } : {}),
-    ...(envelope.details !== undefined ? { details: envelope.details } : {}),
-  });
-}
-
-function messageForToolCall(
-  call: ToolCall,
-  result: ToolResult,
-): {
-  role: 'tool';
-  content: string;
-  toolCallId: string;
-  name: string;
-  isError?: boolean;
-  images?: import('@ophinion/protocol/llm').TaskImage[];
-} {
-  const prefix = result.isError && result.errorCode !== undefined ? `[${result.errorCode}] ` : '';
-  return {
-    role: 'tool',
-    content: `${prefix}${result.content}`,
-    toolCallId: call.id,
-    name: call.name,
-    ...(result.isError ? { isError: true } : {}),
-    ...(result.image
-      ? { images: [{ mimeType: result.image.mimeType, dataBase64: result.image.dataBase64 }] }
-      : {}),
-  };
-}
-
-function cloneToolSummary(summary: ToolCallsSummary): ToolCallsSummary {
-  return { total: summary.total, events: summary.events.map((event) => ({ ...event })) };
-}
-
-function raceWithAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal,
-  abortError: () => unknown,
-  onLateError: (error: unknown) => void,
-): Promise<T> {
-  if (signal.aborted) {
-    promise.then(undefined, onLateError);
-    return Promise.reject(abortError());
-  }
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const onAbort = (): void => {
-      if (settled) return;
-      settled = true;
-      reject(abortError());
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        if (settled) {
-          onLateError(error);
-          return;
-        }
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-function createCancelablePort(
-  base: ProcessPort,
-  signal: AbortSignal,
-  scheduler: TaskQueueScheduler,
-  killGraceMs: number,
-): { port: ProcessPort; cleanup: () => void } {
-  const children = new Map<number, import('./providers/harness-process.js').HarnessChild>();
-  const timers = new Map<number, unknown>();
-  let cleaned = false;
-  const forceKill = (
-    pid: number,
-    child: import('./providers/harness-process.js').HarnessChild,
-  ): void => {
-    try {
-      base.kill(-pid, 'SIGKILL');
-    } catch {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Process already exited.
-      }
-    }
-  };
-  const abortChildren = (): void => {
-    for (const [pid, child] of [...children]) {
-      try {
-        base.kill(-pid, 'SIGTERM');
-      } catch {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Process already exited.
-        }
-      }
-      if (!timers.has(pid)) {
-        const handle = scheduler.setTimeout(
-          () => {
-            timers.delete(pid);
-            if (children.has(pid)) forceKill(pid, child);
-          },
-          Math.max(1, killGraceMs),
-        );
-        timers.set(pid, handle);
-      }
-    }
-  };
-  const port: ProcessPort = {
-    platform: base.platform,
-    spawn(command, args, options) {
-      const child = base.spawn(command, args, options);
-      const pid = child.pid;
-      if (pid !== undefined) {
-        children.set(pid, child);
-        child.onExit(() => {
-          children.delete(pid);
-          const timer = timers.get(pid);
-          if (timer !== undefined) {
-            timers.delete(pid);
-            scheduler.clearTimeout(timer);
-          }
-        });
-      }
-      return child;
-    },
-    kill(pid, signal) {
-      return base.kill(pid, signal);
-    },
-  };
-  const onAbort = (): void => abortChildren();
-  if (signal.aborted) abortChildren();
-  else signal.addEventListener('abort', onAbort, { once: true });
-  return {
-    port,
-    cleanup: () => {
-      if (cleaned) return;
-      cleaned = true;
-      signal.removeEventListener('abort', onAbort);
-      for (const timer of timers.values()) scheduler.clearTimeout(timer);
-      timers.clear();
-      children.clear();
-    },
-  };
 }
 
 export class LlmGateway {
@@ -419,19 +247,32 @@ export class LlmGateway {
   private readonly permissionTimeoutMs: number;
   private readonly maxEventBuffers: number;
   private readonly eventBuffers = new Map<string, TaskEventBuffer>();
+  private readonly eventSubscriptions: TaskEventSubscriptions;
   private readonly lastStatus = new Map<string, TaskStatus>();
-  private readonly active = new Map<string, GatewayActiveState>();
+  private readonly active = new Map<string, TaskExecution>();
   private readonly activeMeta = new Map<string, ActiveMeta>();
   private readonly activeRunPromises = new Set<Promise<unknown>>();
   private readonly permissionChains = new Map<string, Promise<void>>();
   private readonly awaitingMarks = new Map<string, Promise<void>>();
   private periodTracker: PeriodSpendTracker | undefined;
-  private periodInitialized = false;
   private periodCapUsd: number | undefined;
   private readonly unsubscribePermissions: () => void;
   private readonly unsubscribeGrants: () => void;
+  private readonly storageRecoveryInitialDelayMs: number;
+  private readonly storageRecoveryMaxDelayMs: number;
+  private readonly storageRecoveryMultiplier: number;
+  private readonly storageRecoveryWaiters = new Set<(recovered: boolean) => void>();
+  private readonly pendingPermissionWrites = new Map<string, PendingPermissionMutation>();
+  private readonly pendingUsageSettlements = new Map<string, PendingUsageSettlement>();
+  private storageRecoveryTimer: unknown | null = null;
+  private storageRecoveryAttempt = 0;
+  private storageRecoveryInFlight: Promise<boolean> | null = null;
   private shuttingDown = false;
   private shutdownPromise: Promise<void> | null = null;
+  private readonly maxPendingSubmissions: number;
+  private pendingSubmissions = 0;
+  private recoveryPublishChain: Promise<void> = Promise.resolve();
+  private submitChain: Promise<void> = Promise.resolve();
 
   constructor(options: LlmGatewayOptions) {
     this.options = options;
@@ -447,6 +288,7 @@ export class LlmGateway {
     this.providers = options.providers;
     this.grants = options.grants;
     this.taskStore = options.taskStore;
+    this.taskStore.setUsageRetentionGuard((taskId) => this.hasPendingUsageSettlement(taskId));
     this.secrets = options.secrets;
     this.idFactory = options.idFactory ?? randomUUID;
     for (const secret of options.redactionSecrets ?? []) this.addSecret(secret);
@@ -465,6 +307,49 @@ export class LlmGateway {
     this.resultCapBytes = options.resultCapBytes ?? DEFAULT_GATEWAY_RESULT_CAP_BYTES;
     this.permissionTimeoutMs = options.permissionTimeoutMs ?? DEFAULT_GATEWAY_PERMISSION_TIMEOUT_MS;
     this.maxEventBuffers = options.maxEventBuffers ?? DEFAULT_GATEWAY_MAX_EVENT_BUFFERS;
+    const maxEventSubscriptions =
+      options.maxTaskEventSubscriptions ?? DEFAULT_GATEWAY_MAX_EVENT_SUBSCRIPTIONS;
+    if (!Number.isSafeInteger(maxEventSubscriptions) || maxEventSubscriptions < 1) {
+      throw new RangeError('Gateway maxTaskEventSubscriptions must be a positive integer');
+    }
+    this.eventSubscriptions = new TaskEventSubscriptions({
+      maxSubscriptions: maxEventSubscriptions,
+      onError: (error, taskId) => this.report('events', error, taskId),
+    });
+    const queueCapacity = options.queueCapacity ?? 1000;
+    const maxPendingSubmissions =
+      options.maxPendingSubmissions ??
+      Math.max(DEFAULT_GATEWAY_MAX_PENDING_SUBMISSIONS, queueCapacity);
+    if (!Number.isSafeInteger(maxPendingSubmissions) || maxPendingSubmissions < 1) {
+      throw new RangeError('Gateway maxPendingSubmissions must be a positive integer');
+    }
+    this.maxPendingSubmissions = maxPendingSubmissions;
+    const initialRecoveryDelay =
+      options.storageRecovery?.initialDelayMs ?? DEFAULT_STORAGE_RECOVERY_INITIAL_DELAY_MS;
+    const maxRecoveryDelay =
+      options.storageRecovery?.maxDelayMs ?? DEFAULT_STORAGE_RECOVERY_MAX_DELAY_MS;
+    const recoveryMultiplier =
+      options.storageRecovery?.multiplier ?? DEFAULT_STORAGE_RECOVERY_MULTIPLIER;
+    if (
+      !Number.isFinite(initialRecoveryDelay) ||
+      initialRecoveryDelay < 1 ||
+      initialRecoveryDelay > MAX_STORAGE_RECOVERY_DELAY_MS
+    ) {
+      throw new RangeError('Gateway storageRecovery.initialDelayMs is out of bounds');
+    }
+    if (
+      !Number.isFinite(maxRecoveryDelay) ||
+      maxRecoveryDelay < initialRecoveryDelay ||
+      maxRecoveryDelay > MAX_STORAGE_RECOVERY_DELAY_MS
+    ) {
+      throw new RangeError('Gateway storageRecovery.maxDelayMs is out of bounds');
+    }
+    if (!Number.isFinite(recoveryMultiplier) || recoveryMultiplier < 1 || recoveryMultiplier > 16) {
+      throw new RangeError('Gateway storageRecovery.multiplier must be in [1, 16]');
+    }
+    this.storageRecoveryInitialDelayMs = Math.floor(initialRecoveryDelay);
+    this.storageRecoveryMaxDelayMs = Math.floor(maxRecoveryDelay);
+    this.storageRecoveryMultiplier = recoveryMultiplier;
     this.retry = createRetryController({
       ...options.retry,
       ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
@@ -496,6 +381,7 @@ export class LlmGateway {
         clearPermissionsForTask: async (taskId) => {
           await this.taskStore.clearPermissionsForTask(taskId);
         },
+        reload: () => this.reloadAccountingState(),
       };
       this.queue = new TaskQueue({
         state,
@@ -513,9 +399,505 @@ export class LlmGateway {
             this.permissions.cancelRequest(requestId, reason);
           }
         },
+        onStorageError: (failure) => {
+          this.logger.error(
+            'llm.task.storage_degraded',
+            new GatewayError({
+              code: 'llm_unavailable',
+              message: failure.reason,
+              retryable: true,
+            }),
+            {
+              operation: failure.operation,
+              ...(failure.taskId !== undefined ? { taskId: failure.taskId } : {}),
+              reason: failure.reason,
+              pendingTransitions: failure.pendingTransitions,
+              ...this.queueHealthFields(),
+            },
+          );
+          this.scheduleStorageRecoveryProbe();
+          void this.publishRecoveryStatus();
+        },
+        onStorageRecovered: () => {
+          this.logger.info('llm.task.storage_recovered', {
+            pendingTransitions: 0,
+            ...this.queueHealthFields(),
+          });
+          if (
+            this.pendingPermissionWrites.size === 0 &&
+            this.pendingUsageSettlements.size === 0 &&
+            !this.isUsageLedgerDegraded() &&
+            this.storageRecoveryInFlight === null
+          ) {
+            this.clearStorageRecoveryTimer();
+            this.storageRecoveryAttempt = 0;
+            this.resolveStorageRecoveryWaiters(true);
+          }
+          void this.publishRecoveryStatus();
+        },
+        onStall: (stall) => {
+          this.logger.warn('llm.task.queue_stalled', {
+            reason: stall.reason,
+            queued: stall.queued,
+            active: stall.active,
+            pendingTransitions: stall.pendingTransitions,
+            retryTimers: this.queue.stats.retryTimers,
+            delayed: this.queue.stats.delayed,
+          });
+        },
         reporter: (error, context) => this.report(context.operation, error, context.taskId),
       });
     }
+    if (this.isStoragePaused()) this.scheduleStorageRecoveryProbe();
+  }
+
+  private queueHealthFields(): Record<string, number | boolean> {
+    const stats = this.queue.stats;
+    return {
+      queued: stats.queued,
+      active: stats.active,
+      retryTimers: stats.retryTimers,
+      delayed: stats.delayed,
+      pendingTransitions: stats.pendingTransitions,
+      storagePaused: stats.storagePaused,
+    };
+  }
+
+  private isUsageLedgerDegraded(): boolean {
+    const ledger = this.taskStore.usageLedger;
+    return ledger.isDegraded || ledger.isCorrupt || ledger.isMigrationIncomplete;
+  }
+
+  private isStoragePaused(): boolean {
+    return (
+      this.queue.isAdmissionPaused ||
+      this.pendingPermissionWrites.size > 0 ||
+      this.pendingUsageSettlements.size > 0 ||
+      this.isUsageLedgerDegraded()
+    );
+  }
+
+  private recoveryDetails(
+    failure: TaskQueueStorageFailure | undefined,
+    pendingPermissionWrites: number,
+    pendingUsageSettlements: number,
+  ): { reason: string; operation?: string; taskId?: string } {
+    const usageDegraded =
+      pendingUsageSettlements > 0 ||
+      this.isUsageLedgerDegraded() ||
+      failure?.operation === 'usage-settlement' ||
+      failure?.operation === 'usage-replay' ||
+      failure?.operation === 'usage-admission';
+    let reason = failure?.reason ?? 'Task storage is unavailable';
+    let operation = failure?.operation;
+    if (usageDegraded) {
+      reason = 'Usage accounting persistence is unavailable';
+      if (
+        failure !== undefined &&
+        failure.operation !== 'reconcile-load' &&
+        failure.operation !== undefined
+      ) {
+        operation = failure.operation;
+      } else {
+        operation = pendingUsageSettlements > 0 ? 'usage-replay' : 'usage-ledger';
+      }
+    } else if (operation === undefined && pendingPermissionWrites > 0) {
+      operation = 'permission-replay';
+    }
+    const taskId =
+      failure?.taskId ?? this.pendingUsageSettlements.values().next().value?.delta.taskId;
+    return {
+      reason,
+      ...(operation !== undefined ? { operation } : {}),
+      ...(taskId !== undefined ? { taskId } : {}),
+    };
+  }
+
+  private recoveryStatus(): LlmRecoveryStatus {
+    const failure = this.queue.storageFailure;
+    const pendingPermissionWrites = this.pendingPermissionWrites.size;
+    const pendingUsageSettlements = this.pendingUsageSettlements.size;
+    const degraded = this.isStoragePaused();
+    return {
+      state: degraded ? 'degraded' : 'ready',
+      admissionPaused: degraded,
+      ...(degraded
+        ? this.recoveryDetails(failure, pendingPermissionWrites, pendingUsageSettlements)
+        : {}),
+      pendingTransitions: this.queue.pendingTransitionCount,
+      pendingPermissionWrites,
+      pendingUsageSettlements,
+      updatedAt: nowIso(this.clock),
+    };
+  }
+
+  getRecoveryStatus(): LlmRecoveryStatus {
+    return this.recoveryStatus();
+  }
+
+  private clearStorageRecoveryTimer(): void {
+    if (this.storageRecoveryTimer === null) return;
+    this.scheduler.clearTimeout(this.storageRecoveryTimer);
+    this.storageRecoveryTimer = null;
+  }
+
+  private resolveStorageRecoveryWaiters(recovered: boolean): void {
+    for (const resolve of [...this.storageRecoveryWaiters]) {
+      this.storageRecoveryWaiters.delete(resolve);
+      resolve(recovered);
+    }
+  }
+
+  private scheduleRecoveryIfPaused(): void {
+    if (!this.isStoragePaused()) return;
+    this.scheduleStorageRecoveryProbe();
+    void this.publishRecoveryStatus();
+  }
+
+  private scheduleStorageRecoveryProbe(): void {
+    if (
+      this.shuttingDown ||
+      this.storageRecoveryTimer !== null ||
+      this.storageRecoveryInFlight !== null ||
+      !this.isStoragePaused()
+    ) {
+      return;
+    }
+    const exponent = this.storageRecoveryAttempt;
+    const delay = Math.min(
+      this.storageRecoveryMaxDelayMs,
+      Math.max(
+        1,
+        Math.round(this.storageRecoveryInitialDelayMs * this.storageRecoveryMultiplier ** exponent),
+      ),
+    );
+    this.storageRecoveryAttempt += 1;
+    this.storageRecoveryTimer = this.scheduler.setTimeout(() => {
+      this.storageRecoveryTimer = null;
+      if (this.shuttingDown) return;
+      void this.attemptStorageRecovery();
+    }, delay);
+  }
+
+  private waitForStorageRecovery(signal: AbortSignal): Promise<boolean> {
+    if (!this.isStoragePaused()) return Promise.resolve(true);
+    if (this.shuttingDown || signal.aborted) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (recovered: boolean): void => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        this.storageRecoveryWaiters.delete(done);
+        resolve(recovered && !this.shuttingDown);
+      };
+      const onAbort = (): void => done(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.storageRecoveryWaiters.add(done);
+      this.scheduleStorageRecoveryProbe();
+    });
+  }
+
+  private attemptStorageRecovery(): Promise<boolean> {
+    if (this.storageRecoveryInFlight !== null) return this.storageRecoveryInFlight;
+    const work = (async (): Promise<boolean> => {
+      if (this.shuttingDown) return false;
+      this.queue.holdAdmission();
+      let queueReopened: boolean;
+      try {
+        queueReopened = await this.queue.reopenStorage();
+      } catch (error) {
+        this.report('storage-reopen', error);
+        queueReopened = false;
+      }
+      if (this.shuttingDown) return false;
+      const permissionsReopened = queueReopened
+        ? await this.replayPendingPermissionWrites()
+        : false;
+      const reopened = queueReopened && permissionsReopened && !this.isStoragePaused();
+      if (reopened && !this.shuttingDown) {
+        this.queue.resumeAdmission();
+        this.clearStorageRecoveryTimer();
+        this.storageRecoveryAttempt = 0;
+        this.resolveStorageRecoveryWaiters(true);
+      }
+      await this.publishRecoveryStatus();
+      return reopened;
+    })();
+    const tracked = work.then(
+      (reopened) => {
+        this.storageRecoveryInFlight = null;
+        if (!reopened && !this.shuttingDown && this.storageRecoveryTimer === null) {
+          this.scheduleStorageRecoveryProbe();
+        }
+        return reopened;
+      },
+      (error) => {
+        this.storageRecoveryInFlight = null;
+        this.report('storage-recovery', error);
+        if (!this.shuttingDown && this.storageRecoveryTimer === null) {
+          this.scheduleStorageRecoveryProbe();
+        }
+        return false;
+      },
+    );
+    this.storageRecoveryInFlight = tracked;
+    return tracked;
+  }
+
+  private rememberPendingPermissionPut(request: PermissionRequest): void {
+    const existing = this.pendingPermissionWrites.get(request.id);
+    if (existing) {
+      existing.putPending = true;
+      existing.awaitingPending = true;
+      return;
+    }
+    this.pendingPermissionWrites.set(request.id, {
+      request,
+      putPending: true,
+      awaitingPending: true,
+    });
+  }
+
+  private rememberPendingPermissionResolution(
+    request: PermissionRequest,
+    resolution: PermissionResolution,
+  ): void {
+    const existing = this.pendingPermissionWrites.get(request.id);
+    if (existing) {
+      existing.resolution = resolution;
+      return;
+    }
+    this.pendingPermissionWrites.set(request.id, {
+      request,
+      putPending: false,
+      awaitingPending: false,
+      resolution,
+    });
+  }
+
+  private hasPendingUsageSettlement(taskId: string): boolean {
+    for (const pending of this.pendingUsageSettlements.values()) {
+      if (pending.delta.taskId === taskId) return true;
+    }
+    return false;
+  }
+
+  private retainPendingUsageSettlement(
+    key: string,
+    delta: ProviderUsageDelta,
+    nowMs: number,
+  ): boolean {
+    if (this.pendingUsageSettlements.has(key)) return true;
+    if (this.pendingUsageSettlements.size >= MAX_PENDING_USAGE_SETTLEMENTS) {
+      this.report(
+        'usage-settlement-overflow',
+        new Error('Pending usage settlement backlog is full'),
+        delta.taskId,
+      );
+      return false;
+    }
+    this.pendingUsageSettlements.set(key, { delta, nowMs });
+    return true;
+  }
+
+  private async reloadAccountingState(): Promise<void> {
+    await this.taskStore.load();
+    await this.taskStore.usageLedger.admit(this.clock());
+    await this.replayPendingUsageSettlements();
+    await this.taskStore.retireMissingUsageKeys();
+  }
+
+  private async replayUsageSettlementEntry(
+    key: string,
+    pending: PendingUsageSettlement,
+  ): Promise<void> {
+    try {
+      await this.taskStore.usageLedger.settleUsageDelta({
+        ...pending.delta,
+        nowMs: pending.nowMs,
+      });
+      if (this.pendingUsageSettlements.get(key) === pending) {
+        this.pendingUsageSettlements.delete(key);
+      }
+    } catch (error) {
+      this.report('usage-replay', error, pending.delta.taskId);
+      if (error instanceof UsageLedgerUnavailableError) throw error;
+      throw new UsageLedgerUnavailableError('persistence', 'Usage settlement replay failed', {
+        cause: error,
+      });
+    }
+  }
+
+  /** Replays retained incremental deltas by identity against the reloaded ledger. */
+  private async replayPendingUsageSettlements(): Promise<void> {
+    const ledger = this.taskStore.usageLedger;
+    if (ledger.isDegraded || ledger.isCorrupt) {
+      throw new UsageLedgerUnavailableError(
+        ledger.isCorrupt ? 'corrupt' : 'degraded',
+        ledger.degradedMessage ?? 'Usage ledger is unavailable',
+      );
+    }
+    for (let round = 0; round < MAX_USAGE_REPLAY_ROUNDS; round += 1) {
+      if (this.shuttingDown) {
+        throw new UsageLedgerUnavailableError('degraded', 'Gateway is shutting down');
+      }
+      const entries = [...this.pendingUsageSettlements.entries()];
+      if (entries.length === 0) return;
+      for (const [key, pending] of entries) {
+        await this.replayUsageSettlementEntry(key, pending);
+      }
+    }
+    throw new UsageLedgerUnavailableError(
+      'persistence',
+      'Usage settlement replay exceeded the bounded round limit',
+    );
+  }
+
+  private async replayPendingPermissionWrites(): Promise<boolean> {
+    for (let round = 0; round < 64; round += 1) {
+      if (this.pendingPermissionWrites.size === 0) return true;
+      const progressed = await this.runPendingPermissionRound();
+      if (progressed === null) return false;
+      if (!progressed) return false;
+    }
+    return this.pendingPermissionWrites.size === 0;
+  }
+
+  private async runPendingPermissionRound(): Promise<boolean | null> {
+    let progressed = false;
+    for (const requestId of [...this.pendingPermissionWrites.keys()]) {
+      const mutation = this.pendingPermissionWrites.get(requestId);
+      if (!mutation) continue;
+      const outcome = await this.replayPendingPermissionWrite(mutation);
+      if (outcome === 'failed') return null;
+      if (outcome === 'progressed') progressed = true;
+    }
+    return progressed;
+  }
+
+  private async clearTerminalPermissionWrite(mutation: PendingPermissionMutation): Promise<void> {
+    const requestId = mutation.request.id;
+    const taskId = mutation.request.taskId;
+    if (this.taskStore.isLoaded) await this.taskStore.clearPermissionsForTask(taskId);
+    if (this.options.projections) await this.options.projections.removePermissionById(requestId);
+    if (this.pendingPermissionWrites.get(requestId) === mutation) {
+      this.pendingPermissionWrites.delete(requestId);
+    }
+  }
+
+  private async replayPendingPermissionWrite(
+    mutation: PendingPermissionMutation,
+  ): Promise<'progressed' | 'failed'> {
+    const requestId = mutation.request.id;
+    const taskId = mutation.request.taskId;
+    let failed = false;
+    const work = this.enqueuePermissionChain(taskId, async () => {
+      try {
+        await this.replayPermissionMutation(mutation);
+      } catch (error) {
+        failed = true;
+        this.queue.noteStorageFailure(error, { operation: 'permission-replay', taskId });
+      }
+    });
+    this.awaitingMarks.set(requestId, work);
+    await work;
+    return failed ? 'failed' : 'progressed';
+  }
+
+  private async replayPermissionMutation(mutation: PendingPermissionMutation): Promise<void> {
+    const requestId = mutation.request.id;
+    const taskId = mutation.request.taskId;
+    const task = this.taskStore.get(taskId) ?? this.queue.getTask(taskId);
+    const terminal =
+      task !== undefined &&
+      (task.status === 'succeeded' || task.status === 'failed' || task.status === 'cancelled');
+    if (terminal) {
+      await this.clearTerminalPermissionWrite(mutation);
+      return;
+    }
+    if (mutation.putPending) {
+      if (this.taskStore.isLoaded) await this.taskStore.putPermission(mutation.request);
+      mutation.putPending = false;
+    }
+    if (mutation.awaitingPending) {
+      if (mutation.resolution === undefined && this.active.has(taskId)) {
+        await this.queue.markAwaitingPermission(taskId, {
+          requestId,
+          timeoutMs: this.permissionTimeoutMs,
+        });
+      }
+      mutation.awaitingPending = false;
+    }
+    if (mutation.resolution !== undefined) {
+      await this.applyPendingPermissionResolution(mutation);
+    } else {
+      await this.applyPendingPermissionRequest(mutation);
+    }
+    if (this.pendingPermissionWrites.get(requestId) === mutation) {
+      this.pendingPermissionWrites.delete(requestId);
+    }
+  }
+
+  private async applyPendingPermissionResolution(
+    mutation: PendingPermissionMutation,
+  ): Promise<void> {
+    const requestId = mutation.request.id;
+    const taskId = mutation.request.taskId;
+    if (mutation.resolution === undefined) return;
+    if (this.taskStore.isLoaded) await this.taskStore.resolvePermission(mutation.resolution);
+    if (this.options.projections) {
+      await this.options.projections
+        .removePermissionById(requestId)
+        .catch((error) => this.report('permission-projection', error, taskId));
+    }
+    try {
+      await this.options.onPermissionResolved?.(mutation.resolution);
+    } catch (error) {
+      this.report('permission-resolved-callback', error, taskId);
+    }
+    if (this.active.has(taskId)) await this.queue.resolvePermission(taskId);
+  }
+
+  private async applyPendingPermissionRequest(mutation: PendingPermissionMutation): Promise<void> {
+    const taskId = mutation.request.taskId;
+    if (this.options.projections) {
+      await this.options.projections
+        .publishPermission(mutation.request)
+        .catch((error) => this.report('permission-projection', error, taskId));
+    }
+    try {
+      await this.options.onPermissionRequest?.(mutation.request);
+    } catch (error) {
+      this.report('permission-request-callback', error, taskId);
+    }
+  }
+
+  private publishRecoveryStatus(): Promise<void> {
+    const projections = this.options.projections;
+    if (!projections) return Promise.resolve();
+    const status = this.recoveryStatus();
+    this.recoveryPublishChain = this.recoveryPublishChain.then(async () => {
+      try {
+        await projections.setRecovery({}, status);
+      } catch (error) {
+        this.report('recovery-projection', error);
+      }
+    });
+    return this.recoveryPublishChain;
+  }
+
+  private storageUnavailableError(operation: string, taskId?: string): GatewayError {
+    return new GatewayError({
+      code: 'llm_unavailable',
+      message: `Task storage is unavailable (${operation})`,
+      retryable: true,
+      details: {
+        reason: 'storage_unavailable',
+        operation,
+        ...(taskId !== undefined ? { taskId } : {}),
+      },
+    });
   }
 
   private addSecret(secret: string | undefined | null): void {
@@ -538,32 +920,34 @@ export class LlmGateway {
       write: () => undefined,
     };
     const getSecrets = (): string[] => this.secretList();
+    const onError = (error: unknown): void => this.reportLogFailure(error);
     return {
       debug: (event, fields) =>
-        createSafeLogger({
-          sink,
-          secrets: getSecrets(),
-          onError: (e) => this.report('logger', e),
-        }).debug(event, fields),
+        createSafeLogger({ sink, secrets: getSecrets(), onError }).debug(event, fields),
       info: (event, fields) =>
-        createSafeLogger({
-          sink,
-          secrets: getSecrets(),
-          onError: (e) => this.report('logger', e),
-        }).info(event, fields),
+        createSafeLogger({ sink, secrets: getSecrets(), onError }).info(event, fields),
       warn: (event, fields) =>
-        createSafeLogger({
-          sink,
-          secrets: getSecrets(),
-          onError: (e) => this.report('logger', e),
-        }).warn(event, fields),
+        createSafeLogger({ sink, secrets: getSecrets(), onError }).warn(event, fields),
       error: (event, error, fields) =>
-        createSafeLogger({
-          sink,
-          secrets: getSecrets(),
-          onError: (e) => this.report('logger', e),
-        }).error(event, error, fields),
+        createSafeLogger({ sink, secrets: getSecrets(), onError }).error(event, error, fields),
     };
+  }
+
+  /** Isolates log sink failures without recursing back into the failing logger. */
+  private reportLogFailure(error: unknown): void {
+    if (this.options.onError) {
+      try {
+        this.options.onError(error, { operation: 'logger' });
+      } catch {
+        // Error reporter failures are contained.
+      }
+      return;
+    }
+    try {
+      console.error('[ophinion/gateway] structured log sink failed');
+    } catch {
+      // Console failures are contained.
+    }
   }
 
   private report(operation: string, error: unknown, taskId?: string): void {
@@ -635,6 +1019,7 @@ export class LlmGateway {
         if (this.active.has(candidateId)) continue;
         candidate.close();
         this.eventBuffers.delete(candidateId);
+        this.lastStatus.delete(candidateId);
       }
     }
     return buffer;
@@ -642,6 +1027,7 @@ export class LlmGateway {
 
   private emitEvent(taskId: string, event: TaskEvent): void {
     this.ensureEventBuffer(taskId).push(event);
+    this.eventSubscriptions.publish(taskId, event);
   }
 
   taskEvents(taskId: string, callerId?: string): ReturnType<TaskEventBuffer['snapshot']> {
@@ -663,7 +1049,24 @@ export class LlmGateway {
     if (!record || record.callerId !== callerId) {
       throw new GatewayError({ code: 'not_found', message: 'Task was not found' });
     }
-    return this.ensureEventBuffer(taskId).subscribe(listener);
+    if (this.eventSubscriptions.isClosed) {
+      throw new GatewayError({ code: 'llm_cancelled', message: 'The gateway is shut down' });
+    }
+    if (
+      record.status === 'succeeded' ||
+      record.status === 'failed' ||
+      record.status === 'cancelled'
+    ) {
+      return () => undefined;
+    }
+    const admission = this.eventSubscriptions.admit(taskId, listener);
+    if (!admission.ok) {
+      throw new GatewayError({
+        code: 'queue_full',
+        message: 'Task event subscription capacity is full',
+      });
+    }
+    return admission.unsubscribe;
   }
 
   private handleQueueStateChange(record: TaskRecord): void {
@@ -701,6 +1104,7 @@ export class LlmGateway {
           providerType: record.routeSnapshot.providerType,
           model: record.routeSnapshot.model,
           status: record.status,
+          outcome: record.status,
           attempts: record.attempts,
           durationMs: record.finishedAt
             ? Math.max(0, Date.parse(record.finishedAt) - Date.parse(record.createdAt))
@@ -710,6 +1114,8 @@ export class LlmGateway {
           permissions: record.permissionSummary,
           ...(record.error ? { errorCode: record.error.code } : {}),
         });
+        this.lastStatus.delete(record.id);
+        this.eventSubscriptions.release(record.id);
       } else if (record.status === 'running' || record.status === 'awaiting_permission') {
         this.logger.debug('llm.task.status', {
           taskId: record.id,
@@ -718,6 +1124,7 @@ export class LlmGateway {
         });
       }
     }
+    this.scheduleRecoveryIfPaused();
   }
 
   private handleGrantRevocation(event: GrantRevocation): void {
@@ -748,7 +1155,6 @@ export class LlmGateway {
     return next;
   }
 
-  // eslint-disable-next-line sonarjs/cognitive-complexity
   private handlePermissionEvent(event: PermissionEvent): void {
     if (event.kind === 'log') {
       this.logPermissionEntry(event.entry);
@@ -764,11 +1170,7 @@ export class LlmGateway {
     }
     if (event.kind === 'request_created') {
       const request = event.request;
-      const state = this.active.get(request.taskId);
-      if (state) {
-        state.permissionRequested = true;
-        state.permissionSummary.requested += 1;
-      }
+      this.active.get(request.taskId)?.notePermissionRequested();
       this.emitEvent(request.taskId, {
         kind: 'permission_requested',
         taskId: request.taskId,
@@ -778,11 +1180,19 @@ export class LlmGateway {
         at: request.createdAt,
       });
       const work = this.enqueuePermissionChain(request.taskId, async () => {
+        let durable = true;
         try {
           if (this.taskStore.isLoaded) await this.taskStore.putPermission(request);
         } catch (error) {
-          this.report('put-permission', error, request.taskId);
+          durable = false;
+          this.rememberPendingPermissionPut(request);
+          this.queue.noteStorageFailure(error, {
+            operation: 'permission-save',
+            taskId: request.taskId,
+          });
+          this.scheduleStorageRecoveryProbe();
         }
+        if (!durable) return;
         if (this.options.projections) {
           await this.options.projections.publishPermission(request).catch((error) => {
             this.report('permission-projection', error, request.taskId);
@@ -808,23 +1218,7 @@ export class LlmGateway {
     const resolution = event.resolution;
     const request = event.request;
     const decision = event.decision;
-    const state = this.active.get(request.taskId);
-    if (state) {
-      if (decision.decision === 'allow') state.permissionSummary.allowed += 1;
-      else if (decision.reason === 'permission_timeout' || decision.reason === 'deadline') {
-        state.permissionSummary.timedOut += 1;
-      } else {
-        state.permissionSummary.denied += 1;
-      }
-      if (
-        decision.decision === 'deny' &&
-        (decision.reason === 'permission_timeout' ||
-          decision.reason === 'deadline' ||
-          decision.reason === 'cancelled')
-      ) {
-        state.permissionInterrupted = true;
-      }
-    }
+    this.active.get(request.taskId)?.notePermissionDecision(decision);
     this.emitEvent(request.taskId, {
       kind: 'permission_resolved',
       taskId: request.taskId,
@@ -843,14 +1237,35 @@ export class LlmGateway {
       decision: decision.decision,
       ...(decision.decision === 'deny' ? { reason: decision.reason } : {}),
     });
+    const queueResolution = this.pendingPermissionWrites.has(request.id)
+      ? Promise.resolve(false)
+      : this.queue.resolvePermission(request.taskId).catch((error) => {
+          this.report('resolve-awaiting-permission', error, request.taskId);
+          return false;
+        });
     this.enqueuePermissionChain(request.taskId, async () => {
       const mark = this.awaitingMarks.get(request.id);
       if (mark) await mark.catch(() => undefined);
+      if (this.pendingPermissionWrites.has(request.id)) {
+        this.rememberPendingPermissionResolution(request, resolution);
+        await queueResolution;
+        this.scheduleStorageRecoveryProbe();
+        return;
+      }
+      await queueResolution;
+      let durable = true;
       try {
         if (this.taskStore.isLoaded) await this.taskStore.resolvePermission(resolution);
       } catch (error) {
-        this.report('resolve-permission', error, request.taskId);
+        durable = false;
+        this.rememberPendingPermissionResolution(request, resolution);
+        this.queue.noteStorageFailure(error, {
+          operation: 'permission-save',
+          taskId: request.taskId,
+        });
+        this.scheduleStorageRecoveryProbe();
       }
+      if (!durable) return;
       if (this.options.projections) {
         await this.options.projections.removePermissionById(request.id).catch((error) => {
           this.report('permission-projection', error, request.taskId);
@@ -860,11 +1275,6 @@ export class LlmGateway {
         await this.options.onPermissionResolved?.(resolution);
       } catch (error) {
         this.report('permission-resolved-callback', error, request.taskId);
-      }
-      try {
-        await this.queue.resolvePermission(request.taskId);
-      } catch (error) {
-        this.report('resolve-awaiting-permission', error, request.taskId);
       }
     }).catch((error) => this.report('permission-chain', error, request.taskId));
   }
@@ -1078,7 +1488,6 @@ export class LlmGateway {
     if (!this.periodTracker) {
       this.periodTracker = new PeriodSpendTracker({ config: cap, clock: this.clock });
       this.periodCapUsd = cap.capUsd;
-      this.periodInitialized = false;
     } else if (this.periodCapUsd !== cap.capUsd) {
       this.periodTracker.setCap(cap.capUsd, this.clock());
       this.periodCapUsd = cap.capUsd;
@@ -1086,34 +1495,87 @@ export class LlmGateway {
     return this.periodTracker;
   }
 
-  private checkSpendingCap(pendingUsage?: TaskRecord['usage']): void {
+  private usageLedgerFailure(
+    error: unknown,
+    operation: string,
+    taskId?: string,
+    retryable = true,
+  ): GatewayError {
+    this.report(operation, error, taskId);
+    return new GatewayError({
+      code: 'llm_unavailable',
+      message: 'Usage accounting persistence is unavailable',
+      retryable,
+    });
+  }
+
+  private async settleProviderUsage(delta: ProviderUsageDelta): Promise<void> {
+    const nowMs = this.clock();
+    try {
+      await this.taskStore.usageLedger.settleUsageDelta({ ...delta, nowMs });
+    } catch (error) {
+      if (error instanceof UsageLedgerUnavailableError) {
+        const key = usageDeltaKey(delta.taskId, delta.attempt, delta.call);
+        try {
+          await this.taskStore.usageLedger.persistOutboxDelta({ ...delta, nowMs });
+        } catch (outboxError) {
+          this.report('usage-outbox', outboxError, delta.taskId);
+        }
+        const retained = this.retainPendingUsageSettlement(key, delta, nowMs);
+        this.queue.noteStorageFailure(error, {
+          operation: 'usage-settlement',
+          taskId: delta.taskId,
+        });
+        this.scheduleStorageRecoveryProbe();
+        void this.publishRecoveryStatus();
+        if (!retained) {
+          throw this.usageLedgerFailure(
+            new Error('Pending usage settlement backlog is full'),
+            'usage-settlement',
+            delta.taskId,
+            false,
+          );
+        }
+      }
+      throw this.usageLedgerFailure(error, 'usage-settlement', delta.taskId, false);
+    }
+  }
+
+  /** Serialized, fail-closed admission against the durable current-day ledger and latest cap. */
+  private async admitExternalDispatch(): Promise<void> {
+    if (this.pendingUsageSettlements.size > 0) {
+      const error = new UsageLedgerUnavailableError(
+        'degraded',
+        'Pending usage settlements must be replayed before dispatch',
+      );
+      this.queue.noteStorageFailure(error, { operation: 'usage-admission' });
+      this.scheduleStorageRecoveryProbe();
+      void this.publishRecoveryStatus();
+      throw this.usageLedgerFailure(error, 'usage-admission');
+    }
+    const now = this.clock();
+    let period: { knownSpendUsd: number; unknownCostCalls: number };
+    try {
+      period = await this.taskStore.usageLedger.admit(now);
+    } catch (error) {
+      if (error instanceof UsageLedgerUnavailableError || this.isUsageLedgerDegraded()) {
+        this.queue.noteStorageFailure(error, { operation: 'usage-admission' });
+        this.scheduleStorageRecoveryProbe();
+        void this.publishRecoveryStatus();
+      }
+      throw this.usageLedgerFailure(error, 'usage-admission');
+    }
     const tracker = this.ensurePeriodTracker();
     if (!tracker) return;
-    const now = this.clock();
-    if (!this.periodInitialized && this.taskStore.isLoaded) {
-      tracker.rebuildFromTasks(this.taskStore.list(), now);
-      this.periodInitialized = true;
-    }
+    tracker.syncPeriodTotals(
+      {
+        knownSpendUsd: period.knownSpendUsd,
+        unknownCostCalls: period.unknownCostCalls,
+      },
+      now,
+    );
     const error = tracker.checkCanStart(now);
     if (error) throw gatewayErrorFromEnvelope(error);
-    if (
-      pendingUsage &&
-      pendingUsage.costKnown &&
-      pendingUsage.costUsd !== null &&
-      pendingUsage.costUsd > 0
-    ) {
-      const snapshot = tracker.snapshot(now);
-      if (snapshot.knownSpendUsd + pendingUsage.costUsd >= snapshot.capUsd) {
-        throw new GatewayError({
-          code: 'llm_budget_exhausted',
-          message: 'Daily spending cap reached',
-          details: {
-            capUsd: snapshot.capUsd,
-            knownSpendUsd: snapshot.knownSpendUsd + pendingUsage.costUsd,
-          },
-        });
-      }
-    }
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity
@@ -1158,7 +1620,18 @@ export class LlmGateway {
         return { taskId: existing.id, status: existing.status, deduplicated: true };
       }
     }
-    this.checkSpendingCap();
+    if (this.isStoragePaused()) {
+      const failure = this.queue.storageFailure;
+      let operation = failure?.operation;
+      if (operation === undefined) {
+        if (this.pendingUsageSettlements.size > 0) operation = 'usage-replay';
+        else if (this.isUsageLedgerDegraded()) operation = 'usage-ledger';
+        else operation = 'permission-replay';
+      }
+      this.scheduleRecoveryIfPaused();
+      throw this.storageUnavailableError(operation);
+    }
+    await this.admitExternalDispatch();
 
     const taskId = this.idFactory();
     let routingConfig: RoutingConfig | undefined;
@@ -1210,7 +1683,6 @@ export class LlmGateway {
       payloadHash,
       purpose: request.purpose,
       request: sanitizedRequest,
-      routeSnapshot: resolved.snapshot,
       budget: request.budget,
       deadlineAt: request.deadlineAt,
       status: 'queued',
@@ -1224,18 +1696,28 @@ export class LlmGateway {
       toolCalls: { total: 0, events: [] },
       permissionSummary: { requested: 0, allowed: 0, denied: 0, timedOut: 0 },
       workspaceId: null,
+      routeSnapshot: { ...resolved.snapshot, routeKey: resolved.routeKey },
+      nextAttemptAt: null,
       schemaVersion: TASK_STORE_SCHEMA_VERSION,
     };
     this.activeMeta.set(taskId, {
       routeKey: resolved.routeKey,
       effectiveGrants: resolved.grants,
     });
+    const capacity = this.queue.reserveCapacity(taskId);
+    if (!capacity.ok) {
+      this.grants.unbindTask(taskId);
+      this.activeMeta.delete(taskId);
+      throw gatewayErrorFromEnvelope(capacity.error);
+    }
     try {
       await this.taskStore.save(record);
     } catch (error) {
+      this.queue.releaseCapacityReservation(capacity.reservation);
       this.grants.unbindTask(taskId);
       this.activeMeta.delete(taskId);
-      throw gatewayErrorFromEnvelope(this.envelopeFor(error));
+      this.queue.noteStorageFailure(error, { operation: 'submit-save', taskId });
+      throw this.storageUnavailableError('submit-save', taskId);
     }
     this.lastStatus.set(taskId, 'queued');
     this.emitEvent(taskId, {
@@ -1244,7 +1726,7 @@ export class LlmGateway {
       status: 'queued',
       at: now,
     });
-    const enqueued = this.queue.enqueue(taskId);
+    const enqueued = this.queue.enqueue(taskId, capacity.reservation);
     if (!enqueued.ok) {
       const error =
         enqueued.error ??
@@ -1253,18 +1735,13 @@ export class LlmGateway {
           message: 'Task queue is full',
           retryable: true,
         });
-      const failed: TaskRecord = {
-        ...record,
-        status: 'failed',
-        finishedAt: nowIso(this.clock),
-        error,
-      };
-      await this.taskStore
-        .save(failed)
-        .catch((saveError) => this.report('submit-failure-save', saveError, taskId));
       this.grants.unbindTask(taskId);
       this.activeMeta.delete(taskId);
-      throw gatewayErrorFromEnvelope(error);
+      this.logger.info('llm.task.durable_accepted_deferred', {
+        taskId,
+        code: error.code,
+      });
+      return { taskId, status: 'queued', deduplicated: false };
     }
     this.logger.info('llm.task.submitted', {
       taskId,
@@ -1277,12 +1754,40 @@ export class LlmGateway {
     return { taskId, status: 'queued', deduplicated: false };
   }
 
+  private serializeSubmit<T>(work: () => Promise<T>): Promise<T> {
+    if (this.shuttingDown) {
+      return Promise.reject(
+        new GatewayError({ code: 'llm_cancelled', message: 'The gateway is shutting down' }),
+      );
+    }
+    if (this.pendingSubmissions >= this.maxPendingSubmissions) {
+      return Promise.reject(
+        new GatewayError({
+          code: 'queue_full',
+          message: 'Too many pending task submissions',
+          retryable: true,
+        }),
+      );
+    }
+    this.pendingSubmissions += 1;
+    const release = (): void => {
+      this.pendingSubmissions -= 1;
+    };
+    const run = this.submitChain.then(work, work);
+    this.submitChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    run.then(release, release);
+    return run;
+  }
+
   submitTask(callerId: string, request: TaskSubmitRequest): Promise<TaskSubmitResponse> {
-    return this.submitInternal(callerId, request);
+    return this.serializeSubmit(() => this.submitInternal(callerId, request));
   }
 
   submit(callerId: string, request: TaskSubmitRequest): Promise<TaskSubmitResponse> {
-    return this.submitInternal(callerId, request);
+    return this.serializeSubmit(() => this.submitInternal(callerId, request));
   }
 
   async getTask(callerId: string, taskId: string): Promise<TaskRecord> {
@@ -1318,11 +1823,7 @@ export class LlmGateway {
     ) {
       return { taskId, status: record.status, cancelled: false };
     }
-    const active = this.active.get(taskId);
-    if (active) {
-      active.cancelled = true;
-      active.controller.abort();
-    }
+    this.active.get(taskId)?.cancel();
     const cancelled = await this.queue.cancel(taskId);
     this.permissions.cancelTask(taskId, 'cancelled');
     const after = this.queue.getTask(taskId) ?? this.taskStore.get(taskId);
@@ -1371,17 +1872,82 @@ export class LlmGateway {
     if (!this.taskStore.isLoaded) {
       throw new GatewayError({ code: 'internal', message: 'Task store is not loaded' });
     }
-    if (this.periodTracker) {
-      this.periodTracker.rebuildFromTasks(this.taskStore.list(), this.clock());
-      this.periodInitialized = true;
+    await this.reconcileStalePermissions();
+    const summary = await this.queue.recover(this.taskStore.list());
+    if (this.isStoragePaused()) this.scheduleStorageRecoveryProbe();
+    await this.publishRecoveryStatus();
+    return summary;
+  }
+
+  /** Drains unresolved task transitions once storage is writable again and resumes admission. */
+  async reopenStorage(): Promise<boolean> {
+    this.clearStorageRecoveryTimer();
+    return this.attemptStorageRecovery();
+  }
+
+  private async reconcileStalePermissions(): Promise<void> {
+    for (const record of this.taskStore.listPermissionRecords()) {
+      if (record.status !== 'pending') continue;
+      const taskId = record.request.taskId;
+      if (this.active.has(taskId)) continue;
+      this.permissions.cancelTask(taskId, 'cancelled');
+      try {
+        await this.taskStore.clearPermissionsForTask(taskId);
+      } catch (error) {
+        this.queue.noteStorageFailure(error, {
+          operation: 'reconcile-permissions',
+          taskId,
+        });
+      }
+      if (this.options.projections) {
+        await this.options.projections.removePermissionById(record.request.id).catch((error) => {
+          this.report('permission-projection', error, taskId);
+        });
+      }
     }
-    return this.queue.recover(this.taskStore.list());
+  }
+
+  private isStorageUpdateError(error: unknown): boolean {
+    if (this.queue.isAdmissionPaused) return true;
+    const message = error instanceof Error ? error.message : '';
+    return message.startsWith('Task storage is unavailable');
+  }
+
+  private async updateRunContext(
+    context: TaskRunContext,
+    patch: Partial<TaskRecord>,
+    execution: TaskExecution,
+    operation: string,
+  ): Promise<void> {
+    for (;;) {
+      try {
+        await context.update(patch);
+        execution.throwRunUpdateAbort(context.signal);
+        if (this.isStoragePaused()) {
+          if (!(await this.waitForStorageRecovery(execution.signal))) {
+            execution.throwRunUpdateAbort(context.signal);
+          }
+        }
+        return;
+      } catch (error) {
+        if (!this.isStorageUpdateError(error)) throw error;
+        execution.throwRunUpdateAbort(context.signal);
+        this.report(operation, error, execution.taskId);
+        if (await this.waitForStorageRecovery(execution.signal)) continue;
+        execution.throwRunUpdateAbort(context.signal);
+        throw new GatewayError({
+          code: 'llm_unavailable',
+          message: 'Task storage is unavailable',
+          retryable: true,
+        });
+      }
+    }
   }
 
   private async attachWorkspace(
     record: TaskRecord,
     context: TaskRunContext,
-    state: GatewayActiveState,
+    execution: TaskExecution,
     isHarness: boolean,
   ): Promise<WorkspaceHandle | null> {
     const needsWorkspace = isHarness || record.request.workspace !== undefined;
@@ -1401,23 +1967,20 @@ export class LlmGateway {
       callerId: record.callerId,
       spec,
     });
-    state.workspace = handle;
-    await context.update({ workspaceId: handle.workspaceId });
+    execution.workspace = handle;
+    await this.updateRunContext(
+      context,
+      { workspaceId: handle.workspaceId },
+      execution,
+      'workspace-update',
+    );
     return handle;
-  }
-
-  private async ensureWorkspaceQuota(state: GatewayActiveState): Promise<void> {
-    if (!state.workspace || !this.options.workspace) return;
-    const quota = await this.options.workspace.checkQuota(state.taskId);
-    if (!quota.ok) {
-      throw new GatewayError({ code: quota.code, message: quota.message });
-    }
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity
   private async buildToolkit(
     record: TaskRecord,
-    state: GatewayActiveState,
+    execution: TaskExecution,
     providerConfig: ProviderConfig,
     capabilities: ProviderCapabilities,
     signal: AbortSignal,
@@ -1488,8 +2051,8 @@ export class LlmGateway {
         });
       }
     }
-    if (mcp && record.routeSnapshot.toolPolicy && state) {
-      const grantServers = Object.keys(state.effectiveGrants.mcpServers ?? {});
+    if (mcp && record.routeSnapshot.toolPolicy) {
+      const grantServers = Object.keys(execution.effectiveGrants.mcpServers ?? {});
       for (const serverId of grantServers) {
         const snapshot = mcp.getSnapshot(serverId);
         if (!snapshot || !snapshot.enabled) continue;
@@ -1534,10 +2097,10 @@ export class LlmGateway {
       registry,
       taskId: record.id,
       callerId: record.callerId,
-      workspaceId: state.workspace?.workspaceId ?? record.workspaceId ?? null,
+      workspaceId: execution.workspace?.workspaceId ?? record.workspaceId ?? null,
       signal,
       callerGrants: this.grants.getCallerGrants(record.callerId),
-      grants: state.effectiveGrants,
+      grants: execution.effectiveGrants,
       toolGroups: this.grants.getToolGroups(),
       providerToolPolicy: providerConfig.tools,
       toolPolicy: record.routeSnapshot.toolPolicy,
@@ -1556,190 +2119,6 @@ export class LlmGateway {
         }),
     });
     return toolkit;
-  }
-
-  private auditToolCall(
-    state: GatewayActiveState,
-    summary: import('@ophinion/protocol/llm').ToolCallSummary,
-    startedAt?: string,
-  ): void {
-    state.toolCalls.total += 1;
-    if (state.toolCalls.events.length < 64) state.toolCalls.events.push({ ...summary });
-    this.emitEvent(state.taskId, {
-      kind: 'tool_call_started',
-      taskId: state.taskId,
-      callId: summary.callId ?? `call-${state.toolCalls.total}`,
-      name: summary.name,
-      source: summary.source.kind,
-      category: summary.category,
-      at: startedAt ?? nowIso(this.clock),
-    });
-    this.emitEvent(state.taskId, {
-      kind: 'tool_call_finished',
-      taskId: state.taskId,
-      callId: summary.callId ?? `call-${state.toolCalls.total}`,
-      name: summary.name,
-      source: summary.source.kind,
-      category: summary.category,
-      durationMs: summary.durationMs,
-      status: summary.status,
-      at: nowIso(this.clock),
-    });
-    this.logger.info('llm.tool.call', {
-      taskId: state.taskId,
-      callId: summary.callId,
-      name: summary.name,
-      source: summary.source.kind,
-      category: summary.category,
-      durationMs: summary.durationMs,
-      status: summary.status,
-    });
-  }
-
-  private async authorizeToolPermission(
-    record: TaskRecord,
-    state: GatewayActiveState,
-    entry: TaskToolkitEntry,
-    call: ToolCall,
-    policy: ToolPolicy,
-    tracker: TaskBudgetTracker,
-  ): Promise<PermissionDecision> {
-    if (policyPreapprovesTool(policy, entry.tool, entry.wireName)) {
-      return { decision: 'allow', scope: 'once', via: 'preapproved' };
-    }
-    const ref: ToolRef =
-      entry.tool.source.kind === 'mcp'
-        ? { kind: 'mcp', server: entry.tool.source.serverId, tool: entry.tool.name }
-        : { kind: 'tool', name: entry.tool.name };
-    const started = this.clock();
-    const unattended =
-      typeof this.options.unattended === 'function'
-        ? this.options.unattended(record)
-        : this.options.unattended === true;
-    const decision = await this.permissions.authorize({
-      taskId: record.id,
-      callerId: record.callerId,
-      routeKey: this.activeMeta.get(record.id)?.routeKey,
-      source: entry.tool.source,
-      tool: ref,
-      wireName: entry.wireName,
-      category: entry.tool.category,
-      arguments: call.arguments,
-      policy,
-      deadlineAtMs: tracker.deadlineMs,
-      unattended,
-      signal: state.signal,
-    });
-    if (state.permissionRequested) {
-      const waitError = tracker.recordPermissionWait(Math.max(0, this.clock() - started));
-      if (waitError && decision.decision === 'allow') throw gatewayErrorFromEnvelope(waitError);
-    }
-    return decision;
-  }
-
-  // eslint-disable-next-line sonarjs/cognitive-complexity
-  private async executeModelToolCall(
-    record: TaskRecord,
-    state: GatewayActiveState,
-    toolkit: TaskToolkit,
-    call: ToolCall,
-    policy: ToolPolicy,
-    tracker: TaskBudgetTracker,
-  ): Promise<ToolResult> {
-    const startMs = this.clock();
-    const startedAt = nowIso(this.clock);
-    const entry = toolkit.entryFor(call.name);
-    const source: ToolSourceRef = entry?.tool.source ?? { kind: 'core' };
-    const category: ToolCategory = entry?.tool.category ?? 'other';
-    const finish = (
-      result: ToolResult,
-      status: import('@ophinion/protocol/llm').ToolCallSummary['status'],
-    ): ToolResult => {
-      this.auditToolCall(
-        state,
-        {
-          callId: call.id,
-          name: call.name,
-          source,
-          category,
-          durationMs: Math.max(0, this.clock() - startMs),
-          status,
-        },
-        startedAt,
-      );
-      return result;
-    };
-    if (state.signal.aborted) {
-      const error = state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled';
-      throw new GatewayError({
-        code: error,
-        message: state.deadlineExceeded
-          ? 'Task wall-clock deadline exceeded'
-          : 'Task was cancelled',
-      });
-    }
-    if (!entry) {
-      const resolved = await toolkit.execute(call, { signal: state.signal });
-      return finish(resolved, toolResultStatus(resolved));
-    }
-    const validation = entry.tool.validateArguments(call.arguments);
-    if (!validation.valid) {
-      return finish(
-        createToolErrorResult(
-          call.id,
-          'invalid_request',
-          this.redact(validation.message ?? 'Invalid tool arguments'),
-        ),
-        'failed',
-      );
-    }
-    const decision = await this.authorizeToolPermission(
-      record,
-      state,
-      entry,
-      call,
-      policy,
-      tracker,
-    );
-    if (decision.decision === 'deny') {
-      if (
-        decision.reason === 'permission_timeout' ||
-        decision.reason === 'deadline' ||
-        decision.reason === 'cancelled'
-      ) {
-        const code = permissionTimeoutErrorCode(decision.reason);
-        throw new GatewayError({ code, message: decision.message });
-      }
-      return finish(
-        createToolErrorResult(
-          call.id,
-          'permission_denied',
-          this.redact(decision.message || 'Permission denied'),
-        ),
-        'denied',
-      );
-    }
-    if (state.signal.aborted) {
-      throw new GatewayError({
-        code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-        message: state.deadlineExceeded
-          ? 'Task wall-clock deadline exceeded'
-          : 'Task was cancelled',
-      });
-    }
-    const result = await toolkit.execute(call, {
-      signal: state.signal,
-      timeoutMs: Math.max(1, Math.min(this.toolTimeoutMs, tracker.remainingWallMs())),
-    });
-    const bounded =
-      result.content.length > this.resultCapBytes
-        ? {
-            ...result,
-            content: truncateToolText(result.content, this.resultCapBytes).content,
-            truncated: true,
-          }
-        : result;
-    return finish(bounded, toolResultStatus(bounded));
   }
 
   private providerRuntimeDeps(): ProviderRuntimeDeps {
@@ -1825,611 +2204,84 @@ export class LlmGateway {
     }
   }
 
-  private getPricing(
-    model: CatalogModel | undefined,
-  ): import('@ophinion/protocol/llm').ModelPricing | null {
-    return model?.pricing ?? null;
-  }
-
-  private recordProviderUsage(
-    tracker: TaskBudgetTracker,
-    usage: import('@ophinion/protocol/llm').TaskUsage | null | undefined,
-    state: GatewayActiveState,
-    pricing: import('@ophinion/protocol/llm').ModelPricing | null,
-  ): TaskBudgetTracker {
-    if (!usage) {
-      state.usage = tracker.totals();
-      return tracker;
-    }
-    const report: ProviderUsageReport = {
-      inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens,
-      totalTokens: usage.totalTokens,
-      reportedCostUsd: usage.costKnown ? usage.costUsd : null,
-    };
-    const update = tracker.recordAttemptUsage(report, { pricing });
-    state.usage = update.totals;
-    if (update.error) throw gatewayErrorFromEnvelope(update.error);
-    return tracker;
-  }
-
-  private estimateInputBudget(
-    tracker: TaskBudgetTracker,
-    messages: readonly import('./providers/types.js').CanonicalMessage[],
-  ): void {
-    const estimate = estimateMessagesTokens(messages);
-    const error = tracker.checkInputTokens(estimate);
-    if (error) throw gatewayErrorFromEnvelope(error);
-  }
-
-  private appendStructuredInstruction(
-    messages: import('./providers/types.js').CanonicalMessage[],
-    schema: import('@ophinion/protocol/llm').JsonSchema,
-    capabilities: ProviderCapabilities,
-  ): void {
-    if (capabilities.structuredOutput) return;
-    messages.push({
-      role: 'system',
-      content: `Respond with a single JSON value matching this JSON Schema and no surrounding text: ${JSON.stringify(schema).slice(0, 16_384)}`,
-    });
-  }
-
-  private async validateStructuredResult(
-    record: TaskRecord,
-    tracker: TaskBudgetTracker,
-    initial: string | JsonValue,
-    generateRepair: (prompt: string) => Promise<string | JsonValue>,
-  ): Promise<JsonValue> {
-    const schema = record.request.responseSchema;
-    if (!schema) throw new Error('Response schema is not configured');
-    const session = new StructuredOutputSession({
-      schema,
-      budget: { checkDeadline: () => tracker.checkDeadline() },
-      deadlineMs: tracker.deadlineMs,
-      clock: this.clock,
-      canRepair: () => !tracker.checkDeadline() && tracker.remainingWallMs() > 0,
-    });
-    const result = await session.produce(initial, async (input) => {
-      const output = await generateRepair(input.prompt);
-      return output;
-    });
-    if (!result.ok) throw gatewayErrorFromEnvelope(this.envelopeFor(result.error));
-    return result.value;
-  }
-
-  // eslint-disable-next-line sonarjs/cognitive-complexity
   private async runModelAttempt(
     record: TaskRecord,
-    state: GatewayActiveState,
+    execution: TaskExecution,
+    harnessExecution: HarnessExecution,
     toolkit: TaskToolkit | null,
     config: ProviderConfig,
     model: CatalogModel,
     capabilities: ProviderCapabilities,
     policy: ToolPolicy,
-    signal: AbortSignal,
   ): Promise<{ result: TaskResult; usage: TaskRecord['usage'] }> {
-    const tracker = new TaskBudgetTracker({
-      budget: record.budget,
-      deadlineAt: record.deadlineAt,
-      acceptedAtMs: Date.parse(record.createdAt),
-      clock: this.clock,
-      pricing: this.getPricing(model),
-      ...(state.usage !== null ? { initialUsage: state.usage } : {}),
-    });
-    const pricing = this.getPricing(model);
     const client = this.createProviderClient(config);
-    const messages: import('./providers/types.js').CanonicalMessage[] = record.request.messages.map(
-      (message) => ({ ...message }),
-    );
-    const schema = record.request.responseSchema;
-    if (schema) this.appendStructuredInstruction(messages, schema, capabilities);
-    const definitions: ToolDefinition[] =
-      toolkit && capabilities.toolCalling ? toolkit.definitions() : [];
-    const responseSchema = schema && capabilities.structuredOutput ? schema : undefined;
-    let outputText = '';
-    let lastResponse: import('./providers/types.js').ProviderResponse | null = null;
-    const maxTurns = this.maxToolCalls + 1;
-    for (let turn = 0; turn < maxTurns; turn += 1) {
-      if (signal.aborted) {
-        throw new GatewayError({
-          code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-          message: state.deadlineExceeded
-            ? 'Task wall-clock deadline exceeded'
-            : 'Task was cancelled',
-        });
-      }
-      const deadlineError = tracker.checkDeadline();
-      if (deadlineError) throw gatewayErrorFromEnvelope(deadlineError);
-      this.estimateInputBudget(tracker, messages);
-      const remainingOutput = tracker.remainingOutputTokens;
-      const maxOutputTokens =
-        remainingOutput !== null
-          ? Math.max(1, Math.min(remainingOutput, model.maxOutputTokens ?? remainingOutput))
-          : model.maxOutputTokens;
-      const request: ProviderRequest = {
-        model: model.id,
-        messages,
-        ...(responseSchema !== undefined ? { responseSchema } : {}),
-        ...(definitions.length > 0 ? { tools: definitions } : {}),
-        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-      };
-      const response = await raceWithAbort(
-        client.generate(request, { signal }),
-        signal,
-        () =>
-          new GatewayError({
-            code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-            message: state.deadlineExceeded
-              ? 'Task wall-clock deadline exceeded'
-              : 'Task was cancelled',
-          }),
-        (error) => this.report('provider-late-error', error, record.id),
-      );
-      lastResponse = response;
-      this.recordProviderUsage(tracker, response.usage, state, pricing);
-      if (response.text.length > 0) {
-        outputText = response.text;
-        state.outputEmitted = true;
-      }
-      if (response.toolCalls.length === 0) break;
-      state.outputEmitted = true;
-      messages.push({
-        role: 'assistant',
-        content: response.text,
-        toolCalls: response.toolCalls,
-      });
-      for (const call of response.toolCalls) {
-        if (state.toolCalls.total >= this.maxToolCalls) {
-          throw new GatewayError({
-            code: 'llm_tool_limit',
-            message: `Tool call limit of ${this.maxToolCalls} reached`,
-            details: { limit: this.maxToolCalls },
-          });
-        }
-        const toolResult = await this.executeModelToolCall(
-          record,
-          state,
-          toolkit as TaskToolkit,
-          call,
-          policy,
-          tracker,
-        );
-        state.toolCalled = true;
-        messages.push(messageForToolCall(call, toolResult));
-        await this.ensureWorkspaceQuota(state);
-      }
-    }
-    if (!lastResponse) {
-      throw new GatewayError({
-        code: 'provider_protocol_error',
-        message: 'Provider returned no response',
-      });
-    }
-    let structured: JsonValue | undefined;
-    if (schema) {
-      const initial = lastResponse.structured !== undefined ? lastResponse.structured : outputText;
-      structured = await this.validateStructuredResult(record, tracker, initial, async (prompt) => {
-        if (signal.aborted) {
-          throw new GatewayError({
-            code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-            message: state.deadlineExceeded
-              ? 'Task wall-clock deadline exceeded'
-              : 'Task was cancelled',
-          });
-        }
-        this.estimateInputBudget(tracker, [{ role: 'user', content: prompt }]);
-        const repairMessages = [...messages, { role: 'user' as const, content: prompt }];
-        const repairRequest: ProviderRequest = {
-          model: model.id,
-          messages: repairMessages,
-          ...(responseSchema !== undefined ? { responseSchema } : {}),
-          ...(maxOutputTokensForRepair(tracker, model) !== undefined
-            ? { maxOutputTokens: maxOutputTokensForRepair(tracker, model) }
-            : {}),
-        };
-        const repaired = await raceWithAbort(
-          client.generate(repairRequest, { signal }),
-          signal,
-          () =>
-            new GatewayError({
-              code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-              message: state.deadlineExceeded
-                ? 'Task wall-clock deadline exceeded'
-                : 'Task was cancelled',
-            }),
-          (error) => this.report('provider-repair-late-error', error, record.id),
-        );
-        this.recordProviderUsage(tracker, repaired.usage, state, pricing);
-        return repaired.structured !== undefined ? repaired.structured : repaired.text;
-      });
-    }
-    const text = finalResultText(outputText, structured);
-    const result: TaskResult = {
-      text,
-      ...(structured !== undefined ? { structured } : {}),
-      usage: tracker.totals(),
-    };
-    return { result, usage: result.usage };
+    return new ModelToolLoop({
+      record,
+      execution,
+      client,
+      model,
+      capabilities,
+      policy,
+      toolkit,
+      maxToolCalls: this.maxToolCalls,
+      toolTimeoutMs: this.toolTimeoutMs,
+      resultCapBytes: this.resultCapBytes,
+      clock: this.clock,
+      redact: (text) => this.redact(text),
+      report: (operation, error, taskId) => this.report(operation, error, taskId),
+      authorizePermission: (request) => this.authorizeAttemptPermission(record, execution, request),
+      ensureWorkspaceQuota: () => harnessExecution.ensureWorkspaceQuota(),
+      toGatewayError: (error) => gatewayErrorFromEnvelope(this.envelopeFor(error)),
+    }).run();
   }
 
-  // eslint-disable-next-line sonarjs/cognitive-complexity
-  private async runHarnessAttempt(
+  private authorizeAttemptPermission(
     record: TaskRecord,
-    state: GatewayActiveState,
-    toolkit: TaskToolkit | null,
-    config: ProviderConfig,
-    model: CatalogModel,
-    capabilities: ProviderCapabilities,
-    policy: ToolPolicy,
-    signal: AbortSignal,
-  ): Promise<{ result: TaskResult; usage: TaskRecord['usage'] }> {
-    const adapter = this.resolveHarnessAdapter(config);
-    if (!adapter) {
-      throw new GatewayError({
-        code: 'provider_config_invalid',
-        message: `No harness adapter for provider type ${config.type}`,
-      });
-    }
-    const tracker = new TaskBudgetTracker({
-      budget: record.budget,
-      deadlineAt: record.deadlineAt,
-      acceptedAtMs: Date.parse(record.createdAt),
-      clock: this.clock,
-      pricing: this.getPricing(model),
-      ...(state.usage !== null ? { initialUsage: state.usage } : {}),
+    execution: TaskExecution,
+    request: AttemptPermissionRequest,
+  ): Promise<PermissionDecision> {
+    return this.permissions.authorize({
+      taskId: record.id,
+      callerId: record.callerId,
+      routeKey: this.activeMeta.get(record.id)?.routeKey ?? execution.routeKey,
+      source: request.source,
+      tool: request.tool,
+      wireName: request.wireName,
+      category: request.category,
+      arguments: request.arguments,
+      policy: request.policy,
+      deadlineAtMs: request.tracker.deadlineMs,
+      unattended:
+        typeof this.options.unattended === 'function'
+          ? this.options.unattended(record)
+          : this.options.unattended === true,
+      signal: request.signal,
     });
-    const pricing = this.getPricing(model);
-    let endpoint: { url: string; token: string; serverName: string } | undefined;
-    if (
-      toolkit &&
-      toolkit.size > 0 &&
-      capabilities.coreMcpTools &&
-      this.options.tokenRegistry &&
-      this.options.mcpEndpoint
-    ) {
-      const endpointUrl = this.options.mcpEndpointUrl ?? 'http://127.0.0.1/internal/mcp';
-      const registered = this.options.mcpEndpoint.registerTask({
-        taskId: record.id,
-        toolkit,
-        signal,
-        deadlineAt: tracker.deadlineMs,
-        requestPermission: async (request, context) => {
-          const ref: ToolRef =
-            request.source.kind === 'mcp' && request.source.serverId !== undefined
-              ? {
-                  kind: 'mcp',
-                  server: request.source.serverId,
-                  tool: request.tool.name,
-                }
-              : { kind: 'tool', name: request.tool.name };
-          const decision = await this.permissions.authorize({
-            taskId: record.id,
-            callerId: record.callerId,
-            routeKey: this.activeMeta.get(record.id)?.routeKey,
-            source: request.source,
-            tool: ref,
-            wireName: request.wireName,
-            category: request.category,
-            arguments: request.arguments,
-            policy,
-            deadlineAtMs: tracker.deadlineMs,
-            unattended:
-              typeof this.options.unattended === 'function'
-                ? this.options.unattended(record)
-                : this.options.unattended === true,
-            signal: context.signal,
-          });
-          if (decision.decision === 'allow') return { allow: true };
-          if (
-            decision.reason === 'permission_timeout' ||
-            decision.reason === 'deadline' ||
-            decision.reason === 'cancelled'
-          ) {
-            state.permissionInterrupted = true;
-            state.permissionErrorCode = permissionTimeoutErrorCode(decision.reason);
-          }
-          return {
-            allow: false,
-            message: this.redact(decision.message || 'Permission denied'),
-            errorCode: 'permission_denied',
-          };
-        },
-      });
-      state.endpointToken = true;
-      endpoint = { url: endpointUrl, token: registered.token, serverName: 'ophinion' };
-    }
-    const harnessWorkspacePath = state.workspace?.path;
-    if (!harnessWorkspacePath) {
-      throw new GatewayError({
-        code: 'workspace_limit',
-        message: 'Harness task has no provisioned workspace',
-      });
-    }
-    const harnessController = new AbortController();
-    let capExceeded = false;
-    let workspaceLimitError: GatewayError | null = null;
-    let harnessStarts = state.toolCalls.total;
-    const abortHarnessFromParent = (): void => {
-      if (!harnessController.signal.aborted) harnessController.abort(signal.reason);
-    };
-    if (signal.aborted) abortHarnessFromParent();
-    else signal.addEventListener('abort', abortHarnessFromParent, { once: true });
-    const onCanonicalEvent = (
-      event: import('./providers/harness-process.js').HarnessCanonicalEvent,
-    ): void => {
-      if (event.type === 'tool_call_finished' && state.workspace && this.options.workspace) {
-        void this.options.workspace
-          .checkQuota(record.id)
-          .then((quota) => {
-            if (quota.ok || harnessController.signal.aborted) return;
-            workspaceLimitError = new GatewayError({ code: quota.code, message: quota.message });
-            harnessController.abort(workspaceLimitError);
-          })
-          .catch((error) => this.report('harness-workspace-quota', error, record.id));
-        return;
-      }
-      if (event.type !== 'tool_call_started') return;
-      harnessStarts += 1;
-      if (harnessStarts > this.maxToolCalls && !capExceeded) {
-        capExceeded = true;
-        harnessController.abort(
-          new GatewayError({
-            code: 'llm_tool_limit',
-            message: `Tool call limit of ${this.maxToolCalls} reached`,
-            details: { limit: this.maxToolCalls },
-          }),
-        );
-      }
-    };
-    const basePort = this.options.harnessRunDeps?.port ?? createNodeProcessPort();
-    const killGraceMs =
-      this.options.harnessRunDeps?.killGraceMs ??
-      (typeof config.settings.killGraceMs === 'number' ? config.settings.killGraceMs : 1000);
-    const cancelPort = createCancelablePort(
-      basePort,
-      harnessController.signal,
-      this.scheduler,
-      killGraceMs,
-    );
-    state.harnessPortCleanup = cancelPort.cleanup;
-    const tier =
-      record.routeSnapshot.toolPolicy.harnessTier ??
-      record.request.tools?.harnessTier ??
-      'no_tools';
-    const harnessTask: HarnessRunTask = {
-      prompt: record.request.messages
-        .map((message) => `${message.role}: ${message.content}`)
-        .join('\n\n'),
-      cwd: harnessWorkspacePath,
-      tier,
-      network: state.effectiveGrants.network === true,
-      preapproved: this.nativePreapprovals(toolkit, record.routeSnapshot.toolPolicy),
-      ...(endpoint !== undefined ? { mcpEndpoint: endpoint } : {}),
-      model: record.routeSnapshot.model,
-      ...(record.request.responseSchema !== undefined
-        ? { responseSchema: record.request.responseSchema }
-        : {}),
-      timeoutMs: Math.max(1, tracker.remainingWallMs()),
-      signal: harnessController.signal,
-    };
-    const permissionHandler = async (
-      request: HarnessPermissionHandlerRequest,
-    ): Promise<HarnessPermissionDecision> => {
-      let parsedArguments: unknown;
-      if (request.argumentsPreview !== undefined) {
-        try {
-          parsedArguments = JSON.parse(request.argumentsPreview) as unknown;
-        } catch {
-          parsedArguments = undefined;
-        }
-      }
-      const started = this.clock();
-      const decision = await this.permissions.authorize({
-        taskId: record.id,
-        callerId: record.callerId,
-        routeKey: this.activeMeta.get(record.id)?.routeKey,
-        source: { kind: request.source } as ToolSourceRef,
-        tool: request.tool,
-        wireName: request.wireName,
-        category: request.category,
-        arguments: parsedArguments,
-        policy,
-        deadlineAtMs: tracker.deadlineMs,
-        unattended:
-          typeof this.options.unattended === 'function'
-            ? this.options.unattended(record)
-            : this.options.unattended === true,
-        signal: harnessController.signal,
-      });
-      if (state.permissionRequested) {
-        tracker.recordPermissionWait(Math.max(0, this.clock() - started));
-      }
-      if (decision.decision === 'allow') return { decision: 'allow' };
-      if (
-        decision.reason === 'permission_timeout' ||
-        decision.reason === 'deadline' ||
-        decision.reason === 'cancelled'
-      ) {
-        state.permissionInterrupted = true;
-        state.permissionErrorCode = permissionTimeoutErrorCode(decision.reason);
-      }
-      return { decision: 'deny', message: this.redact(decision.message || 'Permission denied') };
-    };
-    const runDeps: HarnessRunDeps = {
-      ...this.options.harnessRunDeps,
-      port: cancelPort.port,
-      permissionHandler,
-      onCanonicalEvent,
-      ...(this.options.harnessRunDeps?.reporter !== undefined
-        ? { reporter: this.options.harnessRunDeps.reporter }
-        : {}),
-    };
-    let outcome;
-    try {
-      outcome = await raceWithAbort(
-        adapter.run(harnessTask, runDeps),
-        harnessController.signal,
-        () =>
-          capExceeded
-            ? new GatewayError({
-                code: 'llm_tool_limit',
-                message: `Tool call limit of ${this.maxToolCalls} reached`,
-                details: { limit: this.maxToolCalls },
-              })
-            : (workspaceLimitError ??
-              new GatewayError({
-                code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-                message: state.deadlineExceeded
-                  ? 'Task wall-clock deadline exceeded'
-                  : 'Task was cancelled',
-              })),
-        (error) => this.report('harness-late-error', error, record.id),
-      );
-    } finally {
-      signal.removeEventListener('abort', abortHarnessFromParent);
-      cancelPort.cleanup();
-      state.harnessPortCleanup = null;
-    }
-    let eventToolCalls = 0;
-    for (const event of outcome.events) {
-      if (event.type === 'tool_call_started') {
-        eventToolCalls += 1;
-      } else if (event.type === 'tool_call_finished') {
-        this.auditToolCall(state, {
-          callId: event.callId,
-          name: event.name,
-          source: event.source,
-          category: event.category,
-          durationMs: event.durationMs,
-          status: event.status,
-        });
-      }
-    }
-    const totalToolCalls = Math.max(outcome.toolCallCount, eventToolCalls);
-    if (totalToolCalls > state.toolCalls.total) {
-      state.toolCalls.total = totalToolCalls;
-      this.logger.info('llm.harness.tool_summary', {
-        taskId: record.id,
-        total: totalToolCalls,
-      });
-    }
-    if (totalToolCalls > this.maxToolCalls) {
-      throw new GatewayError({
-        code: 'llm_tool_limit',
-        message: `Tool call limit of ${this.maxToolCalls} reached`,
-        details: { limit: this.maxToolCalls },
-      });
-    }
-    this.recordProviderUsage(tracker, outcome.usage, state, pricing);
-    if (state.permissionErrorCode !== null) {
-      throw new GatewayError({
-        code: state.permissionErrorCode,
-        message: permissionErrorMessage(state.permissionErrorCode),
-      });
-    }
-    if (outcome.cancelled || signal.aborted) {
-      throw new GatewayError({
-        code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-        message: state.deadlineExceeded
-          ? 'Task wall-clock deadline exceeded'
-          : 'Task was cancelled',
-      });
-    }
-    if (outcome.timedOut) {
-      throw new GatewayError({ code: 'llm_timeout', message: 'Harness timed out' });
-    }
-    if (!outcome.ok || outcome.final === null) {
-      const error = outcome.error
-        ? gatewayErrorFromEnvelope(outcome.error)
-        : new GatewayError({ code: 'internal', message: 'Harness produced no result' });
-      throw error;
-    }
-    if (outcome.final.text.length > 0) state.outputEmitted = true;
-    if (state.toolCalls.total > 0) state.toolCalled = true;
-    await this.ensureWorkspaceQuota(state);
-    let structured: JsonValue | undefined;
-    if (record.request.responseSchema) {
-      const initial = outcome.final.structured ?? outcome.final.text;
-      structured = await this.validateStructuredResult(record, tracker, initial, async (prompt) => {
-        if (signal.aborted) {
-          throw new GatewayError({
-            code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-            message: state.deadlineExceeded
-              ? 'Task wall-clock deadline exceeded'
-              : 'Task was cancelled',
-          });
-        }
-        const repairTask: HarnessRunTask = {
-          ...harnessTask,
-          prompt,
-          tier: 'no_tools',
-          network: false,
-          preapproved: [],
-          mcpEndpoint: undefined,
-          timeoutMs: Math.max(1, tracker.remainingWallMs()),
-        };
-        const repaired = await raceWithAbort(
-          adapter.run(repairTask, {
-            ...runDeps,
-            port: createCancelablePort(basePort, signal, this.scheduler, killGraceMs).port,
-          }),
-          signal,
-          () =>
-            new GatewayError({
-              code: state.deadlineExceeded ? 'llm_timeout' : 'llm_cancelled',
-              message: state.deadlineExceeded
-                ? 'Task wall-clock deadline exceeded'
-                : 'Task was cancelled',
-            }),
-          (error) => this.report('harness-repair-late-error', error, record.id),
-        );
-        this.recordProviderUsage(tracker, repaired.usage, state, pricing);
-        return repaired.final?.structured !== undefined
-          ? repaired.final.structured
-          : (repaired.final?.text ?? '');
-      });
-    }
-    const text = finalResultText(outcome.final.text, structured);
-    const result: TaskResult = {
-      text,
-      ...(structured !== undefined ? { structured } : {}),
-      usage: tracker.totals(),
-    };
-    return { result, usage: result.usage };
   }
 
   private async attemptWithProvider(
     record: TaskRecord,
-    state: GatewayActiveState,
+    execution: TaskExecution,
+    harnessExecution: HarnessExecution,
     config: ProviderConfig,
     model: CatalogModel,
     capabilities: ProviderCapabilities,
     policy: ToolPolicy,
     toolkit: TaskToolkit | null,
-    signal: AbortSignal,
   ): Promise<{ result: TaskResult; usage: TaskRecord['usage'] }> {
     const adapter = this.resolveHarnessAdapter(config);
     if (adapter) {
-      return this.runHarnessAttempt(
-        record,
-        state,
-        toolkit,
-        config,
-        model,
-        capabilities,
-        policy,
-        signal,
-      );
+      return harnessExecution.run(adapter, config, model, capabilities, policy, toolkit);
     }
     return this.runModelAttempt(
       record,
-      state,
+      execution,
+      harnessExecution,
       toolkit,
       config,
       model,
       capabilities,
       policy,
-      signal,
     );
   }
 
@@ -2514,56 +2366,56 @@ export class LlmGateway {
     return { config, model, capabilities: snapshot.capabilities };
   }
 
-  private nativePreapprovals(toolkit: TaskToolkit | null, policy: ToolPolicy): ToolRef[] {
-    if (!toolkit) return policy.preapproved;
-    const entries = toolkit.entries();
-    return policy.preapproved.map((ref) => {
-      const entry = entries.find((candidate) =>
-        matchesToolRef(ref, candidate.tool, candidate.wireName),
-      );
-      return entry ? { kind: 'tool' as const, name: entry.wireName } : ref;
-    });
-  }
-
   private async runTask(record: TaskRecord, context: TaskRunContext): Promise<TaskRunOutcome> {
-    const controller = new AbortController();
-    const state: GatewayActiveState = {
-      taskId: record.id,
-      callerId: record.callerId,
-      routeKey: this.activeMeta.get(record.id)?.routeKey ?? this.deriveRouteKey(record.purpose),
-      controller,
-      deadlineTimer: null,
-      deadlineExceeded: false,
-      cancelled: false,
-      signal: controller.signal,
-      toolCalls: cloneToolSummary(record.toolCalls),
-      permissionSummary: { ...record.permissionSummary },
-      permissionRequested: false,
-      permissionInterrupted: false,
-      outputEmitted: false,
-      toolCalled: false,
-      usage: record.usage,
-      workspace: null,
-      toolkit: null,
-      endpointToken: false,
-      harnessPortCleanup: null,
+    const recoveredRouteKey = record.routeSnapshot.routeKey ?? this.deriveRouteKey(record.purpose);
+    const routeKey = this.activeMeta.get(record.id)?.routeKey ?? recoveredRouteKey;
+    let executionRef: TaskExecution | null = null;
+    const execution = new TaskExecution({
+      record,
+      routeKey,
       effectiveGrants: {},
-      permissionErrorCode: null,
-    };
-    let cleanupParent: (() => void) | null = null;
-    this.active.set(record.id, state);
+      clock: this.clock,
+      scheduler: this.scheduler,
+      emitEvent: (taskId, event) => this.emitEvent(taskId, event),
+      logger: this.logger,
+      admitPeriod: () => this.admitExternalDispatch(),
+      settleUsage: (delta) => this.settleProviderUsage(delta),
+      persistUsage: async (usage) => {
+        if (!executionRef) return;
+        await this.updateRunContext(context, { usage }, executionRef, 'usage-update');
+      },
+    });
+    executionRef = execution;
+    this.active.set(record.id, execution);
     let grantsDenied = false;
     if (!this.activeMeta.has(record.id)) {
-      const routeKey = state.routeKey;
       const metaResolution = this.computeEffectiveGrants(record, routeKey);
       if (metaResolution) {
-        state.effectiveGrants = metaResolution;
+        execution.effectiveGrants = metaResolution;
+        this.activeMeta.set(record.id, { routeKey, effectiveGrants: metaResolution });
       } else {
         grantsDenied = true;
       }
     } else {
-      state.effectiveGrants = this.activeMeta.get(record.id)?.effectiveGrants ?? {};
+      execution.effectiveGrants = this.activeMeta.get(record.id)?.effectiveGrants ?? {};
     }
+    const harnessExecution = new HarnessExecution({
+      record,
+      execution,
+      scheduler: this.scheduler,
+      clock: this.clock,
+      logger: this.logger,
+      maxToolCalls: this.maxToolCalls,
+      report: (operation, error, taskId) => this.report(operation, error, taskId),
+      redact: (text) => this.redact(text),
+      authorizePermission: (request) => this.authorizeAttemptPermission(record, execution, request),
+      workspace: this.options.workspace,
+      mcpEndpoint: this.options.mcpEndpoint,
+      mcpEndpointUrl: this.options.mcpEndpointUrl,
+      tokenRegistry: this.options.tokenRegistry,
+      harnessRunDeps: this.options.harnessRunDeps,
+      toGatewayError: (error) => gatewayErrorFromEnvelope(this.envelopeFor(error)),
+    });
     let retryOutcome = false;
     // eslint-disable-next-line sonarjs/cognitive-complexity
     const runPromise = (async (): Promise<TaskRunOutcome> => {
@@ -2578,8 +2430,7 @@ export class LlmGateway {
             }),
           };
         }
-        const deadlineMs = Date.parse(record.deadlineAt);
-        const remaining = Math.max(0, deadlineMs - this.clock());
+        const remaining = execution.remainingMs(record.deadlineAt);
         if (remaining <= 0) {
           return {
             kind: 'failed',
@@ -2590,24 +2441,8 @@ export class LlmGateway {
             }),
           };
         }
-        this.checkSpendingCap(state.usage);
-        state.deadlineTimer = this.scheduler.setTimeout(() => {
-          if (controller.signal.aborted) return;
-          state.deadlineExceeded = true;
-          controller.abort(
-            new GatewayError({
-              code: 'llm_timeout',
-              message: 'Task wall-clock deadline exceeded',
-            }),
-          );
-        }, remaining);
-        const onParentAbort = (): void => {
-          state.cancelled = true;
-          if (!controller.signal.aborted) controller.abort(context.signal.reason);
-        };
-        if (context.signal.aborted) onParentAbort();
-        else context.signal.addEventListener('abort', onParentAbort, { once: true });
-        cleanupParent = (): void => context.signal.removeEventListener('abort', onParentAbort);
+        await this.admitExternalDispatch();
+        execution.start(remaining, context.signal);
 
         const providerConfig = this.providers.getConfig(record.routeSnapshot.configId);
         if (!providerConfig || !providerConfig.enabled) {
@@ -2648,19 +2483,20 @@ export class LlmGateway {
             return fallbackConfig !== null && this.resolveHarnessAdapter(fallbackConfig) !== null;
           });
         try {
-          await this.attachWorkspace(record, context, state, anyHarness);
-          await this.ensureWorkspaceQuota(state);
+          await this.attachWorkspace(record, context, execution, anyHarness);
+          await harnessExecution.ensureWorkspaceQuota();
         } catch (error) {
+          if (execution.cancelled || context.signal.aborted) return { kind: 'cancelled' };
           return { kind: 'failed', error: this.envelopeFor(error) };
         }
         const toolkit = await this.buildToolkit(
           record,
-          state,
+          execution,
           providerConfig,
           capabilities,
-          controller.signal,
+          execution.signal,
         );
-        state.toolkit = toolkit;
+        execution.toolkit = toolkit;
         let activeToolkit = toolkit;
 
         const attemptOnce = async (
@@ -2674,13 +2510,13 @@ export class LlmGateway {
           try {
             const outcome = await this.attemptWithProvider(
               record,
-              state,
+              execution,
+              harnessExecution,
               config,
               attemptModel,
               attemptCapabilities,
               attemptPolicy,
               activeToolkit,
-              controller.signal,
             );
             this.logger.info('llm.task.attempt', {
               taskId: record.id,
@@ -2718,9 +2554,12 @@ export class LlmGateway {
         }
         if (!result && lastError) {
           if (
-            state.deadlineExceeded ||
+            execution.deadlineExceeded ||
             (lastError.code === 'llm_timeout' && context.signal.aborted)
           ) {
+            await context
+              .update(execution.contextUpdatePatch())
+              .catch((updateError) => this.report('deadline-update', updateError, record.id));
             return {
               kind: 'failed',
               error: this.envelopeFor(
@@ -2731,7 +2570,7 @@ export class LlmGateway {
               ),
             };
           }
-          if (state.cancelled || context.signal.aborted) {
+          if (execution.cancelled || context.signal.aborted) {
             return { kind: 'cancelled' };
           }
           const hasFallback = record.routeSnapshot.fallbacks.length > 0;
@@ -2740,41 +2579,37 @@ export class LlmGateway {
             attemptsMade: record.attempts,
             deadlineAt: record.deadlineAt,
             now: this.clock(),
-            outputEmitted: state.outputEmitted,
-            toolCalled: state.toolCalled,
-            permissionInterrupted: state.permissionInterrupted,
-            permissionRequested: state.permissionRequested,
+            outputEmitted: execution.outputEmitted,
+            toolCalled: execution.toolCalled,
+            permissionInterrupted: execution.permissionInterrupted,
+            permissionRequested: execution.permissionRequested,
             hasFallback,
             workspace: record.request.workspace,
           });
           if (decision.action === 'retry') {
             retryOutcome = true;
             await context
-              .update({
-                toolCalls: cloneToolSummary(state.toolCalls),
-                permissionSummary: { ...state.permissionSummary },
-                ...(state.usage !== null ? { usage: state.usage } : {}),
-              })
+              .update(execution.contextUpdatePatch())
               .catch((updateError) => this.report('retry-update', updateError, record.id));
             return { kind: 'retry', error: lastError, delayMs: decision.delayMs };
           }
           if (decision.action === 'fallback') {
             for (const [index, fallback] of record.routeSnapshot.fallbacks.entries()) {
-              if (state.deadlineExceeded || context.signal.aborted) break;
+              if (execution.deadlineExceeded || context.signal.aborted) break;
               const runtime = this.fallbackRuntime(record, fallback);
               if (!runtime) continue;
               try {
-                this.checkSpendingCap(state.usage);
+                await this.admitExternalDispatch();
                 const fallbackToolkit = await this.buildToolkit(
                   record,
-                  state,
+                  execution,
                   runtime.config,
                   runtime.capabilities,
-                  controller.signal,
+                  execution.signal,
                 );
                 if (activeToolkit && activeToolkit !== fallbackToolkit) activeToolkit.clear();
                 activeToolkit = fallbackToolkit;
-                state.toolkit = fallbackToolkit;
+                execution.toolkit = fallbackToolkit;
                 result = await attemptOnce(
                   runtime.config,
                   runtime.model,
@@ -2782,8 +2617,7 @@ export class LlmGateway {
                   policy,
                   `fallback-${index + 1}`,
                 );
-                state.toolCalled = false;
-                state.outputEmitted = false;
+                execution.resetRunFlags();
                 break;
               } catch (error) {
                 lastError = this.envelopeFor(error);
@@ -2809,87 +2643,55 @@ export class LlmGateway {
               retryable: false,
             });
           await context
-            .update({
-              toolCalls: cloneToolSummary(state.toolCalls),
-              permissionSummary: { ...state.permissionSummary },
-              ...(state.usage !== null ? { usage: state.usage } : {}),
-            })
+            .update(execution.contextUpdatePatch())
             .catch((updateError) => this.report('failure-update', updateError, record.id));
           return { kind: 'failed', error };
         }
-        await context.update({
-          result: result.result,
-          usage: result.usage,
-          toolCalls: cloneToolSummary(state.toolCalls),
-          permissionSummary: { ...state.permissionSummary },
-          workspaceId: state.workspace?.workspaceId ?? record.workspaceId ?? null,
-          error: null,
-        });
+        await this.updateRunContext(
+          context,
+          {
+            result: result.result,
+            usage: result.usage,
+            toolCalls: execution.snapshotToolCalls(),
+            permissionSummary: { ...execution.permissionSummary },
+            workspaceId: execution.workspace?.workspaceId ?? record.workspaceId ?? null,
+            error: null,
+          },
+          execution,
+          'result-update',
+        );
         return { kind: 'done' };
       } catch (error) {
-        if (state.deadlineExceeded) {
+        if (execution.deadlineExceeded) {
           const deadlineFailure = createLlmErrorEnvelope({
             code: 'llm_timeout',
             message: 'Task wall-clock deadline exceeded',
             retryable: false,
           });
           await context
-            .update({
-              toolCalls: cloneToolSummary(state.toolCalls),
-              permissionSummary: { ...state.permissionSummary },
-              ...(state.usage !== null ? { usage: state.usage } : {}),
-            })
+            .update(execution.contextUpdatePatch())
             .catch((updateError) => this.report('deadline-update', updateError, record.id));
           return { kind: 'failed', error: deadlineFailure };
         }
-        if (state.cancelled || context.signal.aborted) return { kind: 'cancelled' };
+        if (execution.cancelled || context.signal.aborted) return { kind: 'cancelled' };
         const failure = this.envelopeFor(error);
         await context
-          .update({
-            toolCalls: cloneToolSummary(state.toolCalls),
-            permissionSummary: { ...state.permissionSummary },
-            ...(state.usage !== null ? { usage: state.usage } : {}),
-          })
+          .update(execution.contextUpdatePatch())
           .catch((updateError) => this.report('failure-update', updateError, record.id));
         return { kind: 'failed', error: failure };
       } finally {
-        if (state.deadlineTimer !== null) {
-          this.scheduler.clearTimeout(state.deadlineTimer);
-          state.deadlineTimer = null;
-        }
-        state.harnessPortCleanup?.();
-        state.harnessPortCleanup = null;
-        if (state.toolkit) {
-          if (state.endpointToken && this.options.mcpEndpoint) {
-            this.options.mcpEndpoint.endTask(record.id);
-          }
-          state.toolkit.clear();
-        }
-        if (state.workspace && this.options.workspace) {
-          try {
-            await this.options.workspace.release(record.id);
-          } catch (error) {
-            this.report('workspace-release', error, record.id);
-          }
-          state.workspace = null;
-        }
-        cleanupParent?.();
-        cleanupParent = null;
-        this.active.delete(record.id);
-        if (!retryOutcome) {
-          this.permissions.releaseTask(record.id);
-          this.grants.unbindTask(record.id);
-          this.activeMeta.delete(record.id);
-          if (this.periodTracker && state.usage) {
-            this.periodTracker.recordCost(
-              {
-                ...(state.usage.costUsd !== null ? { costUsd: state.usage.costUsd } : {}),
-                costKnown: state.usage.costKnown,
-              },
-              this.clock(),
-            );
-          }
-        }
+        await execution.finalize({
+          retryOutcome,
+          cleanupResources: () => harnessExecution.cleanup(),
+          removeActive: () => {
+            this.active.delete(record.id);
+          },
+          releaseBindings: () => {
+            this.permissions.releaseTask(record.id);
+            this.grants.unbindTask(record.id);
+            this.activeMeta.delete(record.id);
+          },
+        });
       }
     })();
     this.activeRunPromises.add(runPromise);
@@ -2935,19 +2737,18 @@ export class LlmGateway {
     this.shuttingDown = true;
     // eslint-disable-next-line sonarjs/cognitive-complexity
     this.shutdownPromise = (async () => {
+      this.clearStorageRecoveryTimer();
+      this.resolveStorageRecoveryWaiters(false);
+      if (this.storageRecoveryInFlight) {
+        try {
+          await this.storageRecoveryInFlight;
+        } catch (error) {
+          this.report('shutdown-storage-recovery', error);
+        }
+      }
       const activeIds = new Set<string>([...this.active.keys(), ...this.queueActiveIds()]);
       for (const taskId of activeIds) {
-        const state = this.active.get(taskId);
-        if (state) {
-          state.cancelled = true;
-          state.controller.abort();
-          if (state.deadlineTimer !== null) {
-            this.scheduler.clearTimeout(state.deadlineTimer);
-            state.deadlineTimer = null;
-          }
-          state.harnessPortCleanup?.();
-          state.harnessPortCleanup = null;
-        }
+        this.active.get(taskId)?.cancelForShutdown();
         try {
           await this.queue.cancel(taskId);
         } catch (error) {
@@ -3006,7 +2807,9 @@ export class LlmGateway {
       }
       this.unsubscribePermissions();
       this.unsubscribeGrants();
+      this.eventSubscriptions.close();
       for (const buffer of this.eventBuffers.values()) buffer.close();
+      this.lastStatus.clear();
     })();
     return this.shutdownPromise;
   }
@@ -3035,46 +2838,6 @@ function workspaceErrorCode(code: WorkspaceError['code']): LlmErrorCode {
     default:
       return 'internal';
   }
-}
-
-function toolResultStatus(result: ToolResult): 'succeeded' | 'denied' | 'failed' {
-  if (!result.isError) return 'succeeded';
-  if (result.errorCode === 'permission_denied' || result.errorCode === 'unauthorized')
-    return 'denied';
-  return 'failed';
-}
-
-function permissionTimeoutErrorCode(
-  reason: 'permission_timeout' | 'deadline' | 'cancelled',
-): LlmErrorCode {
-  if (reason === 'deadline') return 'llm_timeout';
-  if (reason === 'cancelled') return 'llm_cancelled';
-  return 'llm_permission_timeout';
-}
-
-function permissionErrorMessage(code: LlmErrorCode): string {
-  if (code === 'llm_timeout') return 'Task deadline reached while awaiting permission';
-  if (code === 'llm_cancelled') return 'Task was cancelled while awaiting permission';
-  return 'Permission request timed out';
-}
-
-function finalResultText(text: string, structured: JsonValue | undefined): string {
-  if (text.length > 0) return text.slice(0, LLM_TASK_RESULT_MAX_LENGTH);
-  if (structured !== undefined) {
-    return JSON.stringify(structured).slice(0, LLM_TASK_RESULT_MAX_LENGTH);
-  }
-  return '';
-}
-
-function maxOutputTokensForRepair(
-  tracker: TaskBudgetTracker,
-  model: CatalogModel,
-): number | undefined {
-  const remaining = tracker.remainingOutputTokens;
-  if (remaining !== null) {
-    return Math.max(1, Math.min(remaining, model.maxOutputTokens ?? remaining));
-  }
-  return model.maxOutputTokens;
 }
 
 function isToolOrGatewayCode(code: string): boolean {

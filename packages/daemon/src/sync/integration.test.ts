@@ -7,7 +7,10 @@
  */
 
 import { describe, expect, test } from 'vitest';
-import type { SyncResponsePayload } from '@ophinion/protocol/sync/descriptor';
+import type {
+  SyncResponsePayload,
+  SyncTransactionRequest,
+} from '@ophinion/protocol/sync/descriptor';
 import { defineSyncTransaction } from '@ophinion/protocol/sync/transaction';
 import { createInMemorySyncDelivery } from './delivery.js';
 import { SyncDomainError } from './errors.js';
@@ -20,13 +23,36 @@ import {
   type ItemsDelta,
   type ItemsSnapshot,
 } from './test-fixtures.js';
-import { createSyncTransactionHandler } from './transaction-handler.js';
+import {
+  createSyncTransactionCoordinator,
+  createSyncTransactionHandler,
+} from './transaction-handler.js';
 
-const TestItemsTransaction = defineSyncTransaction<
-  'test.items',
+type ItemsIntent =
+  { type: 'rename'; id: string; label: string } | { type: 'add'; id: string; label: string };
+
+const TestItemsTransaction = defineSyncTransaction<'test.items', { listId: string }, ItemsIntent>({
+  prefix: 'test.items',
+  key: ({ listId }) => listId,
+});
+
+const OtherItemsTransaction = defineSyncTransaction<
+  'test.items.other',
   { listId: string },
-  { type: 'rename'; id: string; label: string } | { type: 'add'; id: string; label: string }
->({ prefix: 'test.items', key: ({ listId }) => listId });
+  ItemsIntent
+>({ prefix: 'test.items.other', key: ({ listId }) => listId });
+
+async function flush(): Promise<void> {
+  for (let index = 0; index < 4; index += 1) await Promise.resolve();
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 describe('daemon sync integration', () => {
   test('collection backend, request handler, delivery and transaction handler share one sync id stream', async () => {
@@ -171,6 +197,131 @@ describe('daemon sync integration', () => {
     transactions.close();
     await delivery.close();
     expect(delivery.owners()).toHaveLength(0);
+    backend.close();
+  });
+
+  test('coordinator shares overlapping retries across routes and rejects conflicting or expired ids', async () => {
+    const sequencer = new SyncSequencer();
+    const items = new Map<string, { id: string; label: string }>([['a', { id: 'a', label: 'A' }]]);
+    const backend = createMemoryCollectionBackend({
+      resource: TestItems,
+      sequencer,
+      read: async () => ({
+        items: [...items.values()].map((item) => ({ ...item })),
+        meta: { total: items.size },
+      }),
+    });
+    const initial = await backend.read({ listId: 'main' }, undefined);
+    expect(initial.mode).toBe('snapshot');
+    const coordinator = createSyncTransactionCoordinator({
+      maxPendingEntries: 2,
+      maxWaitersPerTransaction: 2,
+      maxCompletedEntries: 2,
+      maxExpiredEntries: 4,
+    });
+    const gate = deferred<void>();
+    let commits = 0;
+    const commit = async (request: SyncTransactionRequest<{ listId: string }, ItemsIntent>) => {
+      commits += 1;
+      await gate.promise;
+      if (request.intent.type === 'add') {
+        const next = { id: request.intent.id, label: request.intent.label };
+        items.set(next.id, next);
+        await backend.upsert(request.args, next);
+      }
+      return { status: 'accepted' as const, syncId: sequencer.current() };
+    };
+    const primary = coordinator.createHandler({
+      transaction: TestItemsTransaction,
+      authorize: () => {},
+      commit,
+    });
+    const alternate = coordinator.createHandler({
+      transaction: OtherItemsTransaction,
+      authorize: () => {},
+      commit,
+    });
+
+    const first = primary.handle({
+      requestId: 'overlap-1',
+      clientId: 'client-1',
+      transactionId: 7,
+      args: { listId: 'main' },
+      intent: { type: 'add', id: 'b', label: 'B' },
+    });
+    await flush();
+    expect(commits).toBe(1);
+    const second = primary.handle({
+      requestId: 'overlap-2',
+      clientId: 'client-1',
+      transactionId: 7,
+      args: { listId: 'main' },
+      intent: { label: 'B', id: 'b', type: 'add' },
+    });
+    const conflictingRoute = await alternate.handle({
+      requestId: 'route-conflict',
+      clientId: 'client-1',
+      transactionId: 7,
+      args: { listId: 'main' },
+      intent: { type: 'add', id: 'b', label: 'B' },
+    });
+    expect(conflictingRoute.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    gate.resolve(undefined);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(commits).toBe(1);
+    expect(firstResult.payload).toMatchObject({
+      requestId: 'overlap-1',
+      transactionId: 7,
+      status: 'accepted',
+      syncId: 3,
+    });
+    expect(secondResult.payload).toMatchObject({
+      requestId: 'overlap-2',
+      transactionId: 7,
+      status: 'accepted',
+      syncId: 3,
+    });
+    const snapshot = await backend.read({ listId: 'main' }, undefined);
+    expect(snapshot.mode).toBe('snapshot');
+    if (snapshot.mode === 'snapshot') {
+      expect(snapshot.snapshot.items.map((item) => item.value.id)).toEqual(['a', 'b']);
+    }
+
+    const next = await primary.handle({
+      requestId: 'next-1',
+      clientId: 'client-1',
+      transactionId: 8,
+      args: { listId: 'main' },
+      intent: { type: 'add', id: 'c', label: 'C' },
+    });
+    expect(next.payload).toMatchObject({ status: 'accepted', syncId: 4 });
+    const third = await primary.handle({
+      requestId: 'next-2',
+      clientId: 'client-1',
+      transactionId: 9,
+      args: { listId: 'main' },
+      intent: { type: 'add', id: 'd', label: 'D' },
+    });
+    expect(third.payload).toMatchObject({ status: 'accepted', syncId: 5 });
+    const expired = await primary.handle({
+      requestId: 'expired-7',
+      clientId: 'client-1',
+      transactionId: 7,
+      args: { listId: 'main' },
+      intent: { type: 'add', id: 'b', label: 'B' },
+    });
+    expect(expired.payload).toMatchObject({
+      requestId: 'expired-7',
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_expired' },
+    });
+    expect(commits).toBe(3);
+    expect(items.size).toBe(4);
+
+    coordinator.close();
     backend.close();
   });
 

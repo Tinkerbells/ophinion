@@ -231,6 +231,29 @@ describe('structured output repair', () => {
     if (!invalidSchemaResult.ok) expect(invalidSchemaResult.error.code).toBe('invalid_request');
   });
 
+  test('preserves a concrete repair budget error without invoking generation', async () => {
+    const session = new StructuredOutputSession({
+      schema: ANSWER_SCHEMA,
+      repairBudgetError: () =>
+        createLlmErrorEnvelope({
+          code: 'llm_budget_exhausted',
+          message: 'Output token budget exhausted',
+          retryable: false,
+        }),
+    });
+    let calls = 0;
+    const result = await session.produce('{"answer":1}', async () => {
+      calls += 1;
+      return '{"answer":"never"}';
+    });
+    expect(calls).toBe(0);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe('llm_budget_exhausted');
+      expect(result.repairsUsed).toBe(0);
+    }
+  });
+
   test('truncates long repair prompts deterministically and validates bounds', () => {
     const prompt = buildRepairPrompt({
       errors: ['/answer must be string', 'x'.repeat(100)],

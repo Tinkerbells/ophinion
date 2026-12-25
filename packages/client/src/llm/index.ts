@@ -6,6 +6,7 @@
 import type {
   CallerGrant,
   LlmErrorEnvelope,
+  LlmRecoveryStatus,
   LlmSyncArgs,
   McpServerMutation,
   McpServerSnapshot,
@@ -36,6 +37,7 @@ export interface LlmSyncStores {
   readonly toolGroups: SyncStore<CollectionState<ToolGroupState, ToolGroupsMeta>>;
   readonly permissions: SyncStore<CollectionState<PermissionRequest, PermissionSyncMeta>>;
   readonly routing: SyncStore<CollectionState<RoutingConfig, null>>;
+  readonly recovery: SyncStore<CollectionState<LlmRecoveryStatus, null>>;
 }
 
 /** Opens the LLM settings slices on one synced store registry. */
@@ -49,6 +51,7 @@ export function openLlmSyncStores(
     toolGroups: registry.store(llmSyncResources.toolGroups, args),
     permissions: registry.store(llmSyncResources.permissions, args),
     routing: registry.store(llmSyncResources.routing, args),
+    recovery: registry.store(llmSyncResources.recovery, args),
   };
 }
 

@@ -25,6 +25,11 @@ export interface CollectionSourceState<TItem, TMeta> {
   meta: TMeta;
 }
 
+/** Explicit global position for a projection update; omitted means allocate a fresh id. */
+export interface MemoryCollectionPublishOptions {
+  syncId?: number;
+}
+
 export interface MemoryCollectionBackendOptions<TArgs, TItem, TMeta> {
   resource: SyncCollectionDescriptor<string, TArgs, TItem, TMeta>;
   /** Daemon-global sync id allocator shared by every partition. */
@@ -37,6 +42,12 @@ export interface MemoryCollectionBackendOptions<TArgs, TItem, TMeta> {
   maxRetainedPartitions?: number;
   /** Removals remembered per partition before older cursors get a snapshot. Default 5,000. */
   maxTombstones?: number;
+  /**
+   * How the first load of a partition labels its entries. `allocate` (default) allocates fresh
+   * global ids per entry; `current` labels them with the current committed position without
+   * advancing the sequencer.
+   */
+  initialSyncIds?: 'allocate' | 'current';
   /** A partition gained its first subscriber (`true`) or lost its last one (`false`). */
   onActiveChange?: (args: TArgs, active: boolean) => void;
   /** A source change could not be applied. */
@@ -56,15 +67,29 @@ export type MemoryCollectionBackend<TArgs, TItem, TMeta> = SyncBackend<
   remove(args: TArgs, id: string): Promise<void>;
   /** Projection update after a journal commit. Metadata shares the item sync-id space. */
   setMeta(args: TArgs, meta: TMeta): Promise<void>;
-  /** Projection rebuild from the source of truth; publishes only what changed. */
-  replaceAll(args: TArgs, state: CollectionSourceState<TItem, TMeta>): Promise<void>;
+  /**
+   * Projection rebuild from the source of truth; publishes only what changed. With `syncId`,
+   * every changed entry carries that exact committed position instead of allocating new ids.
+   */
+  replaceAll(
+    args: TArgs,
+    state: CollectionSourceState<TItem, TMeta>,
+    options?: MemoryCollectionPublishOptions,
+  ): Promise<void>;
   /**
    * The source changed for `args`. A subscribed partition re-reads once and publishes only what
-   * changed; a retained one is marked stale with no I/O; an unknown one is ignored.
+   * changed; a retained one is marked stale with no I/O; an unknown one is ignored. With `syncId`
+   * a loaded partition re-reads at that exact committed position.
    */
-  notifyChanged(args: TArgs): Promise<void>;
+  notifyChanged(args: TArgs, options?: MemoryCollectionPublishOptions): Promise<void>;
   /** Waits for any in-flight read or change already queued for `args` to finish publishing. */
   flush(args: TArgs): Promise<void>;
+  /**
+   * Invalidates a partition (or every partition): new epoch, cleared entries and unloaded state.
+   * The next read is a full snapshot; the next explicit publish nudges subscribers with a new
+   * epoch so they catch up from a rebuilt snapshot.
+   */
+  invalidate(args?: TArgs): void;
   /** Forgets a partition, now or when its last subscriber leaves. Its next epoch is new. */
   evict(args: TArgs): void;
   /** Detaches from the source and rejects later reads. */
@@ -127,21 +152,33 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
   const entryId = (entry: Entry<TItem, TMeta>): string =>
     entry.kind === 'meta' ? META_ID : `${ITEM_PREFIX}${entry.id}`;
 
+  const newEntries = (): VersionedCollection<Entry<TItem, TMeta>> =>
+    new VersionedCollection({
+      getId: entryId,
+      allocateSyncId: () => sequencer.next(),
+      maxTombstones: options.maxTombstones,
+    });
+
   const createPartition = (key: string, args: TArgs): Part => ({
     key,
     args,
     epoch: randomUUID(),
-    entries: new VersionedCollection({
-      getId: entryId,
-      allocateSyncId: () => sequencer.next(),
-      maxTombstones: options.maxTombstones,
-    }),
+    entries: newEntries(),
     subscribers: new Set(),
     loaded: false,
     dirty: false,
     evictWhenIdle: false,
     queue: Promise.resolve(),
   });
+
+  const resolveSyncId = (publishOptions?: MemoryCollectionPublishOptions): number | undefined => {
+    const syncId = publishOptions?.syncId;
+    if (syncId === undefined) return undefined;
+    if (!Number.isSafeInteger(syncId) || syncId < 0) {
+      throw new RangeError('Collection publish syncId must be a non-negative safe integer');
+    }
+    return syncId;
+  };
 
   const retain = (partition: Part): void => {
     retained.delete(partition.key);
@@ -205,27 +242,27 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
   const replaceState = (
     entries: Part['entries'],
     state: CollectionSourceState<TItem, TMeta>,
+    syncId?: number,
   ): PendingDelta | null => {
-    const changes = entries.replaceAll([
-      ...state.items.map(itemEntry),
-      { kind: 'meta', meta: state.meta },
-    ]);
+    const values = [...state.items.map(itemEntry), { kind: 'meta' as const, meta: state.meta }];
+    const changes =
+      syncId === undefined ? entries.replaceAll(values) : entries.replaceAllAt(values, syncId);
     if (changes.upserts.length === 0 && changes.removals.length === 0) return null;
     const upserts: VersionedItem<TItem>[] = [];
     let meta: { value: TMeta } | undefined;
-    let syncId = 0;
+    let head = 0;
     for (const entry of changes.upserts) {
-      syncId = Math.max(syncId, entry.syncId);
+      head = Math.max(head, entry.syncId);
       if (entry.value.kind === 'meta') meta = { value: entry.value.meta };
       else upserts.push({ syncId: entry.syncId, value: entry.value.item });
     }
     const removals = changes.removals.map(({ id, syncId: removalSyncId }) => {
-      syncId = Math.max(syncId, removalSyncId);
+      head = Math.max(head, removalSyncId);
       return { id: id.slice(ITEM_PREFIX.length), syncId: removalSyncId };
     });
-    if (syncId === 0) return null;
+    if (upserts.length === 0 && removals.length === 0 && meta === undefined) return null;
     return {
-      syncId,
+      syncId: head,
       delta: {
         upserts,
         removals,
@@ -234,7 +271,7 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
     };
   };
 
-  const load = async (partition: Part): Promise<void> => {
+  const load = async (partition: Part, syncId?: number): Promise<void> => {
     partition.dirty = false;
     let state: CollectionSourceState<TItem, TMeta>;
     try {
@@ -243,13 +280,19 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
       partition.dirty = true;
       throw error;
     }
-    // Nobody holds a cursor in a new epoch, so the first load has nothing to publish.
+    // Nobody holds a cursor in a new epoch, so the first load publishes nothing. Initial entries
+    // are labelled with the current committed position without allocating a new global id.
     if (!partition.loaded) {
       partition.loaded = true;
-      replaceState(partition.entries, state);
+      const explicit =
+        syncId ?? (options.initialSyncIds === 'current' ? sequencer.current() : undefined);
+      const pending = replaceState(partition.entries, state, explicit);
+      if (syncId !== undefined && partition.subscribers.size > 0 && pending) {
+        publishDelta(partition, pending.syncId, pending.delta);
+      }
       return;
     }
-    apply(partition, (entries) => replaceState(entries, state));
+    apply(partition, (entries) => replaceState(entries, state, syncId));
   };
 
   // Direct changes only touch partitions whose state is already in memory; anything else is
@@ -323,20 +366,43 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
     return { mode: 'changes', epoch: partition.epoch, headSyncId, delta: toDelta(changes) };
   };
 
-  const notifyChanged = (args: TArgs): Promise<void> => {
+  const notifyChanged = (
+    args: TArgs,
+    publishOptions?: MemoryCollectionPublishOptions,
+  ): Promise<void> => {
+    const syncId = resolveSyncId(publishOptions);
     const partition = partitions.get(resource.key(args));
     if (!partition || closed) return Promise.resolve();
-    if (partition.subscribers.size === 0) {
+    if (partition.subscribers.size === 0 && syncId === undefined) {
       partition.dirty = true;
       return Promise.resolve();
     }
-    return enqueue(partition, () => load(partition));
+    if (partition.subscribers.size === 0 && !partition.loaded) {
+      partition.dirty = true;
+      return Promise.resolve();
+    }
+    return enqueue(partition, () => load(partition, syncId));
   };
 
   const unsubscribeSource =
     options.onChange?.((args) => {
       void notifyChanged(args).catch((error: unknown) => reportError(error, args));
     }) ?? null;
+
+  const invalidate = (args?: TArgs): void => {
+    const targets =
+      args === undefined
+        ? Array.from(partitions.values())
+        : [partitions.get(resource.key(args))].filter((part) => part !== undefined);
+    for (const partition of targets) {
+      void enqueue(partition, () => {
+        partition.entries = newEntries();
+        partition.epoch = randomUUID();
+        partition.loaded = false;
+        partition.dirty = true;
+      });
+    }
+  };
 
   return {
     async read(args, cursor) {
@@ -397,8 +463,26 @@ export function createMemoryCollectionBackend<TArgs, TItem, TMeta>(
             }
           : null;
       }),
-    replaceAll: (args, state) => mutate(args, (entries) => replaceState(entries, state)),
+    replaceAll(args, state, publishOptions) {
+      const syncId = resolveSyncId(publishOptions);
+      const partition = partitions.get(resource.key(args));
+      if (!partition || closed) return Promise.resolve();
+      return enqueue(partition, () => {
+        if (partition.loaded) {
+          apply(partition, (entries) => replaceState(entries, state, syncId));
+          return;
+        }
+        // A subscriber from before invalidation needs a new-epoch frame so its client catches up.
+        if (syncId !== undefined && partition.subscribers.size > 0) {
+          partition.loaded = true;
+          partition.dirty = false;
+          const pending = replaceState(partition.entries, state, syncId);
+          if (pending) publishDelta(partition, pending.syncId, pending.delta);
+        }
+      });
+    },
     notifyChanged,
+    invalidate,
     flush(args) {
       const partition = partitions.get(resource.key(args));
       return partition ? partition.queue : Promise.resolve();

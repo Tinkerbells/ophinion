@@ -45,6 +45,17 @@ describe('SyncSequencer', () => {
     expect(() => new SyncSequencer(-1)).toThrow(RangeError);
     expect(() => new SyncSequencer(Number.MAX_SAFE_INTEGER).next()).toThrow(RangeError);
   });
+
+  test('advanceTo restores durable positions monotonically and rejects invalid values', () => {
+    const sequencer = new SyncSequencer();
+    sequencer.advanceTo(10);
+    expect(sequencer.current()).toBe(10);
+    sequencer.advanceTo(4);
+    expect(sequencer.current()).toBe(10);
+    expect(sequencer.next()).toBe(11);
+    expect(() => sequencer.advanceTo(-1)).toThrow(RangeError);
+    expect(() => sequencer.advanceTo(1.5)).toThrow(RangeError);
+  });
 });
 
 describe('VersionedCollection', () => {
@@ -99,6 +110,31 @@ describe('VersionedCollection', () => {
       values: [{ syncId: 3, value: item('one', 'back') }],
       removals: [],
     });
+  });
+
+  test('replaceAllAt assigns one committed sync id and retries as a no-op', () => {
+    const sequencer = new SyncSequencer();
+    const collection = new VersionedCollection<TestItem>({
+      getId: (value) => value.id,
+      allocateSyncId: () => sequencer.next(),
+    });
+    collection.replace(item('a'), 3);
+    expect(collection.replaceAllAt([item('a'), item('b')], 7)).toEqual({
+      upserts: [{ syncId: 7, value: item('b') }],
+      removals: [],
+      headSyncId: 7,
+    });
+    expect(collection.replaceAllAt([item('a'), item('b')], 7)).toEqual({
+      upserts: [],
+      removals: [],
+      headSyncId: 0,
+    });
+    expect(collection.replaceAllAt([item('b')], 8)).toEqual({
+      upserts: [],
+      removals: [{ id: 'a', syncId: 8 }],
+      headSyncId: 8,
+    });
+    expect(sequencer.current()).toBe(0);
   });
 
   test('tombstones expire and old or future cursors get a snapshot', () => {

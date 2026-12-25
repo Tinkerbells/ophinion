@@ -221,6 +221,16 @@ export class SyncedStoreRegistry {
     for (const entry of this.entries.values()) entry.connected();
   }
 
+  /**
+   * Requests authoritative catch-up for a mounted partition and resolves once a complete response
+   * has caught up the view. Unmounted partitions have nothing to reconcile and resolve at once.
+   */
+  reconcilePartition(partitionKey: string): Promise<void> {
+    const entry = this.entries.get(partitionKey);
+    if (!entry) return Promise.resolve();
+    return entry.reconcileAuthoritative();
+  }
+
   /** Drops every subscription and cached entry, for a client that is closing. */
   clear(): void {
     this.overlays.clear();

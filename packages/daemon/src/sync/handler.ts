@@ -198,6 +198,18 @@ export async function handleSyncRequest<
       () => respond({ error: overflowError() }),
     );
     detach = backend.subscribe(request.args, relay.receive);
+    if (owner.signal.aborted) {
+      // Overflow or release could fire while backend.subscribe was still returning its detach.
+      const stop = detach;
+      detach = undefined;
+      try {
+        stop?.();
+      } catch (error) {
+        reportError(error);
+      }
+      await owner.release();
+      return;
+    }
 
     const result = ensureBoundedResponse(
       projectResponse(await backend.read(request.args, request.sync, boundedPage(request.page))),

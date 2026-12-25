@@ -33,6 +33,7 @@ export {
   DEFAULT_MAX_REJECTED,
   OptimisticOverlayStore,
   type OverlayProjection,
+  type OverlayReconcileMeta,
   type OverlayStoreOptions,
   type SyncOptimisticHandle,
   type SyncOptimisticOverlay,

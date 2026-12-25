@@ -11,6 +11,7 @@
 
 import { describe, expect, test } from 'vitest';
 import { SyncedStoreRegistry } from './registry.js';
+import type { CollectionState } from './collection-reducer.js';
 import { createMemorySyncPersistence } from './persistence.js';
 import type { PersistedSyncState } from './persistence.js';
 import type { SyncBackoff } from './registry.js';
@@ -24,6 +25,7 @@ import {
   errorEnvelope,
   liveFrame,
   snapshotResponse,
+  streamChangesResponse,
   streamSnapshotResponse,
   type TestItem,
 } from './test-utils/fake-host.js';
@@ -34,6 +36,27 @@ const flush = async (turns = 8): Promise<void> => {
 
 const ids = (state: { items: readonly TestItem[] } | null | undefined) =>
   state?.items.map((item) => item.id) ?? [];
+
+const addItem =
+  (item: TestItem) =>
+  (state: CollectionState<TestItem, null> | null): CollectionState<TestItem, null> => {
+    const byId = new Map(state?.byId ?? []);
+    byId.set(item.id, item);
+    return {
+      items: Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id)),
+      byId,
+      meta: null,
+    };
+  };
+
+function authoritativeRequests(host: FakeHost, requestType: string) {
+  return host.requests.filter(
+    (request) =>
+      request.message.type === requestType &&
+      request.message.subscribe === undefined &&
+      'sync' in request.message,
+  );
+}
 
 function setup(
   options: {
@@ -440,6 +463,248 @@ describe('SyncedStoreRegistry', () => {
       'r5',
       'r6',
     ]);
+    registry.clear();
+  });
+
+  test('predicate-free overlay survives partial catch-up pages and settles once complete', async () => {
+    const { host, registry } = setup();
+    const store = registry.store(TestItems, { list: 'l' });
+    store.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    host.acceptObserve(0, snapshotResponse('e1', 1, [{ id: 'a' }]));
+    await flush();
+    const handle = store.optimistic({ key: 'b', apply: addItem({ id: 'b' }) });
+    handle.commit();
+    await flush();
+    expect(store.getSnapshot().pending).toEqual(new Set(['b']));
+    const partial = host.requests.at(-1)!;
+    expect(partial.message.sync).toEqual({ epoch: 'e1', afterSyncId: 1 });
+    partial.resolve(
+      changesResponse('e1', 2, [{ syncId: 2, value: { id: 'b' } }], [], { hasNewer: true }),
+    );
+    await flush();
+    expect(store.getSnapshot().pending).toEqual(new Set(['b']));
+    const full = host.requests.at(-1)!;
+    expect(full).not.toBe(partial);
+    expect(full.message.sync).toEqual({ epoch: 'e1', afterSyncId: 2 });
+    full.resolve(changesResponse('e1', 2));
+    await flush();
+    expect(store.getSnapshot().pending.size).toBe(0);
+    expect(ids(store.getSnapshot().data)).toEqual(['a', 'b']);
+    registry.clear();
+  });
+
+  test('stale catch-up page is ignored and re-requested without regressing state', async () => {
+    const { host, registry } = setup();
+    const store = registry.store(TestItems, { list: 'l' });
+    store.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    host.acceptObserve(0, snapshotResponse('e1', 3, [{ id: 'a' }, { id: 'b' }]));
+    await flush();
+    const sub = host.subscriptions[0]!;
+    sub.emit(liveFrame('e1', 5, 6, { id: 'c' }, sub.subscriptionId ?? 'sub-1'));
+    await flush();
+    const stale = host.requests.at(-1)!;
+    expect(stale.message.sync).toEqual({ epoch: 'e1', afterSyncId: 3 });
+    stale.resolve(changesResponse('e1', 2, [{ syncId: 2, value: { id: 'stale' } }]));
+    await flush();
+    expect(ids(store.getSnapshot().data)).toEqual(['a', 'b']);
+    const fresh = host.requests.at(-1)!;
+    expect(fresh).not.toBe(stale);
+    expect(fresh.message.sync).toEqual({ epoch: 'e1', afterSyncId: 3 });
+    fresh.resolve(changesResponse('e1', 6, [{ syncId: 6, value: { id: 'c' } }]));
+    await flush();
+    expect(ids(store.getSnapshot().data)).toEqual(['a', 'b', 'c']);
+    registry.clear();
+  });
+
+  test('live stream frame before catch-up response does not duplicate rows across partial pages', async () => {
+    const { host, registry } = setup();
+    const store = registry.store(TestStream as never, { stream: 's' }, {
+      reducer: TestStreamReducer,
+      pageSize: 2,
+    } as never) as unknown as {
+      getSnapshot(): {
+        status: string;
+        data: { rows: readonly { id: string }[] } | null;
+      };
+      subscribe(l: () => void): () => void;
+    };
+    store.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    host.acceptObserve(0, streamSnapshotResponse('e1', 1, [{ id: 'r1' }]));
+    await flush();
+    const sub = host.subscriptions[0]!;
+    sub.emit({
+      subscriptionId: sub.subscriptionId ?? 'sub-1',
+      epoch: 'e1',
+      prevSyncId: 5,
+      syncId: 6,
+      event: { rows: [{ id: 'r6' }] },
+    });
+    await flush();
+    const page1 = host.requests.at(-1)!;
+    expect(page1.message.sync).toEqual({ epoch: 'e1', afterSyncId: 1 });
+    page1.resolve(streamChangesResponse('e1', 3, [{ id: 'r2' }, { id: 'r3' }], { hasNewer: true }));
+    await flush();
+    const page2 = host.requests.at(-1)!;
+    expect(page2.message.sync).toEqual({ epoch: 'e1', afterSyncId: 3 });
+    page2.resolve(streamChangesResponse('e1', 6, [{ id: 'r4' }, { id: 'r5' }, { id: 'r6' }]));
+    await flush();
+    expect(store.getSnapshot().status).toBe('ready');
+    expect(store.getSnapshot().data?.rows.map((row) => row.id)).toEqual([
+      'r1',
+      'r2',
+      'r3',
+      'r4',
+      'r5',
+      'r6',
+    ]);
+    registry.clear();
+  });
+
+  test('overlapping overlay commits settle on the first catch-up response with one follow-up', async () => {
+    const { host, registry } = setup();
+    const store = registry.store(TestItems, { list: 'l' });
+    store.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    host.acceptObserve(0, snapshotResponse('e1', 1, [{ id: 'a' }]));
+    await flush();
+    store.optimistic({ key: 'a2', apply: addItem({ id: 'a2' }) }).commit();
+    await flush();
+    const first = host.requests.at(-1)!;
+    expect(first.message.sync).toEqual({ epoch: 'e1', afterSyncId: 1 });
+    store.optimistic({ key: 'b2', apply: addItem({ id: 'b2' }) }).commit();
+    await flush();
+    first.resolve(changesResponse('e1', 2, [{ syncId: 2, value: { id: 'a2' } }]));
+    await flush();
+    expect(store.getSnapshot().pending).toEqual(new Set(['b2']));
+    const second = host.requests.at(-1)!;
+    expect(second).not.toBe(first);
+    expect(second.message.sync).toEqual({ epoch: 'e1', afterSyncId: 2 });
+    second.resolve(changesResponse('e1', 2));
+    await flush();
+    expect(store.getSnapshot().pending.size).toBe(0);
+    expect(host.requests.filter((request) => 'sync' in request.message)).toHaveLength(2);
+    registry.clear();
+  });
+
+  test('back-to-back reconciliations of unchanged partitions all send fresh requests', async () => {
+    const { host, registry } = setup();
+    const storeA = registry.store(TestItems, { list: 'a' });
+    const storeB = registry.store(TestItems, { list: 'b' });
+    storeA.subscribe(() => {});
+    storeB.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    await host.subscriptions[1]?.waitForObserver();
+    host.acceptObserve(0, snapshotResponse('e1', 1, [{ id: 'a0' }]));
+    host.acceptObserve(1, snapshotResponse('e1', 1, [{ id: 'b0' }]));
+    await flush();
+    const keyA = JSON.stringify([TestItems.prefix, 'a']);
+    const keyB = JSON.stringify([TestItems.prefix, 'b']);
+    const reconcileRequests = () => authoritativeRequests(host, TestItems.requestType);
+
+    const first = Promise.all([
+      registry.reconcilePartition(keyA),
+      registry.reconcilePartition(keyB),
+    ]);
+    await flush(16);
+    expect(reconcileRequests()).toHaveLength(2);
+    reconcileRequests()[0]!.resolve(changesResponse('e1', 1));
+    reconcileRequests()[1]!.resolve(changesResponse('e1', 1));
+    await first;
+
+    const second = Promise.all([
+      registry.reconcilePartition(keyA),
+      registry.reconcilePartition(keyB),
+    ]);
+    await flush(16);
+    expect(reconcileRequests()).toHaveLength(4);
+    reconcileRequests()[2]!.resolve(changesResponse('e1', 1));
+    reconcileRequests()[3]!.resolve(changesResponse('e1', 1));
+    await second;
+    expect(storeA.getSnapshot().status).toBe('ready');
+    expect(storeB.getSnapshot().status).toBe('ready');
+    registry.clear();
+  });
+
+  test('late subscription delta after concurrent catch-up is not applied twice', async () => {
+    const { host, registry } = setup();
+    const store = registry.store(TestStream as never, { stream: 's' }, {
+      reducer: TestStreamReducer,
+      pageSize: 2,
+    } as never) as unknown as {
+      getSnapshot(): {
+        status: string;
+        data: { rows: readonly { id: string }[] } | null;
+      };
+      subscribe(listener: () => void): () => void;
+    };
+    store.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    host.acceptObserve(0, streamSnapshotResponse('e1', 1, [{ id: 'r1' }]));
+    await flush();
+    expect(store.getSnapshot().data?.rows.map((row) => row.id)).toEqual(['r1']);
+
+    registry.disconnected();
+    registry.connected();
+    await host.subscriptions[1]?.waitForObserver();
+    const key = JSON.stringify([TestStream.prefix, 's']);
+    const reconciled = registry.reconcilePartition(key);
+    await flush();
+    const syncRequests = () => authoritativeRequests(host, TestStream.requestType);
+    expect(syncRequests()).toHaveLength(1);
+    syncRequests()[0]!.resolve(streamChangesResponse('e1', 2, [{ id: 'r2' }]));
+    await reconciled;
+    expect(store.getSnapshot().data?.rows.map((row) => row.id)).toEqual(['r1', 'r2']);
+
+    host.acceptObserve(1, streamChangesResponse('e1', 2, [{ id: 'r2' }]));
+    await flush();
+    const refresh = syncRequests()[1];
+    expect(refresh).toBeDefined();
+    expect(refresh?.message.sync).toEqual({ epoch: 'e1', afterSyncId: 2 });
+    refresh!.resolve(streamChangesResponse('e1', 2, []));
+    await flush();
+    expect(store.getSnapshot().status).toBe('ready');
+    expect(store.getSnapshot().data?.rows.map((row) => row.id)).toEqual(['r1', 'r2']);
+    registry.clear();
+  });
+
+  test('late subscription snapshot after concurrent catch-up does not regress state or cursor', async () => {
+    const { host, registry } = setup();
+    const store = registry.store(TestItems, { list: 'l' });
+    store.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    host.acceptObserve(0, snapshotResponse('e1', 1, [{ id: 'a' }]));
+    await flush();
+    expect(ids(store.getSnapshot().data)).toEqual(['a']);
+
+    registry.disconnected();
+    registry.connected();
+    await host.subscriptions[1]?.waitForObserver();
+    const key = JSON.stringify([TestItems.prefix, 'l']);
+    const reconciled = registry.reconcilePartition(key);
+    await flush();
+    const syncRequests = () => authoritativeRequests(host, TestItems.requestType);
+    expect(syncRequests()).toHaveLength(1);
+    syncRequests()[0]!.resolve(changesResponse('e1', 2, [{ syncId: 2, value: { id: 'b' } }]));
+    await reconciled;
+    expect(ids(store.getSnapshot().data)).toEqual(['a', 'b']);
+
+    host.acceptObserve(1, snapshotResponse('e1', 1, [{ id: 'a' }]));
+    await flush();
+    const refresh = syncRequests()[1];
+    expect(refresh).toBeDefined();
+    expect(refresh?.message.sync).toEqual({ epoch: 'e1', afterSyncId: 2 });
+    refresh!.resolve(changesResponse('e1', 2));
+    await flush();
+    expect(ids(store.getSnapshot().data)).toEqual(['a', 'b']);
+
+    const sub = host.subscriptions[1]!;
+    sub.emit(liveFrame('e1', 2, 3, { id: 'c' }, sub.subscriptionId ?? 'sub-2'));
+    await flush();
+    expect(ids(store.getSnapshot().data)).toEqual(['a', 'b', 'c']);
+    expect(syncRequests()).toHaveLength(2);
     registry.clear();
   });
 });

@@ -30,7 +30,7 @@ import type {
 } from '@ophinion/protocol/sync/descriptor';
 import type { SyncTransactionDescriptor } from '@ophinion/protocol/sync/transaction';
 import {
-  createSyncTransactionHandler,
+  createSyncTransactionCoordinator,
   handleSyncRequest,
   SyncDomainError,
   toInternalErrorEnvelope,
@@ -39,8 +39,12 @@ import {
   type SyncBackend,
   type SyncDeliveryMessage,
   type SyncTransactionCommitResult,
+  type SyncTransactionCoordinator,
+  type SyncTransactionCoordinatorOptions,
+  type SyncTransactionCommitContext,
   type SyncTransactionEnvelope,
   type SyncTransactionHandler,
+  type SyncTransactionReceiptResolver,
 } from '../sync/index.js';
 import type { RuntimeConnectionPort } from './connection.js';
 import { LLM_SETTINGS_RESPONSE_TYPE, LLM_SETTINGS_REQUEST_TYPE } from '../llm/settings.js';
@@ -81,8 +85,12 @@ export interface RegisterTransactionOptions<TArgs = unknown, TIntent = unknown> 
   ) => void | SyncErrorEnvelope | Promise<void | SyncErrorEnvelope>;
   commit: (
     request: SyncTransactionRequest<TArgs, TIntent>,
+    context: SyncTransactionCommitContext,
   ) => SyncTransactionCommitResult | Promise<SyncTransactionCommitResult>;
-  maxIdempotencyEntries?: number;
+  /** Durable receipt lookup consulted before expiring or re-executing an identity. */
+  resolveReceipt?: SyncTransactionReceiptResolver;
+  /** Durable session retirement check consulted when no receipt exists. */
+  isSessionRetired?: (clientId: string) => boolean | Promise<boolean>;
 }
 
 type StoredResource = SyncResource<string, unknown, unknown, unknown, unknown, SyncPageRequest>;
@@ -126,6 +134,8 @@ export interface RuntimeDispatcherOptions {
   onShutdown?: () => void | Promise<void>;
   maxResourceRoutes?: number;
   maxTransactionRoutes?: number;
+  /** Shared bounds for transaction identities and completed outcomes across every route. */
+  transactionLimits?: SyncTransactionCoordinatorOptions;
   now?: () => number;
   onError?: RuntimeErrorReporter;
 }
@@ -267,6 +277,7 @@ export class RuntimeDispatcher {
   private shutdownRequested = false;
   private readonly maxResourceRoutes: number;
   private readonly maxTransactionRoutes: number;
+  private readonly transactionCoordinator: SyncTransactionCoordinator;
   private readonly now: () => number;
   private readonly onError: (error: unknown, context: string) => void;
   private readonly resources = new Map<string, ResourceEntry>();
@@ -297,6 +308,7 @@ export class RuntimeDispatcher {
       DEFAULT_MAX_TRANSACTION_ROUTES,
       'maxTransactionRoutes',
     );
+    this.transactionCoordinator = createSyncTransactionCoordinator(options.transactionLimits);
     this.now = options.now ?? Date.now;
     this.onError =
       options.onError ?? ((error) => console.error('[ophinion/daemon] runtime error', error));
@@ -391,20 +403,24 @@ export class RuntimeDispatcher {
     }
     const { transaction } = options;
     this.registerTypes([transaction.requestType, transaction.responseType]);
-    const handler = createSyncTransactionHandler<unknown, unknown>({
+    const handler = this.transactionCoordinator.createHandler<unknown, unknown>({
       transaction: { responseType: transaction.responseType },
       authorize: (request) =>
         options.authorize
           ? options.authorize(request as unknown as SyncTransactionRequest<TArgs, TIntent>)
           : undefined,
-      commit: (request) =>
-        options.commit(request as unknown as SyncTransactionRequest<TArgs, TIntent>),
+      commit: (request, context) =>
+        options.commit(request as unknown as SyncTransactionRequest<TArgs, TIntent>, context),
+      ...(options.resolveReceipt ? { resolveReceipt: options.resolveReceipt } : {}),
+      ...(options.isSessionRetired ? { isSessionRetired: options.isSessionRetired } : {}),
       onError: (error) => this.report(error, `transaction:${transaction.requestType}`),
-      ...(options.maxIdempotencyEntries !== undefined
-        ? { maxIdempotencyEntries: options.maxIdempotencyEntries }
-        : {}),
     });
     this.transactions.set(transaction.requestType, { handler });
+  }
+
+  /** Fences a client session so late deliveries never re-execute or resurrect its outcomes. */
+  retireSession(clientId: string): void {
+    this.transactionCoordinator.retireSession(clientId);
   }
 
   /** Closes transaction handlers and rejects later dispatch/registration. Idempotent. */
@@ -412,6 +428,7 @@ export class RuntimeDispatcher {
     if (this.closed) return;
     this.closed = true;
     for (const entry of this.transactions.values()) entry.handler.close();
+    this.transactionCoordinator.close();
   }
 
   async dispatch(connection: RuntimeConnectionPort, message: unknown): Promise<void> {

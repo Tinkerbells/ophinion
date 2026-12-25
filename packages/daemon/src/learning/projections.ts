@@ -23,7 +23,10 @@ import {
   type LearningState,
 } from './model.js';
 
-function planSignature(plan: LearningPlanResult): string {
+function planSignature(plan: {
+  items: readonly LearningPlanItem[];
+  meta: LearningPlanMeta;
+}): string {
   return JSON.stringify({
     items: plan.items,
     limit: plan.meta.limit,
@@ -64,20 +67,25 @@ export class LearningProjections {
   readonly graphBackend: LearningGraphBackend;
   readonly planBackend: LearningPlanBackend;
   private readonly rawPlanBackend: LearningPlanBackend;
+  private readonly getState: () => LearningState;
+  private readonly readPlan: () => LearningPlanResult;
   private lastPlanSignature = '';
 
   constructor(options: LearningProjectionsOptions) {
     const shared = {
       sequencer: options.sequencer,
       ...(options.onError ? { onError: options.onError } : {}),
+      initialSyncIds: 'current' as const,
     };
+    this.getState = options.getState;
     const readPlan = (): LearningPlanResult =>
-      computePlan(options.getState(), options.now(), options.planLimit);
+      computePlan(this.getState(), options.now(), options.planLimit);
+    this.readPlan = readPlan;
     this.graphBackend = createMemoryCollectionBackend({
       ...shared,
       resource: learningGraph,
       read: async () => {
-        const items = deriveConceptViews(options.getState());
+        const items = deriveConceptViews(this.getState());
         return { items, meta: { total: items.length } };
       },
     });
@@ -97,26 +105,62 @@ export class LearningProjections {
         }
         return rawPlan.read(args, cursor, page);
       },
-      notifyChanged: (args) => {
-        this.lastPlanSignature = planSignature(readPlan());
-        return rawPlan.notifyChanged(args);
+      notifyChanged: async (args, publishOptions) => {
+        const signature = planSignature(readPlan());
+        await rawPlan.notifyChanged(args, publishOptions);
+        this.lastPlanSignature = signature;
+      },
+      replaceAll: async (args, state, publishOptions) => {
+        await rawPlan.replaceAll(args, state, publishOptions);
+        this.lastPlanSignature = planSignature(state);
       },
     };
   }
 
-  /** Loads both partitions once from derived state so empty snapshots are immediately ready. */
+  /**
+   * Loads both partitions once from derived state so empty snapshots are immediately ready.
+   * Initial entries use the current committed position; initialization never allocates sync ids.
+   */
   async initialize(): Promise<void> {
     await Promise.all([this.graphBackend.read({}), this.planBackend.read({})]);
   }
 
-  /** Recomputes graph/plan projections after a committed event and returns the resulting head. */
-  async publish(): Promise<number> {
-    await Promise.all([this.graphBackend.notifyChanged({}), this.planBackend.notifyChanged({})]);
-    const [graphRead, planRead] = await Promise.all([
-      this.graphBackend.read({}),
-      this.rawPlanBackend.read({}),
-    ]);
-    return Math.max(graphRead.headSyncId, planRead.headSyncId);
+  /**
+   * Reconciles graph and plan to the current derived state at the reserved committed `syncId`.
+   * Changed entries carry exactly that position; retrying the same state at the same position
+   * only applies remaining changes. On failure both projections are invalidated and the error is
+   * rethrown so recovery resumes from rebuilt snapshots instead of an unrelated head.
+   */
+  async publish(syncId: number): Promise<void> {
+    if (!Number.isSafeInteger(syncId) || syncId < 0) {
+      throw new RangeError('Projection publish requires a non-negative safe integer syncId');
+    }
+    try {
+      const items = deriveConceptViews(this.getState());
+      const plan = this.readPlan();
+      await this.graphBackend.replaceAll({}, { items, meta: { total: items.length } }, { syncId });
+      await this.planBackend.replaceAll({}, { items: plan.items, meta: plan.meta }, { syncId });
+      this.lastPlanSignature = planSignature(plan);
+    } catch (error) {
+      this.invalidate();
+      throw error;
+    }
+  }
+
+  /**
+   * Invalidates both projections: new epochs, cleared entries, unloaded state. The next read is a
+   * full snapshot and the next publish nudges subscribers so they catch up from rebuilt snapshots.
+   */
+  invalidate(): void {
+    this.lastPlanSignature = '';
+    this.graphBackend.invalidate();
+    this.rawPlanBackend.invalidate();
+  }
+
+  /** Invalidates both projections then republishes current state at the committed `syncId`. */
+  async recover(syncId: number): Promise<void> {
+    this.invalidate();
+    await this.publish(syncId);
   }
 
   flush(): Promise<void> {

@@ -1,6 +1,7 @@
 import { defineSyncCollection } from '../sync/descriptor.js';
 import type { SyncCollectionDescriptor } from '../sync/descriptor.js';
 import type {
+  LlmRecoveryStatus,
   LlmSyncArgs,
   PermissionRequest,
   PermissionSyncMeta,
@@ -70,10 +71,21 @@ export const LlmRoutingResource: SyncCollectionDescriptor<
   itemId: () => LLM_ROUTING_ITEM_ID,
 });
 
+export const LlmRecoveryResource: SyncCollectionDescriptor<
+  'llm.recovery',
+  LlmSyncArgs,
+  LlmRecoveryStatus
+> = defineSyncCollection<'llm.recovery', LlmSyncArgs, LlmRecoveryStatus>({
+  prefix: 'llm.recovery',
+  key: llmSyncKey,
+  itemId: () => 'status',
+});
+
 export const llmSyncResources = {
   providers: LlmProvidersResource,
   toolSources: LlmToolSourcesResource,
   toolGroups: LlmToolGroupsResource,
   permissions: LlmPermissionsResource,
   routing: LlmRoutingResource,
+  recovery: LlmRecoveryResource,
 } as const;

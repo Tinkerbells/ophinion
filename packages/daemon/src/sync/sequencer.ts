@@ -6,9 +6,7 @@ export class SyncSequencer {
   private value: number;
 
   constructor(initial = 0) {
-    if (!Number.isSafeInteger(initial) || initial < 0) {
-      throw new RangeError(`SyncSequencer initial value must be a non-negative safe integer`);
-    }
+    assertSyncId(initial, 'initial value');
     this.value = initial;
   }
 
@@ -22,5 +20,20 @@ export class SyncSequencer {
     }
     this.value += 1;
     return this.value;
+  }
+
+  /**
+   * Raises the position to at least `position` after restoring durable state. Never moves
+   * backwards, so positions observed in this process stay monotonic.
+   */
+  advanceTo(position: number): void {
+    assertSyncId(position, 'position');
+    if (position > this.value) this.value = position;
+  }
+}
+
+function assertSyncId(value: number, name: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`SyncSequencer ${name} must be a non-negative safe integer`);
   }
 }

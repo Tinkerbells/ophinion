@@ -21,6 +21,7 @@ export {
   type CollectionSourceState,
   type MemoryCollectionBackend,
   type MemoryCollectionBackendOptions,
+  type MemoryCollectionPublishOptions,
 } from './memory-collection.js';
 export {
   createInMemorySyncDelivery,
@@ -39,12 +40,22 @@ export {
   type SyncReadResult,
 } from './handler.js';
 export {
+  createSyncTransactionCoordinator,
   createSyncTransactionHandler,
-  handleSyncTransaction,
-  type HandleSyncTransactionOptions,
+  transactionBindingFingerprint,
+  type SyncTransactionCommitContext,
+  type SyncTransactionCommitIdentity,
   type SyncTransactionCommitResult,
+  type SyncTransactionCoordinator,
+  type SyncTransactionCoordinatorOptions,
   type SyncTransactionEnvelope,
   type SyncTransactionHandler,
+  type SyncTransactionHandlerOptions,
+  type SyncTransactionReceiptResolver,
+  type SyncTransactionReplayQuery,
+  type SyncTransactionReplayResult,
+  type SyncTransactionRouteOptions,
+  type TransactionBindingInput,
 } from './transaction-handler.js';
 export {
   errorToSyncErrorEnvelope,

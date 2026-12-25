@@ -508,15 +508,24 @@ export function errorEnvelope(
 export function transactionAccepted(
   transactionId: number,
   syncId: number,
+  requestId = 'tx',
 ): SyncTransactionResponse {
-  return { requestId: 'tx', transactionId, status: 'accepted', syncId, error: null };
+  return { requestId, transactionId, status: 'accepted', syncId, error: null };
 }
 
 export function transactionRejected(
   transactionId: number,
   envelope: SyncErrorEnvelope,
+  requestId = 'tx',
 ): SyncTransactionResponse {
-  return { requestId: 'tx', transactionId, status: 'rejected', syncId: null, error: envelope };
+  return { requestId, transactionId, status: 'rejected', syncId: null, error: envelope };
+}
+
+/** Correlates a transaction response with the request it answers. */
+export function requestIdOf(request: PendingRequest): string {
+  const requestId = request.message.requestId;
+  if (typeof requestId !== 'string') throw new Error('Transaction request has no requestId');
+  return requestId;
 }
 
 export type { SyncCollectionDelta, SyncCollectionSnapshot };

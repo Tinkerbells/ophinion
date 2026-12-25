@@ -10,6 +10,7 @@ import {
   createBuiltinProviderRegistry,
   createLlmSettingsRouter,
   createLlmSyncProjections,
+  createSafeLogger,
   GrantStore,
   LlmGateway,
   McpManager,
@@ -26,12 +27,16 @@ import {
   type ProviderRegistry,
   type TaskQueue,
   type LlmSettingsRouter,
+  type StorageRecoveryOptions,
+  type StructuredLogSink,
 } from '../llm/index.js';
+import { createBoundedFileLogSink, createRedactingLogSink } from './logging.js';
 import {
   createInMemorySyncDelivery,
   SyncSequencer,
   type InMemorySyncDelivery,
   type SyncDeliveryMessage,
+  type SyncTransactionCoordinatorOptions,
 } from '../sync/index.js';
 import { LearningCore } from '../learning/index.js';
 import {
@@ -88,11 +93,15 @@ export interface DaemonRuntimeOptions {
   closeGraceMs?: number;
   maxResourceRoutes?: number;
   maxTransactionRoutes?: number;
+  transactionLimits?: SyncTransactionCoordinatorOptions;
   learningPlanLimit?: number;
   learningSnapshotEvery?: number;
   shutdownTimeoutMs?: number;
   now?: () => number;
   onError?: (error: unknown, context: string) => void;
+  storageRecovery?: StorageRecoveryOptions;
+  /** Overrides the bounded local log sink; defaults to `<dataDir>/runtime/daemon.log`. */
+  logSink?: StructuredLogSink;
 }
 
 export interface DaemonLlmServices {
@@ -134,6 +143,7 @@ export interface DaemonRuntime {
     options: RegisterResourceOptions<TArgs, TSnapshot, TDelta, TLive, TPage>,
   ): void;
   registerTransaction<TArgs, TIntent>(options: RegisterTransactionOptions<TArgs, TIntent>): void;
+  retireSession(clientId: string): Promise<void>;
 }
 
 function contextWithTask(base: string, taskId: string | undefined): string {
@@ -142,19 +152,18 @@ function contextWithTask(base: string, taskId: string | undefined): string {
 
 function createReporter(
   onError: ((error: unknown, context: string) => void) | undefined,
+  fallback: (error: unknown, context: string) => void,
 ): (error: unknown, context: string) => void {
   if (onError) {
     return (error, context) => {
       try {
         onError(error, context);
       } catch (reporterError) {
-        console.error('[ophinion/daemon] runtime error reporter failed', reporterError);
+        fallback(reporterError, `${context}:reporter`);
       }
     };
   }
-  return (error, context) => {
-    console.error(`[ophinion/daemon] ${context}`, error);
-  };
+  return fallback;
 }
 
 async function boundedStep(
@@ -364,7 +373,27 @@ async function createDaemonRuntimeInstance(
 ): Promise<DaemonRuntime> {
   const { dataDir, endpoint, identity } = resolved;
   const now = options.now ?? Date.now;
-  const report = createReporter(options.onError);
+  const baseLogSink =
+    options.logSink ??
+    createBoundedFileLogSink({ filePath: join(dataDir, 'runtime', 'daemon.log') });
+  let redactLogText: (text: string) => string = (text) => text;
+  const logSink = createRedactingLogSink(baseLogSink, (text) => redactLogText(text));
+  const fallbackReport = (error: unknown, context: string): void => {
+    const message = error instanceof Error ? error.message : String(error);
+    const safeMessage = redactLogText(message);
+    try {
+      console.error(`[ophinion/daemon] ${context}: ${safeMessage.slice(0, 512)}`);
+    } catch {
+      // Console failures are contained.
+    }
+  };
+  const runtimeLogger = createSafeLogger({
+    sink: logSink,
+    onError: (error) => fallbackReport(error, 'logging'),
+  });
+  const report = createReporter(options.onError, (error, context) => {
+    runtimeLogger.error('daemon.error', error, { context });
+  });
   const serverVersion = options.serverVersion ?? DEFAULT_SERVER_VERSION;
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
   const authenticator = await resolveAuthenticator(options, dataDir);
@@ -379,11 +408,26 @@ async function createDaemonRuntimeInstance(
     onError: (error) => report(error, 'delivery'),
   });
 
+  // Learning initialization restores the shared sequencer from durable journal positions before
+  // any other projection allocates sync ids.
+  const learning = new LearningCore({
+    dataDir,
+    sequencer,
+    now,
+    ...(options.learningPlanLimit !== undefined ? { planLimit: options.learningPlanLimit } : {}),
+    ...(options.learningSnapshotEvery !== undefined
+      ? { snapshotEvery: options.learningSnapshotEvery }
+      : {}),
+    onError: report,
+  });
+  await learning.init();
+
   const secrets = new SecretStore({
     dataDir,
     errorReporter: (error, context) => report(error, `secrets:${context}`),
   });
   await secrets.reload();
+  redactLogText = (text) => secrets.redact(text);
   const configStore = new ConfigStore({
     dataDir,
     secrets,
@@ -476,6 +520,8 @@ async function createDaemonRuntimeInstance(
     mcp,
     secrets,
     projections,
+    logSink,
+    ...(options.storageRecovery !== undefined ? { storageRecovery: options.storageRecovery } : {}),
     getWebConfig: () => webTools.getConfigSnapshot(),
     onError: (error, context) =>
       report(error, contextWithTask(`gateway:${context.operation}`, context.taskId)),
@@ -493,6 +539,7 @@ async function createDaemonRuntimeInstance(
     taskQueue: gateway.queue,
     listToolDefinitions: () => [...webTools.listTools(), ...toolRegistry.list()],
     webTools: { updateConfig: (config) => webTools.updateConfig(config) },
+    logger: runtimeLogger,
     reportError: (error, context) => report(error, `settings:${context}`),
   });
   await settingsRouter.initializeProjections();
@@ -519,6 +566,9 @@ async function createDaemonRuntimeInstance(
     ...(options.maxTransactionRoutes !== undefined
       ? { maxTransactionRoutes: options.maxTransactionRoutes }
       : {}),
+    ...(options.transactionLimits !== undefined
+      ? { transactionLimits: options.transactionLimits }
+      : {}),
     now,
     onError: report,
   });
@@ -542,18 +592,11 @@ async function createDaemonRuntimeInstance(
     resource: llmSyncResources.routing,
     backend: projections.routing.backend,
   });
-
-  const learning = new LearningCore({
-    dataDir,
-    sequencer,
-    now,
-    ...(options.learningPlanLimit !== undefined ? { planLimit: options.learningPlanLimit } : {}),
-    ...(options.learningSnapshotEvery !== undefined
-      ? { snapshotEvery: options.learningSnapshotEvery }
-      : {}),
-    onError: report,
+  dispatcher.registerResource({
+    resource: llmSyncResources.recovery,
+    backend: projections.recovery.backend,
   });
-  await learning.init();
+
   learning.register({
     registerResource: (registration) => dispatcher.registerResource(registration),
     registerTransaction: (registration) => dispatcher.registerTransaction(registration),
@@ -695,6 +738,22 @@ async function createDaemonRuntimeInstance(
       registration: RegisterTransactionOptions<TArgs, TIntent>,
     ): void {
       dispatcher.registerTransaction(registration);
+    },
+    retireSession(clientId: string): Promise<void> {
+      let fenceError: unknown;
+      let fenceFailed = false;
+      try {
+        dispatcher.retireSession(clientId);
+      } catch (error) {
+        fenceError = error;
+        fenceFailed = true;
+      }
+      const durable = learning.retireSession(clientId);
+      return fenceFailed
+        ? durable.then(() => {
+            throw fenceError;
+          })
+        : durable;
     },
   };
 }

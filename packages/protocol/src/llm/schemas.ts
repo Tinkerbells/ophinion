@@ -598,6 +598,7 @@ export const RouteSnapshotSchema = z.object({
   toolPolicy: ToolPolicySchema,
   workspaceId: WorkspaceIdSchema.nullable().optional(),
   fallbacks: z.array(RouteFallbackSnapshotSchema).max(LLM_ROUTE_FALLBACK_MAX_COUNT),
+  routeKey: z.string().min(1).max(LLM_ID_MAX_LENGTH).optional(),
 });
 
 export const SpendingCapConfigSchema = z.object({
@@ -637,6 +638,7 @@ export const TaskRecordSchema = z.object({
   toolCalls: ToolCallsSummarySchema,
   permissionSummary: PermissionSummarySchema,
   workspaceId: WorkspaceIdSchema.nullable(),
+  nextAttemptAt: timestamp().nullable().optional(),
   schemaVersion: z.number().int().nonnegative(),
 });
 
@@ -910,6 +912,24 @@ export const LlmRoutingSchemas = defineSyncCollectionSchemas({
   item: RoutingConfigSchema,
 });
 
+export const LlmRecoveryStatusSchema = z.object({
+  state: z.enum(['ready', 'degraded']),
+  admissionPaused: z.boolean(),
+  reason: z.string().min(1).max(LLM_DIAGNOSTIC_MAX_LENGTH).optional(),
+  operation: z.string().min(1).max(LLM_KEY_MAX_LENGTH).optional(),
+  taskId: TaskIdSchema.optional(),
+  pendingTransitions: z.number().int().nonnegative(),
+  pendingPermissionWrites: z.number().int().nonnegative(),
+  pendingUsageSettlements: z.number().int().nonnegative().optional(),
+  updatedAt: timestamp(),
+});
+
+export const LlmRecoverySchemas = defineSyncCollectionSchemas({
+  resource: llmSyncResources.recovery,
+  args: LlmSyncArgsSchema,
+  item: LlmRecoveryStatusSchema,
+});
+
 function collectionPayloadSchemas<TItem extends z.ZodType, TMeta extends z.ZodType>(
   item: TItem,
   meta: TMeta,
@@ -933,6 +953,7 @@ const permissionPayloads = collectionPayloadSchemas(
   PermissionSyncMetaSchema,
 );
 const routingPayloads = collectionPayloadSchemas(RoutingConfigSchema, z.null());
+const recoveryPayloads = collectionPayloadSchemas(LlmRecoveryStatusSchema, z.null());
 
 /** Snapshot and delta payload schemas for each synced LLM resource. */
 export const LlmProvidersSnapshotSchema = providerPayloads.snapshot;
@@ -945,3 +966,5 @@ export const LlmPermissionsSnapshotSchema = permissionPayloads.snapshot;
 export const LlmPermissionsDeltaSchema = permissionPayloads.delta;
 export const LlmRoutingSnapshotSchema = routingPayloads.snapshot;
 export const LlmRoutingDeltaSchema = routingPayloads.delta;
+export const LlmRecoverySnapshotSchema = recoveryPayloads.snapshot;
+export const LlmRecoveryDeltaSchema = recoveryPayloads.delta;

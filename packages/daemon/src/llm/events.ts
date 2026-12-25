@@ -71,6 +71,16 @@ export interface EventBufferSnapshot {
   readonly bytes: number;
 }
 
+export interface TaskEventSubscriptionsOptions {
+  /** Maximum simultaneously admitted listeners across all tasks. */
+  maxSubscriptions: number;
+  /** Structured sink for listener failures. */
+  onError?: (error: unknown, taskId: string) => void;
+}
+
+export type TaskSubscriptionAdmission =
+  { readonly ok: true; readonly unsubscribe: () => void } | { readonly ok: false };
+
 const DEFAULT_MAX_EVENTS = 256;
 const DEFAULT_MAX_BYTES = 64 * 1024;
 
@@ -187,5 +197,90 @@ export class TaskEventBuffer {
   private report(error: unknown): void {
     if (this.onError) this.onError(error);
     else console.error('[ophinion/daemon] task event buffer failure', error);
+  }
+}
+
+/**
+ * Live task event listeners owned independently from retained event history. Evicting a task's
+ * history does not drop its subscribers; admission is bounded and terminal delivery, explicit
+ * unsubscribe and shutdown release listeners.
+ */
+export class TaskEventSubscriptions {
+  private readonly maxSubscriptions: number;
+  private readonly onError: ((error: unknown, taskId: string) => void) | undefined;
+  private readonly subscriptions = new Map<string, Set<TaskEventListener>>();
+  private liveCount = 0;
+  private closed = false;
+
+  constructor(options: TaskEventSubscriptionsOptions) {
+    if (!Number.isSafeInteger(options.maxSubscriptions) || options.maxSubscriptions < 1) {
+      throw new RangeError('maxSubscriptions must be a positive integer');
+    }
+    this.maxSubscriptions = options.maxSubscriptions;
+    this.onError = options.onError;
+  }
+
+  get size(): number {
+    return this.liveCount;
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  admit(taskId: string, listener: TaskEventListener): TaskSubscriptionAdmission {
+    if (this.closed) return { ok: false };
+    const existing = this.subscriptions.get(taskId);
+    if (existing?.has(listener)) {
+      return { ok: true, unsubscribe: () => this.remove(taskId, listener, existing) };
+    }
+    if (this.liveCount >= this.maxSubscriptions) return { ok: false };
+    const listeners = existing ?? new Set<TaskEventListener>();
+    if (!existing) this.subscriptions.set(taskId, listeners);
+    listeners.add(listener);
+    this.liveCount += 1;
+    return { ok: true, unsubscribe: () => this.remove(taskId, listener, listeners) };
+  }
+
+  publish(taskId: string, event: TaskEvent): void {
+    const listeners = this.subscriptions.get(taskId);
+    if (!listeners) return;
+    for (const listener of Array.from(listeners)) {
+      if (!listeners.has(listener)) continue;
+      try {
+        listener(event);
+      } catch (error) {
+        this.report(error, taskId);
+      }
+    }
+  }
+
+  /** Releases every listener owned by a task after terminal delivery. */
+  release(taskId: string): void {
+    const listeners = this.subscriptions.get(taskId);
+    if (!listeners) return;
+    this.liveCount -= listeners.size;
+    listeners.clear();
+    this.subscriptions.delete(taskId);
+  }
+
+  /** Releases every listener on gateway shutdown. */
+  close(): void {
+    this.closed = true;
+    for (const listeners of this.subscriptions.values()) listeners.clear();
+    this.subscriptions.clear();
+    this.liveCount = 0;
+  }
+
+  private remove(taskId: string, listener: TaskEventListener, owned: Set<TaskEventListener>): void {
+    if (this.subscriptions.get(taskId) !== owned) return;
+    if (!owned.delete(listener)) return;
+    this.liveCount -= 1;
+    if (owned.size === 0) this.subscriptions.delete(taskId);
+  }
+
+  private report(error: unknown, taskId: string): void {
+    if (this.onError) this.onError(error, taskId);
+    else console.error('[ophinion/daemon] task event subscription failure', error);
   }
 }

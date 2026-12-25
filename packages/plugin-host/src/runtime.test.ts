@@ -557,6 +557,7 @@ describe('PluginRuntime activation timeouts and late settlement', () => {
 
     const context = capturedContext;
     expect(context).toBeDefined();
+    expect(context?.signal.aborted).toBe(true);
     if (context !== undefined) {
       expectPluginError(() => context.contribute(point, 'late', 'late'), 'inactive_context');
       expectPluginError(() => context.requireService(GRANTED_CAPABILITY), 'inactive_context');
@@ -613,8 +614,10 @@ describe('PluginRuntime activation timeouts and late settlement', () => {
     const activateStarted = Promise.withResolvers<void>();
     const lateResult = Promise.withResolvers<never>();
     const lateError = new PluginError('activation_failed', 'private late text');
+    let capturedContext: PluginServerContext | undefined;
     const loadEntry = vi.fn(async (): Promise<PluginServerModule> => ({
-      activate: () => {
+      activate: (context) => {
+        capturedContext = context;
         activateStarted.resolve();
         return lateResult.promise;
       },
@@ -631,6 +634,7 @@ describe('PluginRuntime activation timeouts and late settlement', () => {
     expect(error).toBeInstanceOf(PluginError);
     if (!(error instanceof PluginError)) throw new Error('Expected PluginError');
     expect(error.code).toBe('activation_timeout');
+    expect(capturedContext?.signal.aborted).toBe(true);
 
     lateResult.reject(lateError);
     await vi.advanceTimersByTimeAsync(0);
@@ -644,5 +648,268 @@ describe('PluginRuntime activation timeouts and late settlement', () => {
       expect(entry.error.message).toBe('Plugin activation failed');
       expect(entry.error.cause).toBe(lateError);
     }
+  });
+});
+
+describe('PluginRuntime activation lifetime retirement', () => {
+  test('marks the context stopped and withdraws contributions before abort then cleanup', async () => {
+    const dataRoot = await createDataRoot();
+    const point = defineExtensionPoint<number>('runtime.lifetime');
+    const order: string[] = [];
+    let capturedContext: PluginServerContext | undefined;
+    const runtimeRef: { current?: PluginRuntime } = {};
+    const loadEntry = vi.fn(async (): Promise<PluginServerModule> => ({
+      activate: (context) => {
+        capturedContext = context;
+        const { signal } = context;
+        context.contribute(point, 'item', 1);
+        signal.addEventListener(
+          'abort',
+          () => {
+            order.push(`abort:${signal.aborted}`);
+            order.push(`visible:${runtimeRef.current?.getContributions(point).length}`);
+            try {
+              context.contribute(point, 'late', 2);
+            } catch (error) {
+              order.push(
+                `abort-contribute:${error instanceof PluginError ? error.code : 'unknown'}`,
+              );
+            }
+          },
+          { once: true },
+        );
+        return () => {
+          order.push('cleanup');
+          try {
+            context.contribute(point, 'late', 3);
+          } catch (error) {
+            order.push(
+              `cleanup-contribute:${error instanceof PluginError ? error.code : 'unknown'}`,
+            );
+          }
+        };
+      },
+    }));
+    const harness = createHarness(dataRoot, { loadEntry });
+    const runtime = harness.runtime;
+    runtimeRef.current = runtime;
+
+    await runtime.start('demo-plugin', 'server.js', new Set());
+    const context = capturedContext;
+    expect(context?.signal.aborted).toBe(false);
+    expect(runtime.getContributions(point)).toHaveLength(1);
+
+    await runtime.stop('demo-plugin');
+
+    expect(context?.signal.aborted).toBe(true);
+    expect(order).toEqual([
+      'abort:true',
+      'visible:0',
+      'abort-contribute:inactive_context',
+      'cleanup',
+      'cleanup-contribute:inactive_context',
+    ]);
+    await runtime.stop('demo-plugin');
+    expect(order.filter((line) => line.startsWith('abort:'))).toHaveLength(1);
+  });
+
+  test('aborts the signal on activation failure before reporting the rejection', async () => {
+    const dataRoot = await createDataRoot();
+    const point = defineExtensionPoint<number>('runtime.failure-retirement');
+    let capturedContext: PluginServerContext | undefined;
+    const runtimeRef: { current?: PluginRuntime } = {};
+    let aborts = 0;
+    let visibleAtAbort: number | undefined;
+    const loadEntry = vi.fn(async (): Promise<PluginServerModule> => ({
+      activate: (context) => {
+        capturedContext = context;
+        context.contribute(point, 'partial', 1);
+        context.signal.addEventListener(
+          'abort',
+          () => {
+            aborts += 1;
+            visibleAtAbort = runtimeRef.current?.getContributions(point).length;
+          },
+          { once: true },
+        );
+        throw new Error('activation boom');
+      },
+    }));
+    const harness = createHarness(dataRoot, { loadEntry });
+    const runtime = harness.runtime;
+    runtimeRef.current = runtime;
+
+    const error = await catchRejection(runtime.start('demo-plugin', 'server.js', new Set()));
+
+    expect(error).toBeInstanceOf(PluginError);
+    expect(capturedContext?.signal.aborted).toBe(true);
+    expect(aborts).toBe(1);
+    expect(visibleAtAbort).toBe(0);
+    expect(runtime.getContributions(point)).toEqual([]);
+    expectPluginError(() => capturedContext?.contribute(point, 'late', 2), 'inactive_context');
+  });
+
+  test('notifies a cooperative waiting activation before timeout so it can stop and settle', async () => {
+    const dataRoot = await createDataRoot();
+    vi.useFakeTimers();
+    const point = defineExtensionPoint<number>('runtime.cooperative-timeout');
+    const started = Promise.withResolvers<void>();
+    const order: string[] = [];
+    let capturedContext: PluginServerContext | undefined;
+    const cleanup = vi.fn();
+    const cooperative = Promise.withResolvers<PluginCleanup>();
+    const loadEntry = vi.fn(async (): Promise<PluginServerModule> => ({
+      activate: (context) => {
+        capturedContext = context;
+        context.contribute(point, 'staged', 1);
+        started.resolve();
+        context.signal.addEventListener(
+          'abort',
+          () => {
+            order.push('abort');
+            cooperative.resolve(() => {
+              order.push('cleanup');
+              cleanup();
+            });
+          },
+          { once: true },
+        );
+        return cooperative.promise;
+      },
+    }));
+    const { runtime, reported } = createHarness(dataRoot, {
+      loadEntry,
+      activationTimeoutMs: 50,
+      cleanupTimeoutMs: 50,
+    });
+
+    const rejection = catchRejection(runtime.start('demo-plugin', 'server.js', new Set()));
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(50);
+    const error = await rejection;
+    expect(error).toBeInstanceOf(PluginError);
+    if (!(error instanceof PluginError)) throw new Error('Expected PluginError');
+    expect(error.code).toBe('activation_timeout');
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(capturedContext?.signal.aborted).toBe(true);
+    expect(order).toEqual(['abort', 'cleanup']);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(runtime.getContributions(point)).toEqual([]);
+    expectPluginError(() => capturedContext?.contribute(point, 'late', 2), 'inactive_context');
+    expect(reported).toEqual([]);
+  });
+
+  test('runs late cleanup once without cancelling or mutating its replacement activation', async () => {
+    const dataRoot = await createDataRoot();
+    vi.useFakeTimers();
+    const point = defineExtensionPoint<number>('runtime.replacement');
+    const signals: AbortSignal[] = [];
+    const contexts: PluginServerContext[] = [];
+    const cleanup = vi.fn();
+    let attempt = 0;
+    const activateStarted = Promise.withResolvers<void>();
+    const lateResult = Promise.withResolvers<PluginCleanup>();
+    const loadEntry = vi.fn(async (): Promise<PluginServerModule> => ({
+      activate: (context) => {
+        attempt += 1;
+        signals.push(context.signal);
+        contexts.push(context);
+        if (attempt === 1) {
+          context.contribute(point, 'old', 1);
+          activateStarted.resolve();
+          return lateResult.promise;
+        }
+        context.contribute(point, 'new', 2);
+      },
+    }));
+    const { runtime } = createHarness(dataRoot, { loadEntry, activationTimeoutMs: 50 });
+
+    const rejection = catchRejection(runtime.start('demo-plugin', 'server.js', new Set()));
+    await activateStarted.promise;
+    await vi.advanceTimersByTimeAsync(50);
+    await rejection;
+    expect(signals[0]?.aborted).toBe(true);
+    expect(runtime.getContributions(point)).toEqual([]);
+
+    await runtime.start('demo-plugin', 'server.js', new Set());
+    expect(signals[1]).toBeDefined();
+    expect(signals[1]).not.toBe(signals[0]);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(runtime.getContributions(point)).toEqual([
+      { pluginId: 'demo-plugin', id: 'new', value: 2 },
+    ]);
+    const firstContext = contexts[0];
+    expect(firstContext).toBeDefined();
+
+    lateResult.resolve(cleanup);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(runtime.getContributions(point)).toEqual([
+      { pluginId: 'demo-plugin', id: 'new', value: 2 },
+    ]);
+    if (firstContext !== undefined) {
+      expectPluginError(() => firstContext.contribute(point, 'old-late', 3), 'inactive_context');
+    }
+
+    await runtime.stop('demo-plugin');
+    expect(signals[1]?.aborted).toBe(true);
+    expect(runtime.getContributions(point)).toEqual([]);
+  });
+
+  test('bounds cleanup and isolates other plugins for legacy activations ignoring cancellation', async () => {
+    const dataRoot = await createDataRoot();
+    const point = defineExtensionPoint<number>('runtime.legacy-isolation');
+    const legacyCleanup = vi.fn(() => Promise.withResolvers<void>().promise);
+    const otherCleanup = vi.fn();
+    const loadEntry = vi.fn(async (entryPath: string): Promise<PluginServerModule> => {
+      if (entryPath === 'legacy.js') {
+        return {
+          activate: (context) => {
+            context.contribute(point, 'legacy', 1);
+            return legacyCleanup;
+          },
+        };
+      }
+      return {
+        activate: (context) => {
+          context.contribute(point, 'other', 2);
+          return otherCleanup;
+        },
+      };
+    });
+    const { runtime, reported } = createHarness(dataRoot, {
+      loadEntry,
+      activationTimeoutMs: 1_000,
+      cleanupTimeoutMs: 50,
+    });
+    await runtime.start('legacy-plugin', 'legacy.js', new Set());
+    await runtime.start('other-plugin', 'other.js', new Set());
+    vi.useFakeTimers();
+
+    const stopping = runtime.stop('legacy-plugin');
+    expect(runtime.getContributions(point)).toEqual([
+      { pluginId: 'other-plugin', id: 'other', value: 2 },
+    ]);
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(stopping).resolves.toBeUndefined();
+
+    expect(legacyCleanup).toHaveBeenCalledTimes(1);
+    expect(otherCleanup).not.toHaveBeenCalled();
+    expect(reported).toHaveLength(1);
+    expect(reported[0]?.pluginId).toBe('legacy-plugin');
+    if (reported[0]?.error instanceof PluginError) {
+      expect(reported[0].error.code).toBe('cleanup_timeout');
+    } else {
+      throw new Error('Expected cleanup_timeout PluginError');
+    }
+    expect(runtime.getContributions(point)).toEqual([
+      { pluginId: 'other-plugin', id: 'other', value: 2 },
+    ]);
+
+    await runtime.stop('other-plugin');
+    expect(otherCleanup).toHaveBeenCalledTimes(1);
+    expect(runtime.getContributions(point)).toEqual([]);
   });
 });

@@ -105,6 +105,8 @@ export interface StructuredOutputSessionOptions {
   clock?: () => number;
   budget?: StructuredRepairBudget;
   canRepair?: () => boolean;
+  /** Returns the concrete budget error when a repair cannot start; preserved verbatim. */
+  repairBudgetError?: () => LlmErrorEnvelope | null;
 }
 
 export interface StructuredRepairGenerateInput {
@@ -794,6 +796,8 @@ export class StructuredOutputSession {
     if (this.options.deadlineMs !== undefined && this.clock() >= this.options.deadlineMs) {
       return invalidOutputError('deadline_exceeded', repairsUsed);
     }
+    const repairBudgetError = this.options.repairBudgetError?.();
+    if (repairBudgetError) return repairBudgetError;
     if (this.options.canRepair && !this.options.canRepair()) {
       return invalidOutputError('budget_exhausted', repairsUsed);
     }

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { defineExtensionPoint, PLUGIN_MANIFEST_FILENAME } from '@ophinion/plugin-sdk';
+import type { PluginCleanup, PluginServerContext } from '@ophinion/plugin-sdk/server';
 import { PluginHostSnapshotSchema, type PluginCapability } from '@ophinion/protocol/plugin';
 import { PluginHost } from './index.js';
 
@@ -28,7 +29,12 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function source(capabilities: PluginCapability[] = [], version = '1.0.0', pluginId = id) {
+async function writePluginSource(
+  pluginId: string,
+  serverSource: string,
+  capabilities: PluginCapability[] = [],
+  version = '1.0.0',
+) {
   const path = join(root, pluginId);
   await mkdir(path, { recursive: true });
   await writeFile(
@@ -42,23 +48,32 @@ async function source(capabilities: PluginCapability[] = [], version = '1.0.0', 
     }),
   );
   await writeFile(join(path, 'client.mjs'), `throw new Error('client entry must never run');`);
-  await writeFile(
-    join(path, 'server.mjs'),
+  await writeFile(join(path, 'server.mjs'), serverSource);
+  return path;
+}
+
+async function source(capabilities: PluginCapability[] = [], version = '1.0.0', pluginId = id) {
+  return writePluginSource(
+    pluginId,
     `
+    import {appendFileSync} from 'node:fs';
     import {appendFile} from 'node:fs/promises';
     import {join} from 'node:path';
     export async function activate(context) {
       const log = (line) => appendFile(join(context.dataDir, 'events'), line + '\\n');
+      const logSync = (line) => appendFileSync(join(context.dataDir, 'events'), line + '\\n');
       await log('start ${version}');
+      context.signal.addEventListener('abort', () => logSync('abort ${version}'), { once: true });
       context.contribute({name:'lesson.sections'}, 'summary', '${version}');
       return () => log('stop ${version}');
     }
   `,
+    capabilities,
+    version,
   );
-  return path;
 }
 
-const events = () => readFile(join(dataRoot, id, 'events'), 'utf8');
+const events = (pluginId = id) => readFile(join(dataRoot, pluginId, 'events'), 'utf8');
 const state = () => host.getSnapshot().plugins[0]!;
 
 describe('trusted directory lifecycle', () => {
@@ -89,7 +104,7 @@ describe('trusted directory lifecycle', () => {
     await host.enable(id);
     await host.remove(id);
     expect(host.getSnapshot().plugins).toEqual([]);
-    expect(await events()).toBe('start 1.0.0\nstop 1.0.0\n'.repeat(3));
+    expect(await events()).toBe('start 1.0.0\nabort 1.0.0\nstop 1.0.0\n'.repeat(3));
     expect(await readdir(path)).toEqual(listing);
     expect(await readFile(join(path, 'server.mjs'), 'utf8')).toBe(script);
     await expect(host.enable(id)).rejects.toMatchObject({ code: 'plugin_not_found' });
@@ -129,7 +144,9 @@ describe('trusted directory lifecycle', () => {
       grantedCapabilities: [generate],
     });
     expect(host.getContributions(point)).toEqual([]);
-    expect(await events()).toBe('start 1.0.0\nstop 1.0.0\nstart 1.1.0\nstop 1.1.0\n');
+    expect(await events()).toBe(
+      'start 1.0.0\nabort 1.0.0\nstop 1.0.0\nstart 1.1.0\nabort 1.1.0\nstop 1.1.0\n',
+    );
     await host.grantCapabilities(id, [extract]);
     expect(host.getContributions(point)[0]?.value).toBe('1.2.0');
     await host.revokeCapability(id, extract);
@@ -254,5 +271,219 @@ describe('host isolation and ordering', () => {
     ]) {
       await expect(operation).rejects.toMatchObject({ code: 'host_closed' });
     }
+  });
+
+  test('close retires every activation before cleanup despite unrelated cleanup failures', async () => {
+    const failing = await writePluginSource(
+      'failing',
+      `
+      import {appendFileSync} from 'node:fs';
+      import {join} from 'node:path';
+      export function activate(context) {
+        const log = (line) => appendFileSync(join(context.dataDir, 'events'), line + '\\n');
+        log('start');
+        context.signal.addEventListener('abort', () => log('abort'), { once: true });
+        return () => {
+          log('cleanup');
+          throw new Error('cleanup failed');
+        };
+      }
+    `,
+    );
+    const healthy = await writePluginSource(
+      'healthy',
+      `
+      import {appendFileSync} from 'node:fs';
+      import {join} from 'node:path';
+      export function activate(context) {
+        const log = (line) => appendFileSync(join(context.dataDir, 'events'), line + '\\n');
+        log('start');
+        context.signal.addEventListener('abort', () => log('abort'), { once: true });
+        return () => log('cleanup');
+      }
+    `,
+    );
+    await host.installDirectory(failing);
+    await host.installDirectory(healthy);
+    await host.enable('failing');
+    await host.enable('healthy');
+
+    await expect(host.close()).resolves.toBeUndefined();
+
+    expect(await events('failing')).toBe('start\nabort\ncleanup\n');
+    expect(await events('healthy')).toBe('start\nabort\ncleanup\n');
+    expect(report).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'cleanup_failed' }),
+      'failing',
+    );
+    expect(host.getSnapshot().plugins.map((plugin) => [plugin.id, plugin.status])).toEqual([
+      ['failing', 'disabled'],
+      ['healthy', 'disabled'],
+    ]);
+    expect(host.getContributions(point)).toEqual([]);
+  });
+
+  test('activation failure aborts before cleanup and preserves unrelated plugins', async () => {
+    const broken = await writePluginSource(
+      'broken',
+      `
+      import {appendFileSync} from 'node:fs';
+      import {join} from 'node:path';
+      export function activate(context) {
+        const log = (line) => appendFileSync(join(context.dataDir, 'events'), line + '\\n');
+        log('start');
+        context.contribute({name:'lesson.sections'}, 'summary', 'partial');
+        context.signal.addEventListener('abort', () => {
+          log('abort');
+          try {
+            context.contribute({name:'lesson.sections'}, 'late', 'late');
+          } catch (error) {
+            log('late:' + error.code);
+          }
+        }, { once: true });
+        throw new Error('boom');
+      }
+    `,
+    );
+    await host.installDirectory(await source([], '1.0.0', 'healthy'));
+    await host.enable('healthy');
+    await host.installDirectory(broken);
+    const failed = await host.enable('broken');
+
+    expect(failed).toMatchObject({ status: 'failed', error: { code: 'activation_failed' } });
+    expect(await events('broken')).toBe('start\nabort\nlate:inactive_context\n');
+    expect(host.getSnapshot().plugins).toMatchObject([
+      { id: 'healthy', status: 'ready' },
+      { id: 'broken', status: 'failed' },
+    ]);
+    expect(host.getContributions(point)).toEqual([
+      { pluginId: 'healthy', id: 'summary', value: '1.0.0' },
+    ]);
+  });
+
+  test('late cleanup from a timed-out activation cannot cancel its replacement', async () => {
+    const late = Promise.withResolvers<PluginCleanup>();
+    const cleanup = vi.fn();
+    let attempts = 0;
+    const signals: AbortSignal[] = [];
+    const contexts: PluginServerContext[] = [];
+    host = new PluginHost({
+      ...options(),
+      activationTimeoutMs: 25,
+      loadEntry: async () => ({
+        activate: (context) => {
+          attempts += 1;
+          signals.push(context.signal);
+          contexts.push(context);
+          if (attempts === 1) {
+            context.contribute(point, 'old', 'old');
+            return late.promise;
+          }
+          context.contribute(point, 'summary', 'replacement');
+        },
+      }),
+    });
+    await host.installDirectory(await source([], '1.0.0', 'late-resolution'));
+    const failed = await host.enable('late-resolution');
+    expect(failed).toMatchObject({ status: 'failed', error: { code: 'activation_timeout' } });
+    expect(signals[0]?.aborted).toBe(true);
+    expect(host.getContributions(point)).toEqual([]);
+
+    expect((await host.enable('late-resolution')).status).toBe('ready');
+    expect(signals[1]).toBeDefined();
+    expect(signals[1]).not.toBe(signals[0]);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(host.getContributions(point)).toEqual([
+      { pluginId: 'late-resolution', id: 'summary', value: 'replacement' },
+    ]);
+
+    late.resolve(() => cleanup());
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1));
+    expect(signals[1]?.aborted).toBe(false);
+    expect(host.getContributions(point)).toEqual([
+      { pluginId: 'late-resolution', id: 'summary', value: 'replacement' },
+    ]);
+    const staleContext = contexts[0];
+    if (staleContext !== undefined) {
+      expect(() => staleContext.contribute(point, 'late', 'late')).toThrowError(
+        expect.objectContaining({ code: 'inactive_context' }),
+      );
+    }
+
+    await host.disable('late-resolution');
+    expect(signals[1]?.aborted).toBe(true);
+  });
+
+  test('late rejection from a timed-out activation is reported without affecting its replacement', async () => {
+    const late = Promise.withResolvers<PluginCleanup>();
+    let attempts = 0;
+    let replacementSignal: AbortSignal | undefined;
+    host = new PluginHost({
+      ...options(),
+      activationTimeoutMs: 25,
+      loadEntry: async () => ({
+        activate: (context) => {
+          attempts += 1;
+          if (attempts === 1) return late.promise;
+          replacementSignal = context.signal;
+          context.contribute(point, 'summary', 'replacement');
+        },
+      }),
+    });
+    await host.installDirectory(await source([], '1.0.0', 'late-rejection'));
+    const failed = await host.enable('late-rejection');
+    expect(failed).toMatchObject({ status: 'failed', error: { code: 'activation_timeout' } });
+    expect((await host.enable('late-rejection')).status).toBe('ready');
+
+    late.reject(new Error('late activation failure'));
+    await vi.waitFor(() =>
+      expect(report).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'activation_failed' }),
+        'late-rejection',
+      ),
+    );
+    expect(replacementSignal?.aborted).toBe(false);
+    expect(host.getContributions(point)).toEqual([
+      { pluginId: 'late-rejection', id: 'summary', value: 'replacement' },
+    ]);
+    await host.disable('late-rejection');
+    expect(replacementSignal?.aborted).toBe(true);
+  });
+
+  test('legacy plugins ignoring cancellation retain bounded cleanup and isolation', async () => {
+    const legacy = await writePluginSource(
+      'legacy',
+      `
+      export function activate(context) {
+        context.contribute({name:'lesson.sections'}, 'summary', 'legacy');
+        return () => new Promise(() => {});
+      }
+    `,
+    );
+    host = new PluginHost({ ...options(), cleanupTimeoutMs: 25 });
+    await host.installDirectory(legacy);
+    await host.installDirectory(await source([], '1.0.0', 'healthy'));
+    await host.enable('legacy');
+    await host.enable('healthy');
+
+    await expect(host.disable('legacy')).resolves.toMatchObject({
+      id: 'legacy',
+      status: 'disabled',
+    });
+
+    expect(report).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'cleanup_timeout' }),
+      'legacy',
+    );
+    expect(host.getContributions(point)).toEqual([
+      { pluginId: 'healthy', id: 'summary', value: '1.0.0' },
+    ]);
+    expect(host.getSnapshot().plugins).toMatchObject([
+      { id: 'legacy', status: 'disabled' },
+      { id: 'healthy', status: 'ready' },
+    ]);
+
+    await host.disable('healthy');
+    expect(host.getContributions(point)).toEqual([]);
   });
 });

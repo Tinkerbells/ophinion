@@ -26,6 +26,7 @@ export interface RuntimeOptions {
 interface Activation {
   readonly id: string;
   readonly contributions: ExtensionRegistry;
+  readonly controller: AbortController;
   phase: 'starting' | 'ready' | 'stopped';
   cleanup?: PluginCleanup;
 }
@@ -59,6 +60,7 @@ export class PluginRuntime {
       id,
       phase: 'starting',
       contributions: new ExtensionRegistry(id),
+      controller: new AbortController(),
     };
     const context = this.context(activation, new Set(grants));
     const timeout = new PluginError('activation_timeout', 'Plugin activation timed out.');
@@ -101,6 +103,7 @@ export class PluginRuntime {
   private retire(activation: Activation): void {
     activation.phase = 'stopped';
     activation.contributions.clear();
+    activation.controller.abort();
   }
 
   private async activate(
@@ -158,6 +161,7 @@ export class PluginRuntime {
       pluginId: activation.id,
       dataDir: join(this.options.dataRoot, activation.id),
       capabilities: new Set(grants),
+      signal: activation.controller.signal,
       requireService: <T>(capability: PluginCapability): T => {
         if (activation.phase === 'stopped')
           throw new PluginError('inactive_context', 'Plugin has stopped.');

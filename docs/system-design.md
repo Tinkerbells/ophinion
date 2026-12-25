@@ -96,8 +96,12 @@ transaction; disabling a plugin never leaves the core inconsistent.
 - **Snapshots and compaction** speed up startup and recovery; the journal remains the source of truth.
 - **State migrations** are forward-only, with a mandatory snapshot before migration; the daemon refuses
   to start on data it does not understand instead of guessing.
-- **Backup** is an export of snapshot and journal. Target: losing no more than the last unbacked-up
-  transactions; recovery — on a new machine from backup. Exact RPO/RTO numbers are refined in the pilot.
+- **Backup** is a consistent export of the learning store: a versioned snapshot, the matching journal
+  and replay evidence (accepted and refused transaction outcomes) through one committed position,
+  with format and data-schema versions plus per-file checksums. It restores into a fresh
+  installation without the original working directory. Target: losing no more than the last
+  unbacked-up transactions; recovery — on a new machine from backup. Exact RPO/RTO numbers are
+  refined in the pilot.
 
 ## 5. Client–daemon synchronization
 
@@ -141,17 +145,18 @@ transaction; disabling a plugin never leaves the core inconsistent.
 
 ## 7. Reliability and recovery
 
-| Failure                            | What happens                                                      | Recovery                                                                                            |
-| ---------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Daemon crash                       | an unfinished transaction is not committed                        | start from snapshot and journal tail; clients reconnect from the last sync id                       |
-| WebSocket disconnect               | the client sees stale data                                        | reconnect and delta by sync id; on a large gap — snapshot                                           |
-| LLM unavailable / error            | tasks don't fail, they wait/retry within budget                   | the loop works in manual mode; the user sees the reason                                             |
-| Tool source timeout or crash       | tool call fails with a bounded error; server process is restarted | the task continues or fails explicitly; the daemon stays healthy                                    |
-| Tool-using provider exceeds budget | task stops and its tool calls are cancelled                       | the loop works in manual mode; the user sees the reason                                             |
-| Plugin throws during a request     | the error is contained at the plugin boundary                     | the core and other plugins work; the plugin is marked failing                                       |
-| Incompatible client version        | handshake rejects or restricts capabilities                       | update the client; the daemon does not corrupt data                                                 |
-| Disk loss                          | local store is lost                                               | restore from the latest backup; degrade to the last RPO                                             |
-| Upgrade with migration             | risk of data corruption                                           | snapshot before migration, forward-only migration, rollback = restore snapshot and previous version |
+| Failure                            | What happens                                                      | Recovery                                                                                                                                                                                                                                                                                         |
+| ---------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Daemon crash                       | an unfinished transaction is not committed                        | start from snapshot and journal tail; clients reconnect from the last sync id                                                                                                                                                                                                                    |
+| WebSocket disconnect               | the client sees stale data                                        | reconnect and delta by sync id; on a large gap — snapshot                                                                                                                                                                                                                                        |
+| LLM unavailable / error            | tasks don't fail, they wait/retry within budget                   | the loop works in manual mode; the user sees the reason                                                                                                                                                                                                                                          |
+| Tool source timeout or crash       | tool call fails with a bounded error; server process is restarted | the task continues or fails explicitly; the daemon stays healthy                                                                                                                                                                                                                                 |
+| Tool-using provider exceeds budget | task stops and its tool calls are cancelled                       | the loop works in manual mode; the user sees the reason                                                                                                                                                                                                                                          |
+| Plugin throws during a request     | the error is contained at the plugin boundary                     | the core and other plugins work; the plugin is marked failing                                                                                                                                                                                                                                    |
+| Incompatible client version        | handshake rejects or restricts capabilities                       | update the client; the daemon does not corrupt data                                                                                                                                                                                                                                              |
+| Disk loss                          | local store is lost                                               | restore from the latest consistent backup; writes after the backup boundary are not recoverable; clients reset stale cursors                                                                                                                                                                     |
+| Restore from backup                | restored history ends at the backup commit boundary               | clean restore into a fresh data directory only: validates versions, checksums, snapshot + journal tail, replay evidence and sync-id boundary before installing the store with one rename; an existing store is refused, never overwritten; clients discard stale cursors and load full snapshots |
+| Upgrade with migration             | risk of data corruption                                           | pre-upgrade snapshot and untouched raw store kept before migration, forward-only migration; rollback = restore the pre-migration backup into a separate clean data directory and run the previous version there                                                                                  |
 
 Availability is not expressed in "nines": this is a local app. Health is measured by whether
 the loop is available without network and whether recorded attempts are lost.
@@ -190,10 +195,28 @@ the loop is available without network and whether recorded attempts are lost.
   non-managed daemon running, and replaces an incompatible desktop-managed daemon. Existing
   loopback TCP configuration stays supported.
 - Plugins declare contract version compatibility and a list of capabilities; an update
-  that expands capabilities requires user consent.
+  that expands capabilities requires user consent. A server plugin relying on the activation
+  lifetime signal (`context.signal`) must require a host version whose contract provides it in
+  `requirements.ophinion`; plugins that ignore the signal remain compatible with earlier hosts.
 - The daemon state schema migrates forward only; the daemon checks the data version before
-  starting and refuses to work on a newer version than it knows.
-- A broken upgrade rolls back to the pre-migration snapshot; the journal is never rewritten.
+  starting and refuses to work on a newer version than it knows. Backup export records its format
+  and data-schema version; another binary refuses backups from a newer format or schema before
+  touching its store.
+- Before a forward migration the daemon preserves the pre-upgrade raw snapshot and journal
+  untouched, and a pre-migration backup can be exported for restore into a clean directory.
+- A broken upgrade rolls back to the pre-migration snapshot and untouched journal with the previous
+  binary; the existing journal is never rewritten and history after the backup boundary is not
+  restored by an older backup.
+- Clean restore accepts only a fresh learning store: an existing `<dataDir>/learning` directory is
+  refused rather than overwritten. The backup is validated in a staging directory — versions,
+  checksums, journal sequence, snapshot plus journal tail replay, replay evidence and sync-id
+  boundary — then installed with one rename; validation failure leaves no store or restore
+  artifacts behind.
+- Rollback from a backup does not replace an active store in place: restore the backup into a
+  separate clean data directory and start the previous binary against it.
+- After any restore clients reset stale cursors: restored data is a new history boundary, the
+  daemon publishes fresh collection epochs, and pre-restore cursors are rejected in favour of a
+  full snapshot instead of silently continuing from an older position.
 
 ## 10. Deliberately not doing
 

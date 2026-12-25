@@ -586,6 +586,83 @@ describe('harness adapter contract', () => {
   });
 });
 
+describe('HarnessProcess shutdown and escalation characterization', () => {
+  test('cancellation escalates to forced kill when SIGTERM is ignored and ignores late exits', async () => {
+    const port = new FakePort();
+    exitOnSignal(port, true);
+    const controller = new AbortController();
+    const process = new HarnessProcess({
+      command: 'harness-cli',
+      args: [],
+      cwd: '/workspace',
+      port,
+      signal: controller.signal,
+      killGraceMs: 15,
+      forceExitWaitMs: 500,
+    });
+    const running = process.start();
+    expect(port.spawns).toHaveLength(1);
+    controller.abort();
+    const result = await running;
+    const pid = port.spawns[0]!.child.pid;
+    expect(result.cancelled).toBe(true);
+    expect(result.timedOut).toBe(false);
+    expect(result.error).toMatchObject({ code: 'llm_cancelled', retryable: false });
+    expect(port.kills).toEqual([
+      { pid: -pid, signal: 'SIGTERM' },
+      { pid: -pid, signal: 'SIGKILL' },
+    ]);
+    expect(result.cleanup).toMatchObject({
+      gracefulKillSent: true,
+      forcedKillSent: true,
+      killAttempts: 2,
+      errors: [],
+    });
+
+    controller.abort();
+    port.findChild(pid)?.exit(1, null);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(port.kills).toHaveLength(2);
+    expect(result.cancelled).toBe(true);
+    expect(result.exitCode).toBeNull();
+  });
+
+  test('shutdown escalates to forced kill, reports owner stop and is idempotent', async () => {
+    const port = new FakePort();
+    exitOnSignal(port, true);
+    const process = new HarnessProcess({
+      command: 'harness-cli',
+      args: [],
+      cwd: '/workspace',
+      port,
+      killGraceMs: 15,
+      forceExitWaitMs: 500,
+    });
+    const running = process.start();
+    const stopped = process.shutdown();
+    const result = await running;
+    await stopped;
+    const pid = port.spawns[0]!.child.pid;
+    expect(result.stoppedByOwner).toBe(true);
+    expect(result.cancelled).toBe(false);
+    expect(result.timedOut).toBe(false);
+    expect(result.error).toBeNull();
+    expect(port.kills).toEqual([
+      { pid: -pid, signal: 'SIGTERM' },
+      { pid: -pid, signal: 'SIGKILL' },
+    ]);
+    expect(result.cleanup).toMatchObject({
+      gracefulKillSent: true,
+      forcedKillSent: true,
+      killAttempts: 2,
+      errors: [],
+    });
+
+    await process.shutdown();
+    expect(port.kills).toHaveLength(2);
+  });
+});
+
 describe('HarnessProcess cleanup timers', () => {
   test('does not leave a pending timer when a signal kill exits synchronously', async () => {
     const port = new FakePort();

@@ -10,6 +10,7 @@ import {
   estimateMessagesTokens,
   estimateTextTokens,
   localDayKey,
+  outputTokenAllowance,
   resolveDeadlineMs,
   supportsCostBudget,
   sumTaskSpendForPeriod,
@@ -180,6 +181,40 @@ describe('budgets and token estimates', () => {
     });
     expect(third.exceeded).toBe('output_tokens');
     expect(third.error?.code).toBe('llm_budget_exhausted');
+  });
+
+  test('refuses zero remaining output and never clamps an exhausted allowance', () => {
+    const tracker = new TaskBudgetTracker({
+      budget: { maxWallMs: 60_000, maxOutputTokens: 10 },
+      deadlineAt: iso(BASE_TIME + 60_000),
+      acceptedAtMs: BASE_TIME,
+      clock: () => BASE_TIME,
+    });
+    expect(tracker.checkRemainingOutput()).toBeNull();
+    expect(outputTokenAllowance(tracker, 64)).toBe(10);
+    tracker.recordAttemptUsage({ inputTokens: 1, outputTokens: 10 });
+    expect(tracker.remainingOutputTokens).toBe(0);
+    expect(tracker.checkRemainingOutput()?.code).toBe('llm_budget_exhausted');
+    expect(outputTokenAllowance(tracker, 64)).toBe(0);
+    const unlimited = new TaskBudgetTracker({
+      budget: { maxWallMs: 60_000 },
+      deadlineAt: iso(BASE_TIME + 60_000),
+      acceptedAtMs: BASE_TIME,
+      clock: () => BASE_TIME,
+    });
+    expect(unlimited.checkRemainingOutput()).toBeNull();
+    expect(outputTokenAllowance(unlimited, 64)).toBe(64);
+    expect(outputTokenAllowance(unlimited)).toBeUndefined();
+
+    const costTracker = new TaskBudgetTracker({
+      budget: { maxWallMs: 60_000, maxCostUsd: 0.004 },
+      deadlineAt: iso(BASE_TIME + 60_000),
+      acceptedAtMs: BASE_TIME,
+      clock: () => BASE_TIME,
+    });
+    expect(costTracker.checkRemainingCost()).toBeNull();
+    costTracker.recordAttemptUsage({ inputTokens: 1, outputTokens: 1, reportedCostUsd: 0.004 });
+    expect(costTracker.checkRemainingCost()?.code).toBe('llm_budget_exhausted');
   });
 
   test('records provider-reported and configured cost, marking unknown cost as unknown', () => {
@@ -420,6 +455,24 @@ describe('PeriodSpendTracker', () => {
     expect(snapshot.knownSpendUsd).toBeCloseTo(0.25);
     expect(snapshot.unknownCostCalls).toBe(1);
     expect(snapshot.remainingUsd).toBeCloseTo(0.75);
+  });
+
+  test('syncs durable period totals before admission and honours the latest cap', () => {
+    const now = new Date(2026, 0, 1, 10).getTime();
+    const tracker = new PeriodSpendTracker({
+      config: { period: 'daily', capUsd: 0.005 },
+      clock: () => now,
+    });
+    tracker.syncPeriodTotals({ knownSpendUsd: 0.007, unknownCostCalls: 2 }, now);
+    expect(tracker.snapshot().knownSpendUsd).toBeCloseTo(0.007);
+    expect(tracker.snapshot().unknownCostCalls).toBe(2);
+    expect(tracker.checkCanStart(now)?.code).toBe('llm_budget_exhausted');
+    tracker.setCap(0.008, now);
+    expect(tracker.checkCanStart(now)).toBeNull();
+    tracker.syncPeriodTotals({ knownSpendUsd: 0, unknownCostCalls: 0 }, now + 24 * 60 * 60 * 1000);
+    const rolled = tracker.snapshot(now + 24 * 60 * 60 * 1000);
+    expect(rolled.knownSpendUsd).toBe(0);
+    expect(rolled.unknownCostCalls).toBe(0);
   });
 
   test('unknown cost does not consume cap and zero cap blocks new starts', () => {

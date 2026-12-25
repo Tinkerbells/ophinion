@@ -19,6 +19,8 @@ import type {
 import { RetryPolicy, type RetryPolicyOptions, type RetryScheduler } from '../sync/backoff.js';
 import {
   SyncRpcError,
+  isSyncErrorEnvelope,
+  isSyncUpdatePayload,
   type SyncHost,
   type SyncRequestOptions,
   type SyncSubscription,
@@ -118,14 +120,6 @@ const defaultScheduler: RetryScheduler = {
   setTimeout: (handler, delayMs) => setTimeout(handler, delayMs),
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
-
-function isSyncErrorEnvelope(value: unknown): value is SyncErrorEnvelope {
-  if (typeof value !== 'object' || value === null) return false;
-  const code = 'code' in value ? value.code : undefined;
-  const message = 'message' in value ? value.message : undefined;
-  const retryable = 'retryable' in value ? value.retryable : undefined;
-  return typeof code === 'string' && typeof message === 'string' && typeof retryable === 'boolean';
-}
 
 function rpcError(
   code: SyncErrorEnvelope['code'],
@@ -699,11 +693,14 @@ export class WebSocketSyncHost implements SyncHost {
   }
 
   private handleLivePayload(payload: object): void {
-    if (!('subscriptionId' in payload) || typeof payload.subscriptionId !== 'string') return;
+    if (!isSyncUpdatePayload(payload)) {
+      this.reportError(new Error('Malformed sync update payload'), 'receive');
+      return;
+    }
+    if (typeof payload.subscriptionId !== 'string') return;
     const subscription = this.subscriptions.get(payload.subscriptionId);
     if (!subscription) return;
-    const frame = payload as unknown as SyncUpdatePayload<unknown>;
-    subscription.notifyUpdate(frame);
+    subscription.notifyUpdate(payload);
   }
 
   private handleWelcome(socket: WebSocketLike, payload: object): void {

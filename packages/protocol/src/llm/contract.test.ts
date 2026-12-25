@@ -599,6 +599,7 @@ describe('LLM sync resources and package exports', () => {
       'toolGroups',
       'permissions',
       'routing',
+      'recovery',
     ]);
     expect(resources.llmSyncResources.providers.requestType).toBe('llm.providers.sync.request');
     expect(resources.llmSyncResources.toolSources.updateType).toBe('llm.toolSources.update');

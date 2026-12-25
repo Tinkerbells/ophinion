@@ -2,6 +2,7 @@
 
 import type { SyncCollectionDescriptor } from '@ophinion/protocol/sync/descriptor';
 import type {
+  LlmRecoveryStatus,
   LlmSyncArgs,
   PermissionRequest,
   PermissionSyncMeta,
@@ -143,6 +144,7 @@ export class LlmSyncProjections {
   readonly toolGroups: SyncProjectionCollection<ToolGroupState, ToolGroupsMeta>;
   readonly permissions: SyncProjectionCollection<PermissionRequest, PermissionSyncMeta>;
   readonly routing: SyncProjectionCollection<RoutingConfig, null>;
+  readonly recovery: SyncProjectionCollection<LlmRecoveryStatus, null>;
 
   constructor(options: LlmSyncProjectionsOptions) {
     const shared = {
@@ -182,6 +184,11 @@ export class LlmSyncProjections {
     this.routing = new SyncProjectionCollection({
       ...shared,
       resource: llmSyncResources.routing,
+      meta: null,
+    });
+    this.recovery = new SyncProjectionCollection({
+      ...shared,
+      resource: llmSyncResources.recovery,
       meta: null,
     });
   }
@@ -288,6 +295,10 @@ export class LlmSyncProjections {
     return this.routing.remove(args, LLM_ROUTING_ITEM_ID);
   }
 
+  setRecovery(args: LlmSyncArgs, status: LlmRecoveryStatus): Promise<void> {
+    return this.recovery.upsert(args, status);
+  }
+
   async flushAll(args: LlmSyncArgs = {}): Promise<void> {
     await Promise.all([
       this.providers.flush(args),
@@ -295,6 +306,7 @@ export class LlmSyncProjections {
       this.toolGroups.flush(args),
       this.permissions.flush(args),
       this.routing.flush(args),
+      this.recovery.flush(args),
     ]);
   }
 
@@ -305,6 +317,7 @@ export class LlmSyncProjections {
       this.toolGroups.closeAndDrain(),
       this.permissions.closeAndDrain(),
       this.routing.closeAndDrain(),
+      this.recovery.closeAndDrain(),
     ]);
   }
 
@@ -314,6 +327,7 @@ export class LlmSyncProjections {
     this.toolGroups.close();
     this.permissions.close();
     this.routing.close();
+    this.recovery.close();
   }
 }
 

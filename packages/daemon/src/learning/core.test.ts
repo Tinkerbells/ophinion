@@ -10,6 +10,7 @@ import {
   learningGraphTransaction,
   learningPlan,
   type AttemptInput,
+  type LearningAttemptsIntent,
   type LearningConceptView,
   type LearningGraphIntent,
   type LearningGraphMeta,
@@ -17,7 +18,6 @@ import {
   type LearningPlanItem,
   type LearningPlanMeta,
 } from '@ophinion/protocol/learning/descriptor';
-import { LearningJournalRecordSchema } from '@ophinion/protocol/learning/schemas';
 import type {
   SyncCollectionDelta,
   SyncPageRequest,
@@ -30,10 +30,17 @@ import {
   SyncSequencer,
   type SyncLiveFrame,
   type SyncTransactionCommitResult,
+  type SyncTransactionCoordinatorOptions,
+  type SyncTransactionHandler,
 } from '../sync/index.js';
+import { restoreLearningBackup } from './backup.js';
 import { LearningCore, type LearningCoreOptions } from './core.js';
 import { LearningJournal, LearningSchemaError } from './journal.js';
-import type { LearningRegistrar } from './projections.js';
+import type {
+  LearningGraphBackend,
+  LearningPlanBackend,
+  LearningRegistrar,
+} from './projections.js';
 
 const t0 = Date.parse('2026-01-01T00:00:00.000Z');
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -79,12 +86,35 @@ function rejectedError(result: SyncTransactionCommitResult): SyncDomainError {
   return result.error;
 }
 
-async function journalRecords(path: string): Promise<unknown[]> {
+function rejectionOf(result: SyncTransactionCommitResult): unknown {
+  expect(result.status).toBe('rejected');
+  if (result.status !== 'rejected') throw new Error('Expected rejected transaction');
+  return result.error;
+}
+
+async function journalRecords(path: string): Promise<Array<Record<string, unknown>>> {
   const raw = await readFile(path, 'utf8');
   return raw
     .split('\n')
     .filter((line) => line.length > 0)
-    .map((line) => LearningJournalRecordSchema.parse(JSON.parse(line) as unknown));
+    .map((line) => {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new Error('Expected a journal record object');
+      }
+      return parsed as Record<string, unknown>;
+    });
+}
+
+async function journalRawLines(path: string): Promise<string[]> {
+  let raw: string;
+  try {
+    raw = await readFile(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  return raw.split('\n').filter((line) => line.length > 0);
 }
 
 function graphRequest(
@@ -149,6 +179,28 @@ async function createCoreHarness(
   return { core, registrar, graphTx, attemptsTx };
 }
 
+function routeHandler<TIntent>(
+  registration: RegisterTransactionOptions<unknown, unknown>,
+  errors?: Array<{ error: unknown; context: string }>,
+  limits: Partial<SyncTransactionCoordinatorOptions> = {},
+): SyncTransactionHandler<Record<never, never>, TIntent> {
+  return createSyncTransactionHandler<Record<never, never>, TIntent>({
+    ...limits,
+    transaction: { responseType: registration.transaction.responseType },
+    authorize: () => undefined,
+    commit: (request, context) =>
+      registration.commit(
+        request as unknown as SyncTransactionRequest<unknown, unknown>,
+        context,
+      ) as SyncTransactionCommitResult | Promise<SyncTransactionCommitResult>,
+    ...(registration.resolveReceipt ? { resolveReceipt: registration.resolveReceipt } : {}),
+    ...(registration.isSessionRetired
+      ? { isSessionRetired: (clientId) => registration.isSessionRetired!(clientId) }
+      : {}),
+    ...(errors ? { onError: (error) => errors.push({ error, context: 'transaction' }) } : {}),
+  });
+}
+
 describe('learning core initialization and registration', () => {
   test('initializes empty projections and registers resources plus transactions', async () => {
     const dataDir = await tempDataDir();
@@ -158,8 +210,8 @@ describe('learning core initialization and registration', () => {
     expect(core.initialized).toBe(true);
     expect(core.journalSeq).toBe(0);
     expect(registrar.resources).toHaveLength(2);
-    expect(registrar.resources[0]).toEqual({ resource: learningGraph, backend: core.graphBackend });
-    expect(registrar.resources[1]).toEqual({ resource: learningPlan, backend: core.planBackend });
+    expect(registrar.resources[0]?.resource).toBe(learningGraph);
+    expect(registrar.resources[1]?.resource).toBe(learningPlan);
     expect(registrar.transactions.map((entry) => entry.transaction)).toEqual([
       learningGraphTransaction,
       learningAttemptsTransaction,
@@ -167,13 +219,15 @@ describe('learning core initialization and registration', () => {
     expect(graphTx.transaction).toBe(learningGraphTransaction);
     expect(attemptsTx.transaction).toBe(learningAttemptsTransaction);
 
-    const graphRead = await core.graphBackend.read({});
+    const registeredGraph = registrar.resources[0]?.backend as LearningGraphBackend;
+    const registeredPlan = registrar.resources[1]?.backend as LearningPlanBackend;
+    const graphRead = await registeredGraph.read({});
     expect(graphRead.mode).toBe('snapshot');
     if (graphRead.mode === 'snapshot') {
       expect(graphRead.snapshot.items).toEqual([]);
       expect(graphRead.snapshot.meta).toEqual({ total: 0 });
     }
-    const planRead = await core.planBackend.read({});
+    const planRead = await registeredPlan.read({});
     expect(planRead.mode).toBe('snapshot');
     if (planRead.mode === 'snapshot') {
       expect(planRead.snapshot.items).toEqual([]);
@@ -186,6 +240,22 @@ describe('learning core initialization and registration', () => {
     }
     expect(core.conceptViews()).toEqual([]);
     expect(core.plan().items).toEqual([]);
+    await core.close();
+  });
+
+  test('serializes registered reads behind in-flight commits', async () => {
+    const dataDir = await tempDataDir();
+    const { core, registrar } = await createCoreHarness(dataDir, { now: () => t0 });
+    const registeredGraph = registrar.resources[0]?.backend as LearningGraphBackend;
+    const commit = core.commitGraphTransaction(
+      graphRequest(1, { kind: 'upsertConcept', concept: { id: 'a', title: 'Alpha' } }),
+    );
+    const read = await registeredGraph.read({}, undefined);
+    const result = await commit;
+    expect(result.status).toBe('accepted');
+    if (read.mode !== 'snapshot') throw new Error('Expected graph snapshot');
+    expect(read.snapshot.items.map((item) => item.value.id)).toEqual(['a']);
+    expect(read.headSyncId).toBeGreaterThan(0);
     await core.close();
   });
 
@@ -211,7 +281,7 @@ describe('learning core mutations and projections', () => {
   test('commits graph and attempt transactions, publishes deltas and rejects invalid edits', async () => {
     const dataDir = await tempDataDir();
     let nowMs = t0;
-    const { core, graphTx, attemptsTx } = await createCoreHarness(dataDir, {
+    const { core } = await createCoreHarness(dataDir, {
       now: () => nowMs,
     });
 
@@ -227,7 +297,7 @@ describe('learning core mutations and projections', () => {
     graphFrames.length = 0;
     planFrames.length = 0;
 
-    const upsertA = await graphTx.commit({
+    const upsertA = await core.commitGraphTransaction({
       requestId: 'req-1',
       clientId: 'client',
       transactionId: 1,
@@ -274,15 +344,23 @@ describe('learning core mutations and projections', () => {
     let records = await journalRecords(core.journalPath);
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
-      schemaVersion: 1,
+      schemaVersion: 2,
       seq: 1,
-      type: 'concept.upserted',
+      outcome: 'accepted',
+      syncId: syncIdA,
+      maxSyncId: syncIdA,
       recordedAt: iso(t0),
-      payload: { concept: { id: 'a', title: 'Alpha', topic: 'general' } },
+      receipt: { clientId: 'client', transactionId: 1, binding: expect.any(String) },
+      events: [
+        {
+          type: 'concept.upserted',
+          payload: { concept: { id: 'a', title: 'Alpha', topic: 'general' } },
+        },
+      ],
     });
 
     acceptedSyncId(
-      await graphTx.commit(
+      await core.commitGraphTransaction(
         graphRequest(2, {
           kind: 'upsertConcept',
           concept: { id: 'b', title: 'Beta', topic: 'math' },
@@ -290,7 +368,7 @@ describe('learning core mutations and projections', () => {
       ),
     );
     acceptedSyncId(
-      await graphTx.commit(
+      await core.commitGraphTransaction(
         graphRequest(3, { kind: 'setPrerequisites', conceptId: 'b', prerequisites: ['a'] }),
       ),
     );
@@ -306,32 +384,49 @@ describe('learning core mutations and projections', () => {
     expect(records).toHaveLength(3);
     const framesBeforeRejections = graphFrames.length;
 
-    const cycle = await graphTx.commit(
+    const cycle = await core.commitGraphTransaction(
       graphRequest(4, { kind: 'setPrerequisites', conceptId: 'a', prerequisites: ['b'] }),
     );
     expect(rejectedError(cycle)).toMatchObject({
       code: 'conflict',
       domainCode: 'learning.prerequisite_cycle',
     });
-    const hasDependents = await graphTx.commit(
+    const hasDependents = await core.commitGraphTransaction(
       graphRequest(5, { kind: 'removeConcept', conceptId: 'a' }),
     );
     expect(rejectedError(hasDependents)).toMatchObject({
       code: 'conflict',
       domainCode: 'learning.has_dependents',
     });
-    const missingConcept = await attemptsTx.commit(
+    const missingConcept = await core.commitAttemptsTransaction(
       attemptRequest(6, { conceptId: 'missing', mode: 'recall', outcome: 'correct' }),
     );
     expect(rejectedError(missingConcept)).toMatchObject({
       code: 'not_found',
       domainCode: 'learning.concept_missing',
     });
-    expect(await journalRecords(core.journalPath)).toHaveLength(3);
+    records = await journalRecords(core.journalPath);
+    expect(records).toHaveLength(6);
+    expect(records[3]).toMatchObject({
+      schemaVersion: 2,
+      seq: 4,
+      outcome: 'refused',
+      syncId: null,
+      receipt: { clientId: 'client', transactionId: 4, binding: expect.any(String) },
+      events: [],
+      error: { code: 'conflict', domainCode: 'learning.prerequisite_cycle' },
+    });
+    expect(records[5]).toMatchObject({
+      schemaVersion: 2,
+      seq: 6,
+      outcome: 'refused',
+      syncId: null,
+      error: { code: 'not_found', domainCode: 'learning.concept_missing' },
+    });
     expect(graphFrames).toHaveLength(framesBeforeRejections);
 
     const attemptTime = t0;
-    const attemptResult = await attemptsTx.commit(
+    const attemptResult = await core.commitAttemptsTransaction(
       attemptRequest(7, {
         conceptId: 'a',
         mode: 'diagnostic',
@@ -343,22 +438,30 @@ describe('learning core mutations and projections', () => {
     );
     acceptedSyncId(attemptResult);
     records = await journalRecords(core.journalPath);
-    expect(records).toHaveLength(4);
-    expect(records[3]).toMatchObject({
-      schemaVersion: 1,
-      seq: 4,
-      type: 'attempt.recorded',
+    expect(records).toHaveLength(7);
+    expect(records[6]).toMatchObject({
+      schemaVersion: 2,
+      seq: 7,
+      outcome: 'accepted',
       recordedAt: iso(t0),
-      payload: {
-        attemptId: 'attempt-1',
-        conceptId: 'a',
-        mode: 'diagnostic',
-        outcome: 'correct',
-        sessionId: 'session-1',
-        selfExplanation: 'Because retrieval confirms it',
-        answeredAt: iso(attemptTime - 1000),
-      },
+      receipt: { clientId: 'client', transactionId: 7, binding: expect.any(String) },
+      events: [
+        {
+          type: 'attempt.recorded',
+          payload: {
+            attemptId: 'attempt-1',
+            conceptId: 'a',
+            mode: 'diagnostic',
+            outcome: 'correct',
+            sessionId: 'session-1',
+            selfExplanation: 'Because retrieval confirms it',
+            answeredAt: iso(attemptTime - 1000),
+          },
+        },
+      ],
     });
+    expect(records[6]?.syncId).toBeTypeOf('number');
+    expect(records[6]?.maxSyncId).toBe(records[6]?.syncId);
     expect(core.conceptView('a')).toMatchObject({
       mastery: 'mastered',
       masterySource: 'diagnostic',
@@ -560,7 +663,7 @@ describe('learning core snapshots, restart and shutdown', () => {
 
     await writeFile(
       snapshotPath,
-      JSON.stringify({ schemaVersion: 2, journalSeq: 2, state: { concepts: [] } }),
+      JSON.stringify({ schemaVersion: 3, journalSeq: 2, state: { concepts: [] } }),
       'utf8',
     );
     await expect(createCoreHarness(dataDir, { now: () => t0 })).rejects.toBeInstanceOf(
@@ -696,37 +799,158 @@ describe('learning core snapshots, restart and shutdown', () => {
     await core.close();
   });
 
-  test('acknowledges a committed event when projection publish fails without duplicating retries', async () => {
+  test('acknowledges a committed event with its own position when projection publish fails', async () => {
     const dataDir = await tempDataDir();
     const errors: Array<{ error: unknown; context: string }> = [];
-    const { core } = await createCoreHarness(dataDir, {
+    const sequencer = new SyncSequencer();
+    const { core, graphTx } = await createCoreHarness(dataDir, {
       now: () => t0,
+      sequencer,
       onError: (error, context) => errors.push({ error, context }),
     });
-    const handler = createSyncTransactionHandler<Record<never, never>, LearningGraphIntent>({
-      transaction: { responseType: learningGraphTransaction.responseType },
-      authorize: () => undefined,
-      commit: (request) => core.commitGraphIntent(request.intent),
-      onError: (error) => errors.push({ error, context: 'transaction' }),
-    });
-    vi.spyOn(core.planBackend, 'notifyChanged').mockRejectedValueOnce(new Error('publish failed'));
+    const handler = routeHandler<LearningGraphIntent>(graphTx, errors);
     const request = graphRequest(1, {
       kind: 'upsertConcept',
       concept: { id: 'a', title: 'A' },
     });
-    const first = await handler.handle(request);
-    expect(first.payload).toMatchObject({ status: 'accepted', error: null });
-    expect(first.payload.status === 'accepted' ? first.payload.syncId : -1).toBeGreaterThan(0);
-    const retry = await handler.handle(request);
-    expect(retry.payload).toMatchObject({
-      status: 'accepted',
-      error: null,
-      syncId: first.payload.status === 'accepted' ? first.payload.syncId : -2,
+    vi.spyOn(core.planBackend, 'replaceAll').mockImplementationOnce(async () => {
+      sequencer.next();
+      throw new Error('publish failed');
     });
+    const first = await handler.handle(request);
+    expect(first.payload).toMatchObject({ status: 'accepted', error: null, syncId: 1 });
+    expect(sequencer.current()).toBe(2);
+    const retry = await handler.handle(request);
+    expect(retry.payload).toMatchObject({ status: 'accepted', error: null, syncId: 1 });
     expect(core.journalSeq).toBe(1);
+    expect(core.committedSyncId).toBe(1);
     expect(core.conceptView('a')).not.toBeNull();
     expect(errors.some((entry) => entry.context === 'projection:publish')).toBe(true);
+    const graphRead = await core.graphBackend.read({}, undefined);
+    if (graphRead.mode !== 'snapshot') throw new Error('Expected rebuilt graph snapshot');
+    expect(graphRead.snapshot.items.map((item) => item.value.id)).toEqual(['a']);
+    const planRead = await core.planBackend.read({}, undefined);
+    if (planRead.mode !== 'snapshot') throw new Error('Expected rebuilt plan snapshot');
+    expect(planRead.snapshot.items.map((item) => item.value.conceptId)).toEqual(['a']);
+    const records = await journalRecords(core.journalPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ outcome: 'accepted', seq: 1, syncId: 1, maxSyncId: 1 });
     handler.close();
+    await core.close();
+  });
+
+  test('never publishes newer committed state under an older replayed receipt position', async () => {
+    const dataDir = await tempDataDir();
+    const errors: Array<{ error: unknown; context: string }> = [];
+    const { core, graphTx } = await createCoreHarness(dataDir, {
+      now: () => t0,
+      onError: (error, context) => errors.push({ error, context }),
+    });
+    const graphFrames: Array<
+      SyncLiveFrame<SyncCollectionDelta<LearningConceptView, LearningGraphMeta>>
+    > = [];
+    const planFrames: Array<
+      SyncLiveFrame<SyncCollectionDelta<LearningPlanItem, LearningPlanMeta>>
+    > = [];
+    const unsubscribeGraph = core.graphBackend.subscribe({}, (frame) => graphFrames.push(frame));
+    const unsubscribePlan = core.planBackend.subscribe({}, (frame) => planFrames.push(frame));
+    await Promise.all([core.graphBackend.read({}), core.planBackend.read({})]);
+    graphFrames.length = 0;
+    planFrames.length = 0;
+
+    vi.spyOn(core.planBackend, 'replaceAll').mockRejectedValue(new Error('publish failed'));
+    const requestOne = graphRequest(1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Alpha' },
+    });
+    const firstHandler = routeHandler<LearningGraphIntent>(graphTx, errors);
+    const first = await firstHandler.handle(requestOne);
+    expect(first.payload).toMatchObject({ status: 'accepted', error: null, syncId: 1 });
+    firstHandler.close();
+    expect(errors.some((entry) => entry.context === 'projection:recover')).toBe(true);
+
+    const requestTwo = graphRequest(2, {
+      kind: 'upsertConcept',
+      concept: { id: 'b', title: 'Beta' },
+    });
+    const second = await core.commitGraphTransaction(requestTwo);
+    expect(second).toMatchObject({ status: 'accepted', syncId: 2 });
+
+    const midGraphRead = await core.graphBackend.read({}, undefined);
+    if (midGraphRead.mode !== 'snapshot') throw new Error('Expected invalidated graph snapshot');
+    expect(midGraphRead.snapshot.items.map((item) => item.value.id)).toEqual(['a', 'b']);
+    expect(midGraphRead.snapshot.items.every((item) => item.syncId === 2)).toBe(true);
+    const midPlanRead = await core.planBackend.read({}, undefined);
+    if (midPlanRead.mode !== 'snapshot') throw new Error('Expected invalidated plan snapshot');
+    expect(midPlanRead.snapshot.items.map((item) => item.value.conceptId).sort()).toEqual([
+      'a',
+      'b',
+    ]);
+    expect(midPlanRead.snapshot.items.every((item) => item.syncId === 2)).toBe(true);
+    graphFrames.length = 0;
+    planFrames.length = 0;
+
+    vi.restoreAllMocks();
+    const replayHandler = routeHandler<LearningGraphIntent>(graphTx, errors);
+    const replay = await replayHandler.handle(requestOne);
+    expect(replay.payload).toMatchObject({ status: 'accepted', error: null, syncId: 1 });
+    const allFrames = [...graphFrames, ...planFrames];
+    expect(allFrames.length).toBeGreaterThan(0);
+    expect(allFrames.every((frame) => frame.syncId === 2)).toBe(true);
+    expect(
+      graphFrames.some((frame) => frame.event.upserts.some((entry) => entry.value.id === 'b')),
+    ).toBe(true);
+
+    const graphRead = await core.graphBackend.read({}, undefined);
+    if (graphRead.mode !== 'snapshot') throw new Error('Expected recovered graph snapshot');
+    expect(graphRead.snapshot.items.map((item) => item.value.id)).toEqual(['a', 'b']);
+    expect(graphRead.snapshot.items.every((item) => item.syncId === 2)).toBe(true);
+    expect(graphRead.headSyncId).toBeGreaterThanOrEqual(2);
+    const planRead = await core.planBackend.read({}, undefined);
+    if (planRead.mode !== 'snapshot') throw new Error('Expected recovered plan snapshot');
+    expect(planRead.snapshot.items.map((item) => item.value.conceptId).sort()).toEqual(['a', 'b']);
+    expect(planRead.snapshot.items.every((item) => item.syncId === 2)).toBe(true);
+    expect(core.journalSeq).toBe(2);
+    replayHandler.close();
+    unsubscribeGraph();
+    unsubscribePlan();
+    await core.close();
+  });
+
+  test('recovers graph and plan at the committed position on replay after failed recovery', async () => {
+    const dataDir = await tempDataDir();
+    const errors: Array<{ error: unknown; context: string }> = [];
+    const { core, graphTx } = await createCoreHarness(dataDir, {
+      now: () => t0,
+      onError: (error, context) => errors.push({ error, context }),
+    });
+    vi.spyOn(core.planBackend, 'replaceAll').mockRejectedValue(new Error('publish failed'));
+    const request = graphRequest(1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'A' },
+    });
+    const firstHandler = routeHandler<LearningGraphIntent>(graphTx, errors);
+    const first = await firstHandler.handle(request);
+    expect(first.payload).toMatchObject({ status: 'accepted', error: null, syncId: 1 });
+    expect(core.journalSeq).toBe(1);
+    expect(errors.some((entry) => entry.context === 'projection:publish')).toBe(true);
+    expect(errors.some((entry) => entry.context === 'projection:recover')).toBe(true);
+    firstHandler.close();
+
+    vi.restoreAllMocks();
+    const secondHandler = routeHandler<LearningGraphIntent>(graphTx, errors);
+    const retry = await secondHandler.handle(request);
+    expect(retry.payload).toMatchObject({ status: 'accepted', error: null, syncId: 1 });
+    expect(core.journalSeq).toBe(1);
+    const graphRead = await core.graphBackend.read({}, undefined);
+    if (graphRead.mode !== 'snapshot') throw new Error('Expected recovered graph snapshot');
+    expect(graphRead.snapshot.items.map((item) => item.value.id)).toEqual(['a']);
+    expect(graphRead.snapshot.items[0]?.syncId).toBe(1);
+    const planRead = await core.planBackend.read({}, undefined);
+    if (planRead.mode !== 'snapshot') throw new Error('Expected recovered plan snapshot');
+    expect(planRead.snapshot.items.map((item) => item.value.conceptId)).toEqual(['a']);
+    expect(planRead.snapshot.items[0]?.syncId).toBe(1);
+    secondHandler.close();
     await core.close();
   });
 
@@ -737,5 +961,622 @@ describe('learning core snapshots, restart and shutdown', () => {
     await expect(createCoreHarness(dataDir, { now: () => t0 })).rejects.toMatchObject({
       name: 'LearningJournalError',
     });
+  });
+});
+
+describe('learning core durable receipts and recovery', () => {
+  test('persists graph and attempt receipts, replays after restart and detects conflicting content', async () => {
+    const dataDir = await tempDataDir();
+    const first = await createCoreHarness(dataDir, { now: () => t0 });
+    const graphHandler = routeHandler<LearningGraphIntent>(first.graphTx);
+    const attemptsHandler = routeHandler<LearningAttemptsIntent>(first.attemptsTx);
+    const graphRequestOne = graphRequest(1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Alpha' },
+    });
+    const firstGraph = await graphHandler.handle(graphRequestOne);
+    expect(firstGraph.payload).toMatchObject({ status: 'accepted', error: null });
+    if (firstGraph.payload.status !== 'accepted' || firstGraph.payload.syncId === null) {
+      throw new Error('Expected accepted graph transaction');
+    }
+    const syncIdA = firstGraph.payload.syncId;
+    expect(syncIdA).toBeGreaterThan(0);
+    const attemptRequestTwo = attemptRequest(2, {
+      conceptId: 'a',
+      mode: 'recall',
+      outcome: 'correct',
+    });
+    const firstAttempt = await attemptsHandler.handle(attemptRequestTwo);
+    expect(firstAttempt.payload).toMatchObject({ status: 'accepted', error: null });
+    if (firstAttempt.payload.status !== 'accepted' || firstAttempt.payload.syncId === null) {
+      throw new Error('Expected accepted attempt transaction');
+    }
+    const syncIdB = firstAttempt.payload.syncId;
+    expect(syncIdB).toBeGreaterThan(syncIdA);
+    graphHandler.close();
+    attemptsHandler.close();
+    await first.core.close();
+
+    const second = await createCoreHarness(dataDir, { now: () => t0 });
+    expect(second.core.journalSeq).toBe(2);
+    expect(second.core.committedSyncId).toBe(syncIdB);
+    expect(second.core.conceptView('a')).toMatchObject({ attemptCount: 1, mastery: 'reviewing' });
+    const replayGraphHandler = routeHandler<LearningGraphIntent>(second.graphTx);
+    const replayAttemptsHandler = routeHandler<LearningAttemptsIntent>(second.attemptsTx);
+    const replayedGraph = await replayGraphHandler.handle(graphRequestOne);
+    expect(replayedGraph.payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: syncIdA,
+    });
+    const replayedAttempt = await replayAttemptsHandler.handle(attemptRequestTwo);
+    expect(replayedAttempt.payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: syncIdB,
+    });
+    expect(second.core.journalSeq).toBe(2);
+    expect(second.core.conceptView('a')).toMatchObject({ attemptCount: 1, title: 'Alpha' });
+
+    const conflict = await replayGraphHandler.handle(
+      graphRequest(1, {
+        kind: 'upsertConcept',
+        concept: { id: 'a', title: 'Changed' },
+      }),
+    );
+    expect(conflict.payload).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    expect(second.core.journalSeq).toBe(2);
+    expect(second.core.conceptView('a')?.title).toBe('Alpha');
+    replayGraphHandler.close();
+    replayAttemptsHandler.close();
+    await second.core.close();
+  });
+
+  test('persists definitive refusals separately from accepted positions and replays them after restart', async () => {
+    const dataDir = await tempDataDir();
+    const first = await createCoreHarness(dataDir, { now: () => t0 });
+    const handler = routeHandler<LearningGraphIntent>(first.graphTx);
+    const accepted = await handler.handle(
+      graphRequest(1, { kind: 'upsertConcept', concept: { id: 'a', title: 'Alpha' } }),
+    );
+    expect(accepted.payload).toMatchObject({ status: 'accepted', syncId: 1 });
+    const refusedRequest = graphRequest(2, { kind: 'removeConcept', conceptId: 'missing' });
+    const refused = await handler.handle(refusedRequest);
+    expect(refused.payload).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'not_found', domainCode: 'learning.concept_missing' },
+    });
+    const records = await journalRecords(first.core.journalPath);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({
+      outcome: 'accepted',
+      seq: 1,
+      syncId: 1,
+      maxSyncId: 1,
+    });
+    expect(records[1]).toMatchObject({
+      outcome: 'refused',
+      seq: 2,
+      syncId: null,
+      maxSyncId: 1,
+      events: [],
+      receipt: { clientId: 'client', transactionId: 2 },
+      error: { code: 'not_found', domainCode: 'learning.concept_missing' },
+    });
+    handler.close();
+    await first.core.close();
+
+    const second = await createCoreHarness(dataDir, { now: () => t0 });
+    expect(second.core.journalSeq).toBe(2);
+    expect(second.core.committedSyncId).toBe(1);
+    const replayHandler = routeHandler<LearningGraphIntent>(second.graphTx);
+    const replayedAccepted = await replayHandler.handle(
+      graphRequest(1, { kind: 'upsertConcept', concept: { id: 'a', title: 'Alpha' } }),
+    );
+    expect(replayedAccepted.payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: 1,
+    });
+    const replayedRefusal = await replayHandler.handle(refusedRequest);
+    expect(replayedRefusal.payload).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'not_found', domainCode: 'learning.concept_missing' },
+    });
+    const conflict = await replayHandler.handle(
+      graphRequest(2, { kind: 'removeConcept', conceptId: 'a' }),
+    );
+    expect(conflict.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    const conflictAccepted = await replayHandler.handle(
+      graphRequest(1, { kind: 'removeConcept', conceptId: 'a' }),
+    );
+    expect(conflictAccepted.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    expect(second.core.journalSeq).toBe(2);
+    expect(second.core.conceptView('a')).not.toBeNull();
+    replayHandler.close();
+    await second.core.close();
+  });
+
+  test('resolves interruption before commit without partial effects and allows retry', async () => {
+    const dataDir = await tempDataDir();
+    const { core } = await createCoreHarness(dataDir, { now: () => t0 });
+    const request = graphRequest(1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Alpha' },
+    });
+    const spy = vi
+      .spyOn(LearningJournal.prototype, 'commitMutation')
+      .mockRejectedValueOnce(new Error('crash before commit'));
+    const failed = await core.commitGraphTransaction(request);
+    expect(rejectionOf(failed)).toMatchObject({ code: 'unavailable' });
+    expect(core.journalSeq).toBe(0);
+    expect(core.conceptView('a')).toBeNull();
+    expect(await journalRawLines(core.journalPath)).toEqual([]);
+    spy.mockRestore();
+
+    const retry = await core.commitGraphTransaction(request);
+    expect(retry.status).toBe('accepted');
+    if (retry.status !== 'accepted') throw new Error('Expected accepted retry');
+    expect(retry.syncId).toBeGreaterThan(0);
+    expect(core.journalSeq).toBe(1);
+    expect(core.conceptView('a')?.title).toBe('Alpha');
+    expect(await journalRecords(core.journalPath)).toHaveLength(1);
+    await core.close();
+  });
+
+  test('resolves an ambiguous commit before acknowledgement by receipt without duplication', async () => {
+    const dataDir = await tempDataDir();
+    const { core } = await createCoreHarness(dataDir, { now: () => t0 });
+    const request = graphRequest(1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Alpha' },
+    });
+    const original = LearningJournal.prototype.commitMutation;
+    const spy = vi
+      .spyOn(LearningJournal.prototype, 'commitMutation')
+      .mockImplementationOnce(async function (this: LearningJournal, input) {
+        await original.call(this, input);
+        throw new Error('acknowledgement lost after commit');
+      });
+    const first = await core.commitGraphTransaction(request);
+    expect(first.status).toBe('accepted');
+    if (first.status !== 'accepted') throw new Error('Expected accepted ambiguous commit');
+    expect(first.syncId).toBeGreaterThan(0);
+    expect(core.journalSeq).toBe(1);
+    expect(core.conceptView('a')?.title).toBe('Alpha');
+    spy.mockRestore();
+
+    const retry = await core.commitGraphTransaction(request);
+    expect(retry).toMatchObject({ status: 'accepted', syncId: first.syncId });
+    expect(core.journalSeq).toBe(1);
+    expect(await journalRecords(core.journalPath)).toHaveLength(1);
+    await core.close();
+  });
+
+  test('stops after commit before acknowledgement, recovers on restart and resolves the retry once', async () => {
+    const dataDir = await tempDataDir();
+    const first = await createCoreHarness(dataDir, { now: () => t0 });
+    const request = graphRequest(5, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Alpha' },
+    });
+    const original = LearningJournal.prototype.commitMutation;
+    const commitSpy = vi
+      .spyOn(LearningJournal.prototype, 'commitMutation')
+      .mockImplementationOnce(async function (this: LearningJournal, input) {
+        await original.call(this, input);
+        throw new Error('process stopped before acknowledgement');
+      });
+    const recoverSpy = vi
+      .spyOn(LearningJournal.prototype, 'recoverCommit')
+      .mockRejectedValueOnce(new Error('process stopped before recovery'));
+    const failed = await first.core.commitGraphTransaction(request);
+    expect(rejectionOf(failed)).toMatchObject({ code: 'unavailable' });
+    expect(first.core.journalSeq).toBe(1);
+    const records = await journalRecords(first.core.journalPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      outcome: 'accepted',
+      seq: 1,
+      receipt: { clientId: 'client', transactionId: 5 },
+    });
+    const committedSyncId = records[0]?.syncId;
+    expect(committedSyncId).toBeTypeOf('number');
+    if (typeof committedSyncId !== 'number') throw new Error('Expected a committed sync id');
+    commitSpy.mockRestore();
+    recoverSpy.mockRestore();
+    await first.core.close();
+
+    const second = await createCoreHarness(dataDir, { now: () => t0 });
+    expect(second.core.journalSeq).toBe(1);
+    expect(second.core.committedSyncId).toBe(committedSyncId);
+    expect(second.core.conceptView('a')?.title).toBe('Alpha');
+    const handler = routeHandler<LearningGraphIntent>(second.graphTx);
+    const retry = await handler.handle(request);
+    expect(retry.payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: committedSyncId,
+    });
+    expect(second.core.journalSeq).toBe(1);
+    expect(second.core.conceptView('a')).not.toBeNull();
+    handler.close();
+    await second.core.close();
+  });
+
+  test('upgrades a v1 journal, fences old sessions and preserves historical timestamps', async () => {
+    const dataDir = await tempDataDir();
+    const v1Lines = [
+      JSON.stringify({
+        schemaVersion: 1,
+        seq: 1,
+        type: 'concept.upserted',
+        payload: { concept: { id: 'legacy', title: 'Legacy', topic: 'history' } },
+        recordedAt: iso(t0),
+      }),
+      JSON.stringify({
+        schemaVersion: 1,
+        seq: 2,
+        type: 'attempt.recorded',
+        payload: {
+          attemptId: 'legacy-attempt',
+          conceptId: 'legacy',
+          mode: 'recall',
+          outcome: 'correct',
+        },
+        recordedAt: iso(t0 + 1000),
+      }),
+    ];
+    await mkdir(join(dataDir, 'learning'), { recursive: true });
+    await writeFile(join(dataDir, 'learning', 'journal.jsonl'), `${v1Lines.join('\n')}\n`, 'utf8');
+
+    const first = await createCoreHarness(dataDir, { now: () => t0 + 2000 });
+    expect(first.core.journalSeq).toBe(2);
+    expect(first.core.requiresVersionedSession).toBe(true);
+    expect(first.core.conceptView('legacy')).toMatchObject({
+      attemptCount: 1,
+      mastery: 'reviewing',
+    });
+    const loaded = await new LearningJournal({ dataDir }).load();
+    expect(loaded.requiresVersionedSession).toBe(true);
+    expect(loaded.events).toHaveLength(2);
+    expect(loaded.events[1]).toMatchObject({
+      seq: 2,
+      recordedAt: iso(t0 + 1000),
+      type: 'attempt.recorded',
+      payload: { attemptId: 'legacy-attempt', conceptId: 'legacy' },
+    });
+
+    const handler = routeHandler<LearningGraphIntent>(first.graphTx);
+    const oldSession = await handler.handle(
+      graphRequest(1, { kind: 'upsertConcept', concept: { id: 'b', title: 'B' } }),
+    );
+    expect(oldSession.payload).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', domainCode: 'sync.transaction_expired' },
+    });
+    expect(first.core.journalSeq).toBe(2);
+    const versionedRequest = {
+      ...graphRequest(2, { kind: 'upsertConcept', concept: { id: 'b', title: 'B' } }),
+      clientId: 'client:v2',
+    };
+    const versioned = await handler.handle(versionedRequest);
+    expect(versioned.payload).toMatchObject({ status: 'accepted', error: null });
+    const versionedSyncId = versioned.payload.status === 'accepted' ? versioned.payload.syncId : -1;
+    expect(first.core.journalSeq).toBe(3);
+    const linesAfterUpgrade = await journalRawLines(first.core.journalPath);
+    expect(linesAfterUpgrade.slice(0, 2)).toEqual(v1Lines);
+    expect(JSON.parse(linesAfterUpgrade[2] ?? '{}')).toMatchObject({
+      schemaVersion: 2,
+      seq: 3,
+      outcome: 'accepted',
+    });
+    handler.close();
+    await first.core.close();
+
+    const second = await createCoreHarness(dataDir, { now: () => t0 + 3000 });
+    expect(second.core.journalSeq).toBe(3);
+    expect(second.core.requiresVersionedSession).toBe(true);
+    expect(second.core.conceptView('legacy')).toMatchObject({ attemptCount: 1 });
+    expect(second.core.conceptView('b')?.title).toBe('B');
+    const replayHandler = routeHandler<LearningGraphIntent>(second.graphTx);
+    const oldSessionRetry = await replayHandler.handle(
+      graphRequest(3, { kind: 'upsertConcept', concept: { id: 'c', title: 'C' } }),
+    );
+    expect(oldSessionRetry.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_expired' },
+    });
+    const versionedRetry = await replayHandler.handle(versionedRequest);
+    expect(versionedRetry.payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: versionedSyncId,
+    });
+    expect(await journalRawLines(second.core.journalPath)).toEqual(linesAfterUpgrade);
+    replayHandler.close();
+    await second.core.close();
+  });
+
+  test('completes an interrupted v1 upgrade by repairing the crash tail while keeping the prefix', async () => {
+    const dataDir = await tempDataDir();
+    const legacyLine = JSON.stringify({
+      schemaVersion: 1,
+      seq: 1,
+      type: 'concept.upserted',
+      payload: { concept: { id: 'legacy', title: 'Legacy', topic: 'general' } },
+      recordedAt: iso(t0),
+    });
+    await mkdir(join(dataDir, 'learning'), { recursive: true });
+    await writeFile(
+      join(dataDir, 'learning', 'journal.jsonl'),
+      `${legacyLine}\n{"schemaVersion":2,"seq":2`,
+      'utf8',
+    );
+    const { core } = await createCoreHarness(dataDir, { now: () => t0 + 1000 });
+    expect(core.journalSeq).toBe(1);
+    expect(core.requiresVersionedSession).toBe(true);
+    const accepted = await core.commitGraphTransaction({
+      ...graphRequest(1, { kind: 'upsertConcept', concept: { id: 'b', title: 'B' } }),
+      clientId: 'fresh:v2',
+    });
+    expect(accepted.status).toBe('accepted');
+    const lines = await journalRawLines(core.journalPath);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe(legacyLine);
+    expect(JSON.parse(lines[1] ?? '{}')).toMatchObject({
+      schemaVersion: 2,
+      seq: 2,
+      outcome: 'accepted',
+    });
+    expect(
+      core
+        .conceptViews()
+        .map((view) => view.id)
+        .sort(),
+    ).toEqual(['b', 'legacy']);
+    await core.close();
+  });
+
+  test('resolves out-of-order identities, retained receipts through eviction and compaction', async () => {
+    const dataDir = await tempDataDir();
+    const first = await createCoreHarness(dataDir, { now: () => t0 });
+    const handler = routeHandler<LearningGraphIntent>(first.graphTx, undefined, {
+      maxCompletedEntries: 1,
+    });
+    const requestFive = graphRequest(5, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'A' },
+    });
+    const requestTwo = graphRequest(2, {
+      kind: 'upsertConcept',
+      concept: { id: 'b', title: 'B' },
+    });
+    const requestNine = graphRequest(9, {
+      kind: 'upsertConcept',
+      concept: { id: 'c', title: 'C' },
+    });
+    const acceptedFive = await handler.handle(requestFive);
+    const acceptedTwo = await handler.handle(requestTwo);
+    const acceptedNine = await handler.handle(requestNine);
+    expect(acceptedFive.payload).toMatchObject({ status: 'accepted', syncId: 1 });
+    expect(acceptedTwo.payload).toMatchObject({ status: 'accepted', syncId: 2 });
+    expect(acceptedNine.payload).toMatchObject({ status: 'accepted', syncId: 3 });
+    const replayFive = await handler.handle(requestFive);
+    expect(replayFive.payload).toMatchObject({ status: 'accepted', syncId: 1 });
+    const replayTwo = await handler.handle(requestTwo);
+    expect(replayTwo.payload).toMatchObject({ status: 'accepted', syncId: 2 });
+    const conflict = await handler.handle(
+      graphRequest(2, { kind: 'upsertConcept', concept: { id: 'b', title: 'Changed' } }),
+    );
+    expect(conflict.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    expect(first.core.journalSeq).toBe(3);
+    const snapshot = await first.core.compact();
+    expect(snapshot.journalSeq).toBe(3);
+    expect(snapshot.maxSyncId).toBe(3);
+    expect(await journalRawLines(first.core.journalPath)).toHaveLength(3);
+    handler.close();
+    await first.core.close();
+
+    const second = await createCoreHarness(dataDir, { now: () => t0 });
+    expect(second.core.journalSeq).toBe(3);
+    expect(second.core.committedSyncId).toBe(3);
+    expect(second.core.conceptViews().map((view) => view.id)).toEqual(['a', 'b', 'c']);
+    const replayHandler = routeHandler<LearningGraphIntent>(second.graphTx);
+    expect((await replayHandler.handle(requestFive)).payload).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+    });
+    expect((await replayHandler.handle(requestTwo)).payload).toMatchObject({
+      status: 'accepted',
+      syncId: 2,
+    });
+    expect((await replayHandler.handle(requestNine)).payload).toMatchObject({
+      status: 'accepted',
+      syncId: 3,
+    });
+    const changedAfterCompaction = await replayHandler.handle(
+      graphRequest(9, { kind: 'upsertConcept', concept: { id: 'c', title: 'Changed' } }),
+    );
+    expect(changedAfterCompaction.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    expect(second.core.journalSeq).toBe(3);
+    replayHandler.close();
+    await second.core.close();
+  });
+
+  test('fences retired sessions durably while preserving their existing receipts', async () => {
+    const dataDir = await tempDataDir();
+    const first = await createCoreHarness(dataDir, { now: () => t0 });
+    const firstHandler = routeHandler<LearningGraphIntent>(first.graphTx);
+    const retiredRequest = {
+      ...graphRequest(1, { kind: 'upsertConcept', concept: { id: 'a', title: 'Alpha' } }),
+      clientId: 'session',
+    };
+    const accepted = await firstHandler.handle(retiredRequest);
+    expect(accepted.payload).toMatchObject({ status: 'accepted', syncId: 1 });
+    firstHandler.close();
+    await first.core.retireSession('session');
+    expect(first.core.journalSeq).toBe(2);
+    const records = await journalRecords(first.core.journalPath);
+    expect(records[1]).toMatchObject({
+      schemaVersion: 2,
+      seq: 2,
+      outcome: 'session_retired',
+      events: [],
+      syncId: null,
+      maxSyncId: 1,
+      clientId: 'session',
+    });
+    await first.core.retireSession('session');
+    expect(first.core.journalSeq).toBe(2);
+    const firstReplayHandler = routeHandler<LearningGraphIntent>(first.graphTx);
+    expect((await firstReplayHandler.handle(retiredRequest)).payload).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+    });
+    const freshRetired = await firstReplayHandler.handle({
+      ...graphRequest(2, { kind: 'upsertConcept', concept: { id: 'b', title: 'B' } }),
+      clientId: 'session',
+    });
+    expect(freshRetired.payload).toMatchObject({
+      status: 'rejected',
+      syncId: null,
+      error: { code: 'conflict', domainCode: 'sync.transaction_session_retired' },
+    });
+    expect(first.core.journalSeq).toBe(2);
+    firstReplayHandler.close();
+    await first.core.close();
+
+    const second = await createCoreHarness(dataDir, { now: () => t0 });
+    expect(second.core.journalSeq).toBe(2);
+    const replayHandler = routeHandler<LearningGraphIntent>(second.graphTx);
+    expect((await replayHandler.handle(retiredRequest)).payload).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+    });
+    const newWork = await replayHandler.handle({
+      ...graphRequest(2, { kind: 'upsertConcept', concept: { id: 'b', title: 'B' } }),
+      clientId: 'session',
+    });
+    expect(newWork.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_session_retired' },
+    });
+    const changed = await replayHandler.handle({
+      ...graphRequest(1, { kind: 'upsertConcept', concept: { id: 'a', title: 'Changed' } }),
+      clientId: 'session',
+    });
+    expect(changed.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'sync.transaction_conflict' },
+    });
+    expect(second.core.journalSeq).toBe(2);
+    replayHandler.close();
+    await second.core.close();
+  });
+
+  test('exports a consistent backup through the command queue and restores replay evidence', async () => {
+    const dataDir = await tempDataDir();
+    const destination = join(await tempDataDir(), 'backup');
+    const restoreDir = await tempDataDir();
+    const first = await createCoreHarness(dataDir, { now: () => t0 });
+    const graphHandler = routeHandler<LearningGraphIntent>(first.graphTx);
+    const attemptsHandler = routeHandler<LearningAttemptsIntent>(first.attemptsTx);
+    const graphRequestOne = graphRequest(1, {
+      kind: 'upsertConcept',
+      concept: { id: 'a', title: 'Alpha' },
+    });
+    const attemptRequestTwo = attemptRequest(2, {
+      conceptId: 'a',
+      mode: 'diagnostic',
+      outcome: 'correct',
+    });
+    const graphRequestThree = graphRequest(3, {
+      kind: 'upsertConcept',
+      concept: { id: 'b', title: 'Beta' },
+    });
+    expect((await graphHandler.handle(graphRequestOne)).payload).toMatchObject({
+      status: 'accepted',
+      syncId: 1,
+    });
+    expect((await attemptsHandler.handle(attemptRequestTwo)).payload).toMatchObject({
+      status: 'accepted',
+      syncId: 2,
+    });
+    const pendingGraph = first.core.commitGraphTransaction(graphRequestThree);
+    const backupPromise = first.core.exportBackup(destination);
+    const graphResult = await pendingGraph;
+    expect(graphResult).toMatchObject({ status: 'accepted', syncId: 3 });
+    const manifest = await backupPromise;
+    expect(manifest).toMatchObject({
+      formatVersion: 1,
+      commitSeq: 3,
+      snapshotSeq: 3,
+      maxSyncId: 3,
+      stateSha256: expect.any(String),
+    });
+    expect(manifest.files.some((file) => file.path.endsWith('journal.jsonl'))).toBe(true);
+    expect(manifest.files.some((file) => file.path.endsWith('snapshot.json'))).toBe(true);
+    graphHandler.close();
+    attemptsHandler.close();
+    await first.core.close();
+
+    const restored = await restoreLearningBackup({ source: destination, dataDir: restoreDir });
+    expect(restored).toMatchObject({ commitSeq: 3, snapshotSeq: 3, maxSyncId: 3 });
+    const second = await createCoreHarness(restoreDir, { now: () => t0 });
+    expect(second.core.journalSeq).toBe(3);
+    expect(second.core.committedSyncId).toBe(3);
+    expect(second.core.conceptViews().map((view) => view.id)).toEqual(['a', 'b']);
+    const replayHandler = routeHandler<LearningGraphIntent>(second.graphTx);
+    expect((await replayHandler.handle(graphRequestOne)).payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: 1,
+    });
+    expect((await replayHandler.handle(graphRequestThree)).payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: 3,
+    });
+    const replayAttempts = routeHandler<LearningAttemptsIntent>(second.attemptsTx);
+    expect((await replayAttempts.handle(attemptRequestTwo)).payload).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: 2,
+    });
+    expect(second.core.journalSeq).toBe(3);
+    expect(second.core.conceptView('a')).toMatchObject({ attemptCount: 1 });
+    replayHandler.close();
+    replayAttempts.close();
+    await second.core.close();
+  });
+
+  test('rejects exportBackup before initialization and after close', async () => {
+    const dataDir = await tempDataDir();
+    const destination = join(await tempDataDir(), 'backup');
+    const core = new LearningCore({ dataDir, sequencer: new SyncSequencer(), snapshotEvery: 0 });
+    await expect(core.exportBackup(destination)).rejects.toMatchObject({ code: 'unavailable' });
+    await core.init();
+    await core.close();
+    await expect(core.exportBackup(destination)).rejects.toMatchObject({ code: 'unavailable' });
   });
 });

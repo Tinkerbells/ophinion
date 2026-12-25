@@ -109,6 +109,27 @@ describe('LLM sync projections', () => {
     if (cleared.mode !== 'snapshot') throw new Error('expected snapshot');
     expect(cleared.snapshot.meta).toEqual({ pendingCount: 0 });
 
+    await projections.setRecovery(
+      {},
+      {
+        state: 'degraded',
+        admissionPaused: true,
+        reason: 'Task storage is unavailable',
+        operation: 'launch-save',
+        taskId: 'task-1',
+        pendingTransitions: 0,
+        pendingPermissionWrites: 0,
+        updatedAt: '2026-12-25T00:00:00.000Z',
+      },
+    );
+    const recovery = await projections.recovery.backend.read({}, undefined);
+    if (recovery.mode !== 'snapshot') throw new Error('expected snapshot');
+    expect(recovery.snapshot.items[0]?.value).toMatchObject({
+      state: 'degraded',
+      admissionPaused: true,
+      operation: 'launch-save',
+    });
+
     await projections.closeAndDrain();
   });
 

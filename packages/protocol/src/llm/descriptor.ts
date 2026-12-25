@@ -475,6 +475,8 @@ export interface TaskRecord {
   toolCalls: ToolCallsSummary;
   permissionSummary: PermissionSummary;
   workspaceId: WorkspaceId | null;
+  /** Absolute retry eligibility; absent or null means immediately eligible when queued. */
+  nextAttemptAt?: string | null;
   schemaVersion: number;
 }
 
@@ -522,6 +524,8 @@ export interface RouteSnapshot {
   toolPolicy: ToolPolicy;
   workspaceId?: WorkspaceId | null;
   fallbacks: RouteFallbackSnapshot[];
+  /** Route key resolved at submission; recovered tasks keep route-scoped grants. */
+  routeKey?: string;
 }
 
 export interface SpendingCapConfig {
@@ -534,6 +538,19 @@ export interface RoutingConfig {
   purposes: Record<string, Route>;
   spendingCap?: SpendingCapConfig;
   updatedAt?: string;
+}
+
+/** Storage/recovery health projected to clients when task persistence degrades. */
+export interface LlmRecoveryStatus {
+  state: 'ready' | 'degraded';
+  admissionPaused: boolean;
+  reason?: string;
+  operation?: string;
+  taskId?: string;
+  pendingTransitions: number;
+  pendingPermissionWrites: number;
+  pendingUsageSettlements?: number;
+  updatedAt: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +760,8 @@ export type LlmPermissionsSnapshot = SyncCollectionSnapshot<PermissionRequest, P
 export type LlmPermissionsDelta = SyncCollectionDelta<PermissionRequest, PermissionSyncMeta>;
 export type LlmRoutingSnapshot = SyncCollectionSnapshot<RoutingConfig>;
 export type LlmRoutingDelta = SyncCollectionDelta<RoutingConfig>;
+export type LlmRecoverySnapshot = SyncCollectionSnapshot<LlmRecoveryStatus>;
+export type LlmRecoveryDelta = SyncCollectionDelta<LlmRecoveryStatus>;
 
 // ---------------------------------------------------------------------------
 // Errors

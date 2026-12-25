@@ -8,6 +8,11 @@ export interface PluginServerContext {
   readonly pluginId: PluginId;
   readonly dataDir: string;
   readonly capabilities: ReadonlySet<PluginCapability>;
+  /**
+   * Activation lifetime signal: aborts once when this activation retires, before cleanup runs.
+   * A plugin that relies on it must require a host version whose contract provides it.
+   */
+  readonly signal: AbortSignal;
   requireService<T>(capability: PluginCapability): T;
   contribute<T>(point: PluginExtensionPoint<T>, id: string, value: T): PluginCleanup;
 }

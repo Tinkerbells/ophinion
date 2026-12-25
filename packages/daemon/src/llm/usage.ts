@@ -410,6 +410,43 @@ export class TaskBudgetTracker {
     return null;
   }
 
+  /** Refuses a dispatch when the output allowance is already fully consumed. */
+  checkRemainingOutput(): LlmErrorEnvelope | null {
+    const cap = this.budget.maxOutputTokens;
+    if (cap !== undefined && this.outputTokensUsed >= cap) {
+      return createLlmErrorEnvelope({
+        code: 'llm_budget_exhausted',
+        message: 'Output token budget exhausted',
+        retryable: false,
+        details: { limit: cap, used: this.outputTokensUsed },
+      });
+    }
+    return null;
+  }
+
+  /** Refuses a dispatch when the task cost allowance is consumed or prior cost is unknown. */
+  checkRemainingCost(): LlmErrorEnvelope | null {
+    const cap = this.budget.maxCostUsd;
+    if (cap === undefined) return null;
+    if (this.costUnknown) {
+      return createLlmErrorEnvelope({
+        code: 'llm_budget_exhausted',
+        message: 'Cost is unknown for a task with a cost budget',
+        retryable: false,
+        details: { limit: cap },
+      });
+    }
+    if (this.costUsedUsd >= cap) {
+      return createLlmErrorEnvelope({
+        code: 'llm_budget_exhausted',
+        message: 'Cost budget exhausted',
+        retryable: false,
+        details: { limit: cap, used: this.costUsedUsd },
+      });
+    }
+    return null;
+  }
+
   checkOutputTokens(outputTokens: number): LlmErrorEnvelope | null {
     if (!isFiniteNonNegative(outputTokens)) {
       throw new RangeError('Output token count must be non-negative and finite');
@@ -526,6 +563,16 @@ export class TaskBudgetTracker {
     this.costUnknown = false;
     this.attempts.length = 0;
   }
+}
+
+/** Next output allowance for a dispatch; callers must reject zero before using it. */
+export function outputTokenAllowance(
+  tracker: TaskBudgetTracker,
+  modelMaxTokens?: number,
+): number | undefined {
+  const remaining = tracker.remainingOutputTokens;
+  if (remaining === null) return modelMaxTokens;
+  return modelMaxTokens === undefined ? remaining : Math.min(remaining, modelMaxTokens);
 }
 
 export function sumTaskSpendForPeriod(
@@ -718,6 +765,23 @@ export class PeriodSpendTracker {
     const spend = sumTaskSpendForPeriod(tasks, nowMs);
     this.knownSpendUsd = spend.knownSpendUsd;
     this.unknownCostCalls = spend.unknownCostCalls;
+    return this.snapshot(nowMs);
+  }
+
+  /** Replaces in-memory totals from the durable period ledger before admission checks. */
+  syncPeriodTotals(
+    totals: { knownSpendUsd: number; unknownCostCalls: number },
+    nowMs = this.clock(),
+  ): PeriodSpendSnapshot {
+    if (
+      !isFiniteNonNegative(totals.knownSpendUsd) ||
+      !isFiniteNonNegative(totals.unknownCostCalls)
+    ) {
+      throw new RangeError('Period totals must be non-negative and finite');
+    }
+    this.rollover(nowMs);
+    this.knownSpendUsd = totals.knownSpendUsd;
+    this.unknownCostCalls = totals.unknownCostCalls;
     return this.snapshot(nowMs);
   }
 }

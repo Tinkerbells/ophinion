@@ -87,6 +87,14 @@ class FakeScheduler implements TaskQueueScheduler {
 class MemoryTaskQueueState implements TaskQueueState {
   readonly tasks = new Map<string, TaskRecord>();
   readonly clearedPermissions: string[] = [];
+  failSaves = false;
+  failAfterWrite = false;
+  failReload = false;
+  failNextClear = 0;
+  saveCalls = 0;
+  reloadCalls = 0;
+  saveHook: ((record: TaskRecord) => Promise<void> | void) | undefined;
+  reloadHook: (() => Promise<void> | void) | undefined;
 
   get(taskId: string): TaskRecord | undefined {
     return this.tasks.get(taskId);
@@ -97,11 +105,27 @@ class MemoryTaskQueueState implements TaskQueueState {
   }
 
   async save(record: TaskRecord): Promise<void> {
+    this.saveCalls += 1;
+    if (this.saveHook) await this.saveHook(record);
+    if (this.failSaves) {
+      if (this.failAfterWrite) this.tasks.set(record.id, record);
+      throw new Error('disk full');
+    }
     this.tasks.set(record.id, record);
+  }
+
+  async reload(): Promise<void> {
+    this.reloadCalls += 1;
+    if (this.reloadHook) await this.reloadHook();
+    if (this.failReload) throw new Error('reload failed');
   }
 
   async clearPermissionsForTask(taskId: string): Promise<void> {
     this.clearedPermissions.push(taskId);
+    if (this.failNextClear > 0) {
+      this.failNextClear -= 1;
+      throw new Error('permission clear failed');
+    }
   }
 }
 
@@ -137,7 +161,7 @@ function makeTask(id: string, overrides: Partial<TaskRecord> = {}): TaskRecord {
     toolCalls: { total: 0, events: [] },
     permissionSummary: { requested: 0, allowed: 0, denied: 0, timedOut: 0 },
     workspaceId: null,
-    schemaVersion: 1,
+    schemaVersion: 2,
     ...overrides,
   };
 }
@@ -148,6 +172,19 @@ function rateLimited(): LlmErrorEnvelope {
     message: 'slow down',
     retryable: true,
   });
+}
+
+function taskResult(text = 'answer'): NonNullable<TaskRecord['result']> {
+  return {
+    text,
+    usage: {
+      inputTokens: 1,
+      outputTokens: 1,
+      totalTokens: 2,
+      costUsd: null,
+      costKnown: false,
+    },
+  };
 }
 
 interface Harness {
@@ -230,7 +267,7 @@ describe('BoundedRingQueue', () => {
 describe('TaskQueue', () => {
   test('caps queue and active concurrency while preserving FIFO ordering', async () => {
     const harness = createHarness();
-    const queue = createQueue(harness, { concurrency: 1, queueCapacity: 3 });
+    const queue = createQueue(harness, { concurrency: 1, queueCapacity: 4 });
     for (const id of ['t1', 't2', 't3', 't4', 't5', 't6']) {
       harness.state.tasks.set(id, makeTask(id));
     }
@@ -354,6 +391,7 @@ describe('TaskQueue', () => {
     expect(harness.state.get('retry-task')?.error?.code).toBe('llm_rate_limited');
     expect(harness.state.get('retry-task')?.attempts).toBe(1);
 
+    harness.now.value += 1000;
     harness.scheduler.runNext();
     await settle();
     await queue.pump();
@@ -379,11 +417,53 @@ describe('TaskQueue', () => {
     expect(queue2.stats.retryTimers).toBe(0);
     expect(harness.scheduler.size).toBe(0);
     expect(harness.state.get('cancel-retry')?.status).toBe('cancelled');
+    expect(harness.state.get('cancel-retry')?.nextAttemptAt).toBeNull();
     queue.shutdown();
     queue2.shutdown();
   });
 
-  test('fails retries when the retry timer bound is reached', async () => {
+  test('cancelling while a retry transition saves still cancels and clears its timer', async () => {
+    const harness = createHarness();
+    const retrySaveStarted = deferred<void>();
+    const releaseRetrySave = deferred<void>();
+    let gated = false;
+    harness.state.saveHook = async (record) => {
+      if (!gated && record.status === 'queued' && record.nextAttemptAt !== null) {
+        gated = true;
+        retrySaveStarted.resolve();
+        await releaseRetrySave.promise;
+      }
+    };
+    const queue = createQueue(harness, { concurrency: 1 });
+    harness.state.tasks.set('retry-race', makeTask('retry-race'));
+    queue.enqueue('retry-race');
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual(['retry-race']);
+    harness.controls.get('retry-race')?.resolve({
+      kind: 'retry',
+      error: rateLimited(),
+      delayMs: 500,
+    });
+    await retrySaveStarted.promise;
+
+    const cancelling = queue.cancel('retry-race');
+    releaseRetrySave.resolve();
+    expect(await cancelling).toBe(true);
+    await settle();
+    expect(harness.state.get('retry-race')?.status).toBe('cancelled');
+    expect(queue.stats).toMatchObject({ queued: 0, active: 0, retryTimers: 0, delayed: 0 });
+    expect(harness.scheduler.size).toBe(0);
+
+    harness.now.value += 1000;
+    harness.scheduler.runNext();
+    await settle();
+    await queue.pump();
+    expect(harness.started).toEqual(['retry-race']);
+    queue.shutdown();
+  });
+
+  test('defers excess retry timers into the recovery backlog instead of failing work', async () => {
     const harness = createHarness();
     const queue = new TaskQueue({
       state: harness.state,
@@ -402,8 +482,11 @@ describe('TaskQueue', () => {
     await queue.pump();
     await settle();
     expect(queue.stats.retryTimers).toBe(1);
-    const statuses = [harness.state.get('r1'), harness.state.get('r2')];
-    expect(statuses.some((record) => record?.status === 'failed')).toBe(true);
+    expect(queue.stats.delayed).toBe(1);
+    expect(harness.state.get('r1')?.status).toBe('queued');
+    expect(harness.state.get('r2')?.status).toBe('queued');
+    expect(harness.state.get('r1')?.nextAttemptAt).toBe(iso(BASE_TIME + 100));
+    expect(harness.state.get('r2')?.nextAttemptAt).toBe(iso(BASE_TIME + 100));
     queue.shutdown();
   });
 
@@ -486,6 +569,273 @@ describe('TaskQueue', () => {
     expect(harness.state.get('running-shared')?.status).toBe('queued');
     expect(harness.state.get('running-shared')?.workspaceId).toBe('shared/caller/ws-1');
 
+    queue.shutdown();
+  });
+
+  test('restores retry delays on the injected clock without early attempts or reset counts', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1, maxAttempts: 3 });
+    harness.state.tasks.set(
+      'delayed',
+      makeTask('delayed', {
+        status: 'queued',
+        attempts: 1,
+        nextAttemptAt: iso(BASE_TIME + 5000),
+        error: rateLimited(),
+      }),
+    );
+    harness.state.tasks.set(
+      'expired',
+      makeTask('expired', { status: 'queued', deadlineAt: iso(BASE_TIME - 1) }),
+    );
+    harness.state.tasks.set('exhausted', makeTask('exhausted', { status: 'queued', attempts: 3 }));
+
+    const summary = await queue.recover();
+    expect(summary.queued).toBe(1);
+    expect(summary.failed).toBe(2);
+    expect(harness.started).toEqual([]);
+    expect(harness.scheduler.scheduled).toHaveLength(1);
+    expect(harness.scheduler.scheduled[0]?.delayMs).toBe(5000);
+    expect(harness.state.get('delayed')?.attempts).toBe(1);
+    expect(harness.state.get('expired')?.status).toBe('failed');
+    expect(harness.state.get('expired')?.error?.code).toBe('llm_timeout');
+    expect(harness.state.get('exhausted')?.status).toBe('failed');
+
+    harness.scheduler.runNext();
+    await settle();
+    expect(harness.started).toEqual([]);
+    expect(harness.scheduler.scheduled[0]?.delayMs).toBe(5000);
+
+    harness.now.value += 2000;
+    harness.scheduler.runNext();
+    await settle();
+    expect(harness.started).toEqual([]);
+    expect(harness.scheduler.scheduled[0]?.delayMs).toBe(3000);
+
+    harness.now.value += 3000;
+    harness.scheduler.runNext();
+    await settle();
+    await queue.pump();
+    expect(harness.started).toEqual(['delayed']);
+    expect(harness.state.get('delayed')?.attempts).toBe(2);
+    queue.shutdown();
+  });
+
+  test('pages recovery beyond ready capacity with active and delayed work', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, {
+      concurrency: 1,
+      queueCapacity: 2,
+      maxRetryTimers: 1,
+      maxAttempts: 3,
+    });
+    const records = [
+      makeTask('a'),
+      makeTask('b'),
+      makeTask('c'),
+      makeTask('active', { status: 'running', attempts: 1, startedAt: iso(BASE_TIME) }),
+      makeTask('d1', {
+        attempts: 1,
+        nextAttemptAt: iso(BASE_TIME + 1000),
+        error: rateLimited(),
+      }),
+      makeTask('d2', {
+        attempts: 1,
+        nextAttemptAt: iso(BASE_TIME + 1000),
+        error: rateLimited(),
+      }),
+    ];
+    for (const record of records) harness.state.tasks.set(record.id, record);
+
+    const summary = await queue.recover();
+    expect(summary.failed).toBe(0);
+    expect(summary.queued).toBe(5);
+    expect(summary.retried).toBe(1);
+    expect(queue.stats.retryTimers).toBe(1);
+    expect(queue.stats.delayed).toBe(1);
+    for (const record of records) expect(harness.state.get(record.id)?.status).not.toBe('failed');
+    expect(harness.started).toEqual(['a']);
+
+    for (const id of ['a', 'b', 'c', 'active']) {
+      harness.controls.get(id)?.resolve({ kind: 'done' });
+      await settle();
+      await queue.pump();
+      await settle();
+    }
+    expect(harness.started).toEqual(['a', 'b', 'c', 'active']);
+    expect(harness.state.get('active')?.attempts).toBe(2);
+    expect(harness.started).not.toContain('d1');
+    expect(harness.started).not.toContain('d2');
+
+    harness.now.value += 1000;
+    harness.scheduler.runNext();
+    await settle();
+    await queue.pump();
+    await settle();
+    const startedDelayed = harness.started.filter((id) => id === 'd1' || id === 'd2');
+    expect(startedDelayed).toHaveLength(1);
+    expect(queue.stats.retryTimers).toBe(0);
+
+    const first = startedDelayed[0] as string;
+    harness.controls.get(first)?.resolve({ kind: 'done' });
+    await settle();
+    await queue.pump();
+    await settle();
+    expect(harness.started).toContain(first === 'd1' ? 'd2' : 'd1');
+    expect(harness.state.get(first)?.status).toBe('succeeded');
+    const second = first === 'd1' ? 'd2' : 'd1';
+    expect(harness.state.get(second)?.attempts).toBe(2);
+    expect(await queue.cancel(second)).toBe(true);
+    expect(harness.state.get(second)?.status).toBe('cancelled');
+    expect(harness.state.get(second)?.nextAttemptAt).toBeNull();
+    queue.shutdown();
+  });
+
+  test('failed launch save starts no provider and resumes after storage recovers', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1 });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    harness.state.failSaves = true;
+
+    expect(queue.enqueue('t1').ok).toBe(true);
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual([]);
+    expect(queue.isAdmissionPaused).toBe(true);
+    expect(queue.storageFailure?.operation).toBe('launch-save');
+    expect(queue.getTask('t1')?.status).toBe('queued');
+    expect(harness.state.get('t1')?.status).toBe('queued');
+    expect(queue.stats.pendingTransitions).toBe(0);
+
+    harness.state.tasks.set('t2', makeTask('t2'));
+    const rejected = queue.enqueue('t2');
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error?.code).toBe('llm_unavailable');
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    await queue.pump();
+    await settle();
+    expect(harness.started).toContain('t1');
+    expect(queue.isAdmissionPaused).toBe(false);
+    expect(harness.state.get('t1')?.status).toBe('running');
+    harness.controls.get('t1')?.resolve({ kind: 'done' });
+    await settle();
+    await queue.pump();
+    expect(harness.state.get('t1')?.status).toBe('succeeded');
+    queue.shutdown();
+  });
+
+  test('failed completion save keeps confirmed state and retries persistence only', async () => {
+    const harness = createHarness();
+    let calls = 0;
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async () => {
+        calls += 1;
+        harness.state.failSaves = true;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(calls).toBe(1);
+    expect(queue.isAdmissionPaused).toBe(true);
+    expect(queue.getTask('t1')?.status).toBe('running');
+    expect(harness.state.get('t1')?.status).toBe('running');
+    expect(queue.stats.pendingTransitions).toBe(1);
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    expect(queue.getTask('t1')?.status).toBe('succeeded');
+    expect(harness.state.get('t1')?.status).toBe('succeeded');
+    expect(calls).toBe(1);
+    expect(queue.stats.pendingTransitions).toBe(0);
+    queue.shutdown();
+  });
+
+  test('reconciles an ambiguous write that landed before failing without rewriting', async () => {
+    const harness = createHarness();
+    let calls = 0;
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async () => {
+        calls += 1;
+        harness.state.failSaves = true;
+        harness.state.failAfterWrite = true;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(calls).toBe(1);
+    expect(harness.state.get('t1')?.status).toBe('succeeded');
+    expect(queue.getTask('t1')?.status).toBe('running');
+    expect(queue.stats.pendingTransitions).toBe(1);
+    const savesBefore = harness.state.saveCalls;
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    expect(queue.getTask('t1')?.status).toBe('succeeded');
+    expect(harness.state.saveCalls).toBe(savesBefore);
+    expect(calls).toBe(1);
+    expect(queue.stats.pendingTransitions).toBe(0);
+    queue.shutdown();
+  });
+
+  test('fails interrupted tasks with uncertain tool effects explicitly without retrying', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1, maxAttempts: 3 });
+    harness.state.tasks.set(
+      'tool-running',
+      makeTask('tool-running', {
+        status: 'running',
+        attempts: 1,
+        startedAt: iso(BASE_TIME),
+        toolCalls: {
+          total: 1,
+          events: [
+            {
+              callId: 'c1',
+              name: 'echo',
+              source: { kind: 'core' },
+              category: 'other',
+              durationMs: 1,
+              status: 'succeeded',
+            },
+          ],
+        },
+      }),
+    );
+    harness.state.tasks.set(
+      'awaiting',
+      makeTask('awaiting', {
+        status: 'awaiting_permission',
+        attempts: 1,
+        startedAt: iso(BASE_TIME),
+        permissionSummary: { requested: 1, allowed: 0, denied: 0, timedOut: 0 },
+      }),
+    );
+
+    const summary = await queue.recover();
+    expect(summary.failed).toBe(2);
+    expect(summary.retried).toBe(0);
+    expect(harness.started).toEqual([]);
+    expect(harness.state.get('tool-running')?.error?.code).toBe('llm_interrupted');
+    expect(harness.state.get('awaiting')?.error?.code).toBe('llm_interrupted');
+    expect(harness.state.clearedPermissions).toContain('awaiting');
     queue.shutdown();
   });
 
@@ -625,6 +975,583 @@ describe('TaskQueue', () => {
     expect(harness2.state.get('t2')?.error?.code).toBe('llm_timeout');
     queue2.shutdown();
     queue.shutdown();
+  });
+
+  test('bounds all owned work across active, ready, retry and delayed tasks', async () => {
+    const harness = createHarness();
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      concurrency: 1,
+      queueCapacity: 3,
+      maxRetryTimers: 1,
+      maxAttempts: 64,
+      runTask: async () => ({ kind: 'retry', error: rateLimited(), delayMs: 100 }),
+    });
+    const owned = (): number =>
+      queue.stats.active + queue.stats.queued + queue.stats.pendingTransitions;
+    const accepted: string[] = [];
+    for (let index = 0; index < 8; index += 1) {
+      const id = `t${index}`;
+      harness.state.tasks.set(id, makeTask(id));
+      const result = queue.enqueue(id);
+      if (result.ok) accepted.push(id);
+      await settle();
+      await queue.pump();
+      await settle();
+      expect(owned()).toBeLessThanOrEqual(3);
+    }
+    expect(accepted).toHaveLength(3);
+
+    for (let step = 0; step < 6; step += 1) {
+      harness.now.value += 100;
+      const timer = harness.scheduler.runNext();
+      if (timer) {
+        await settle();
+        await queue.pump();
+        await settle();
+      }
+      expect(owned()).toBeLessThanOrEqual(3);
+      const extra = `extra-${step}`;
+      harness.state.tasks.set(extra, makeTask(extra));
+      expect(queue.enqueue(extra).error?.code).toBe('queue_full');
+    }
+
+    expect(await queue.cancel(accepted[0] as string)).toBe(true);
+    const later = makeTask('later');
+    harness.state.tasks.set(later.id, later);
+    expect(queue.enqueue(later.id).ok).toBe(true);
+    expect(owned()).toBeLessThanOrEqual(3);
+    queue.shutdown();
+  });
+
+  test('context update stays pending across storage failure and resumes on recovery', async () => {
+    const harness = createHarness();
+    let resolved = false;
+    let observed: TaskRecord | undefined;
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async (task, context) => {
+        harness.state.failSaves = true;
+        const updated = await context.update({ result: taskResult() });
+        observed = updated;
+        resolved = true;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(queue.isAdmissionPaused).toBe(true);
+    expect(queue.stats.pendingTransitions).toBe(1);
+    expect(resolved).toBe(false);
+    expect(harness.state.get('t1')?.result).toBeNull();
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    await settle();
+    await settle();
+    await queue.pump();
+    await settle();
+    expect(resolved).toBe(true);
+    expect(observed?.result?.text).toBe('answer');
+    expect(harness.state.get('t1')?.status).toBe('succeeded');
+    expect(harness.state.get('t1')?.result?.text).toBe('answer');
+    expect(queue.stats.pendingTransitions).toBe(0);
+    queue.shutdown();
+  });
+
+  test('deadline while context update waits for storage releases active slot and preserves result', async () => {
+    const harness = createHarness();
+    const deadlineMs = BASE_TIME + 1000;
+    let observedSignal: AbortSignal | undefined;
+    let resolved = false;
+    let observed: TaskRecord | undefined;
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      concurrency: 1,
+      runTask: async (task, context) => {
+        harness.started.push(task.id);
+        observedSignal = context.signal;
+        harness.state.failSaves = true;
+        observed = await context.update({ result: taskResult() });
+        resolved = true;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1', { deadlineAt: iso(deadlineMs) }));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(queue.isAdmissionPaused).toBe(true);
+    expect(queue.stats.active).toBe(1);
+    expect(queue.stats.pendingTransitions).toBe(1);
+    expect(resolved).toBe(false);
+    expect(harness.scheduler.scheduled).toHaveLength(1);
+    expect(harness.scheduler.scheduled[0]?.delayMs).toBe(1000);
+
+    harness.now.value = deadlineMs;
+    harness.scheduler.runNext();
+    await settle();
+    await settle();
+    expect(observedSignal?.aborted).toBe(true);
+    expect(queue.stats.active).toBe(0);
+    expect(resolved).toBe(true);
+    expect(observed?.status).toBe('failed');
+    expect(observed?.error?.code).toBe('llm_timeout');
+    expect(observed?.result?.text).toBe('answer');
+    expect(queue.stats.pendingTransitions).toBe(1);
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    await settle();
+    await queue.pump();
+    expect(harness.started).toEqual(['t1']);
+    expect(harness.state.get('t1')?.status).toBe('failed');
+    expect(harness.state.get('t1')?.error?.code).toBe('llm_timeout');
+    expect(harness.state.get('t1')?.result?.text).toBe('answer');
+    expect(queue.stats.pendingTransitions).toBe(0);
+    queue.shutdown();
+  });
+
+  test('cancel merges into pending transitions and settles pending context updates', async () => {
+    const harness = createHarness();
+    let resolved = false;
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async (task, context) => {
+        harness.state.failSaves = true;
+        await context.update({ result: taskResult() });
+        resolved = true;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(queue.stats.pendingTransitions).toBe(1);
+    expect(await queue.cancel('t1')).toBe(false);
+    await settle();
+    expect(resolved).toBe(true);
+    expect(queue.getTask('t1')?.status).toBe('running');
+    expect(queue.stats.pendingTransitions).toBe(1);
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    expect(harness.state.get('t1')?.status).toBe('cancelled');
+    expect(queue.stats.pendingTransitions).toBe(0);
+    queue.shutdown();
+  });
+
+  test('records unconfirmed cancellation of a pending retry while storage is degraded', async () => {
+    const harness = createHarness();
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async () => {
+        harness.state.failSaves = true;
+        return { kind: 'retry', error: rateLimited(), delayMs: 500 };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(queue.stats.pendingTransitions).toBe(1);
+    expect(queue.stats.retryTimers).toBe(0);
+    expect(queue.getTask('t1')?.status).toBe('running');
+    expect(await queue.cancel('t1')).toBe(false);
+    expect(queue.getTask('t1')?.status).toBe('running');
+    expect(queue.stats.pendingTransitions).toBe(1);
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    expect(harness.state.get('t1')?.status).toBe('cancelled');
+    expect(queue.stats.pendingTransitions).toBe(0);
+    queue.shutdown();
+  });
+
+  test('cancel during a blocked launch save starts no provider', async () => {
+    const harness = createHarness();
+    const saveEntered = deferred<void>();
+    const gate = deferred<void>();
+    let gated = false;
+    harness.state.saveHook = async (record) => {
+      if (!gated && record.status === 'running') {
+        gated = true;
+        saveEntered.resolve();
+        await gate.promise;
+      }
+    };
+    const queue = createQueue(harness, { concurrency: 1 });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await saveEntered.promise;
+    const cancelling = queue.cancel('t1');
+    gate.resolve();
+    expect(await cancelling).toBe(true);
+    await settle();
+    await queue.pump();
+    expect(harness.started).toEqual([]);
+    expect(harness.state.get('t1')?.status).toBe('cancelled');
+    queue.shutdown();
+  });
+
+  test('shutdown settles pending context updates and retains unconfirmed transitions', async () => {
+    const harness = createHarness();
+    let resolved = false;
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async (task, context) => {
+        harness.state.failSaves = true;
+        await context.update({ result: taskResult() });
+        resolved = true;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(queue.stats.pendingTransitions).toBe(1);
+    queue.shutdown();
+    await settle();
+    expect(resolved).toBe(true);
+    expect(queue.pendingTransitionCount).toBe(1);
+    expect(queue.stats.shutdown).toBe(true);
+  });
+
+  test('reopen rejects concurrent reloads and reconciles updates injected during reload', async () => {
+    const harness = createHarness();
+    const trigger = deferred<void>();
+    const updateCalled = deferred<void>();
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async (task, context) => {
+        await trigger.promise;
+        const pending = context.update({ result: taskResult() });
+        updateCalled.resolve();
+        await pending;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    harness.state.reloadHook = async () => {
+      trigger.resolve();
+      await updateCalled.promise;
+      await settle();
+    };
+    const first = queue.reopenStorage();
+    expect(await queue.reopenStorage()).toBe(false);
+    expect(await first).toBe(true);
+    expect(queue.stats.pendingTransitions).toBe(0);
+    expect(harness.state.get('t1')?.result?.text).toBe('answer');
+    await settle();
+    await settle();
+    await queue.pump();
+    expect(harness.state.get('t1')?.status).toBe('succeeded');
+    expect(queue.isAdmissionPaused).toBe(false);
+    queue.shutdown();
+  });
+
+  test('drains delayed retries in deterministic earliest-deadline order', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, {
+      concurrency: 1,
+      queueCapacity: 10,
+      maxRetryTimers: 1,
+      maxAttempts: 5,
+    });
+    const delays = [
+      ['d500', 500],
+      ['d100', 100],
+      ['d300', 300],
+      ['d200', 200],
+    ] as const;
+    for (const [id, delay] of delays) {
+      harness.state.tasks.set(
+        id,
+        makeTask(id, {
+          attempts: 1,
+          nextAttemptAt: iso(BASE_TIME + delay),
+          error: rateLimited(),
+        }),
+      );
+    }
+    const summary = await queue.recover();
+    expect(summary.queued).toBe(4);
+    expect(harness.scheduler.scheduled).toHaveLength(1);
+    expect(harness.scheduler.scheduled[0]?.delayMs).toBe(100);
+
+    const expectedTimerDelays = [100, 100, 100, 200];
+    for (const [index, delay] of [100, 200, 300, 500].entries()) {
+      const expectedId = `d${delay}`;
+      harness.now.value = BASE_TIME + delay;
+      const timer = harness.scheduler.runNext();
+      expect(timer?.delayMs).toBe(expectedTimerDelays[index]);
+      await settle();
+      await queue.pump();
+      await settle();
+      expect(harness.started[harness.started.length - 1]).toBe(expectedId);
+      harness.controls.get(expectedId)?.resolve({ kind: 'done' });
+      await settle();
+      await queue.pump();
+      await settle();
+    }
+    expect(harness.started).toEqual(['d100', 'd200', 'd300', 'd500']);
+    queue.shutdown();
+  });
+
+  test('recovered work is not starved by continuous ready admissions', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1, queueCapacity: 10, maxAttempts: 3 });
+    harness.state.tasks.set('blocker', makeTask('blocker'));
+    queue.enqueue('blocker');
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual(['blocker']);
+
+    harness.state.tasks.set('recovered', makeTask('recovered'));
+    const summary = await queue.recover();
+    expect(summary.queued).toBe(1);
+    for (const id of ['n1', 'n2', 'n3', 'n4']) {
+      harness.state.tasks.set(id, makeTask(id));
+      expect(queue.enqueue(id).ok).toBe(true);
+    }
+    harness.controls.get('blocker')?.resolve({ kind: 'done' });
+    await settle();
+    await queue.pump();
+    await settle();
+    if (!harness.started.includes('recovered')) {
+      const launchedReady = harness.started[harness.started.length - 1] as string;
+      harness.controls.get(launchedReady)?.resolve({ kind: 'done' });
+      await settle();
+      await queue.pump();
+      await settle();
+    }
+    expect(harness.started).toContain('recovered');
+    expect(harness.started.indexOf('recovered')).toBeLessThanOrEqual(2);
+    queue.shutdown();
+  });
+
+  test('ambiguous final-attempt launch save still runs once after reopen', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1, maxAttempts: 1 });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    harness.state.failSaves = true;
+    harness.state.failAfterWrite = true;
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual([]);
+    expect(harness.state.get('t1')?.status).toBe('running');
+    expect(harness.state.get('t1')?.startedAt).toBe(iso(BASE_TIME));
+    expect(queue.isAdmissionPaused).toBe(true);
+
+    harness.state.failSaves = false;
+    expect(await queue.reopenStorage()).toBe(true);
+    await settle();
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual(['t1']);
+    expect(harness.state.get('t1')?.attempts).toBe(1);
+    harness.controls.get('t1')?.resolve({ kind: 'done' });
+    await settle();
+    await settle();
+    await queue.pump();
+    expect(harness.state.get('t1')?.status).toBe('succeeded');
+    expect(harness.started).toEqual(['t1']);
+    queue.shutdown();
+  });
+
+  test('hard restart after provider start without progress respects attempt budget and tool safety', async () => {
+    const finalHarness = createHarness();
+    finalHarness.state.tasks.set('final', makeTask('final'));
+    const finalQueue = createQueue(finalHarness, { concurrency: 1, maxAttempts: 1 });
+    finalQueue.enqueue('final');
+    await finalQueue.pump();
+    await settle();
+    expect(finalHarness.started).toEqual(['final']);
+    expect(finalHarness.state.get('final')?.status).toBe('running');
+    expect(finalHarness.state.get('final')?.startedAt).toBe(iso(BASE_TIME));
+    finalQueue.shutdown();
+
+    const restartedFinal = createQueue(finalHarness, { concurrency: 1, maxAttempts: 1 });
+    const finalSummary = await restartedFinal.recover();
+    expect(finalSummary.failed).toBe(1);
+    expect(finalHarness.started).toEqual(['final']);
+    expect(finalHarness.state.get('final')?.status).toBe('failed');
+    expect(finalHarness.state.get('final')?.error?.code).toBe('llm_interrupted');
+    restartedFinal.shutdown();
+
+    const toolHarness = createHarness();
+    const toolBase = makeTask('tool-run');
+    toolHarness.state.tasks.set(
+      'tool-run',
+      makeTask('tool-run', {
+        routeSnapshot: {
+          ...toolBase.routeSnapshot,
+          toolPolicy: { preapproved: [], unmatched: 'deny', web: true },
+        },
+      }),
+    );
+    const toolQueue = createQueue(toolHarness, { concurrency: 1, maxAttempts: 3 });
+    toolQueue.enqueue('tool-run');
+    await toolQueue.pump();
+    await settle();
+    expect(toolHarness.started).toEqual(['tool-run']);
+    expect(toolHarness.state.get('tool-run')?.startedAt).toBe(iso(BASE_TIME));
+    toolQueue.shutdown();
+
+    const restartedTool = createQueue(toolHarness, { concurrency: 1, maxAttempts: 3 });
+    const toolSummary = await restartedTool.recover();
+    expect(toolSummary.failed).toBe(1);
+    expect(toolHarness.started).toEqual(['tool-run']);
+    expect(toolHarness.state.get('tool-run')?.status).toBe('failed');
+    expect(toolHarness.state.get('tool-run')?.error?.code).toBe('llm_interrupted');
+    restartedTool.shutdown();
+  });
+
+  test('replays permission cleanup on matched terminal pending transitions', async () => {
+    const harness = createHarness();
+    let calls = 0;
+    const queue = new TaskQueue({
+      state: harness.state,
+      scheduler: harness.scheduler,
+      clock: harness.clock,
+      reporter: () => undefined,
+      runTask: async () => {
+        calls += 1;
+        harness.state.failSaves = true;
+        harness.state.failAfterWrite = true;
+        return { kind: 'done' };
+      },
+    });
+    harness.state.tasks.set('t1', makeTask('t1'));
+    queue.enqueue('t1');
+    await queue.pump();
+    await settle();
+    await settle();
+    expect(calls).toBe(1);
+    expect(harness.state.get('t1')?.status).toBe('succeeded');
+    expect(queue.stats.pendingTransitions).toBe(1);
+
+    harness.state.failSaves = false;
+    harness.state.failNextClear = 1;
+    expect(await queue.reopenStorage()).toBe(false);
+    expect(queue.isAdmissionPaused).toBe(true);
+    expect(queue.storageFailure?.operation).toBe('clear-permissions');
+    expect(queue.stats.pendingTransitions).toBe(1);
+
+    expect(await queue.reopenStorage()).toBe(true);
+    expect(
+      harness.state.clearedPermissions.filter((id) => id === 't1').length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(queue.stats.pendingTransitions).toBe(0);
+    expect(queue.getTask('t1')?.status).toBe('succeeded');
+    expect(calls).toBe(1);
+    queue.shutdown();
+  });
+
+  test('propagates permission cleanup failure during recovery and retries on reopen', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1, maxAttempts: 3 });
+    harness.state.tasks.set(
+      'running',
+      makeTask('running', { status: 'running', attempts: 1, startedAt: iso(BASE_TIME) }),
+    );
+    harness.state.failNextClear = 1;
+    const summary = await queue.recover();
+    expect(summary.skipped).toBe(1);
+    expect(queue.isAdmissionPaused).toBe(true);
+    expect(queue.storageFailure?.operation).toBe('clear-permissions');
+    expect(harness.started).toEqual([]);
+
+    expect(await queue.reopenStorage()).toBe(true);
+    await settle();
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual(['running']);
+    expect(harness.state.get('running')?.attempts).toBe(2);
+    expect(
+      harness.state.clearedPermissions.filter((id) => id === 'running').length,
+    ).toBeGreaterThanOrEqual(2);
+    queue.shutdown();
+  });
+
+  test('reserves capacity before enqueue and holds admission until released', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1, queueCapacity: 2 });
+    harness.state.tasks.set('a', makeTask('a'));
+    harness.state.tasks.set('b', makeTask('b'));
+    const first = queue.reserveCapacity('a');
+    const second = queue.reserveCapacity('b');
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+    const rejected = queue.reserveCapacity('c');
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.error.code).toBe('queue_full');
+
+    queue.holdAdmission();
+    expect(queue.enqueue('a', first.reservation)).toMatchObject({
+      ok: true,
+      deduplicated: false,
+    });
+    expect(queue.enqueue('b', second.reservation)).toMatchObject({
+      ok: true,
+      deduplicated: false,
+    });
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual([]);
+    queue.resumeAdmission();
+    await queue.pump();
+    await settle();
+    expect(harness.started).toEqual(['a']);
+    queue.shutdown();
+
+    const harness2 = createHarness();
+    const queue2 = createQueue(harness2, { concurrency: 1, queueCapacity: 1 });
+    harness2.state.tasks.set('a', makeTask('a'));
+    harness2.state.tasks.set('b', makeTask('b'));
+    const reservation = queue2.reserveCapacity('a');
+    expect(reservation.ok).toBe(true);
+    if (!reservation.ok) return;
+    expect(queue2.reserveCapacity('b').ok).toBe(false);
+    expect(queue2.releaseCapacityReservation(reservation.reservation)).toBe(true);
+    const replacement = queue2.reserveCapacity('b');
+    expect(replacement.ok).toBe(true);
+    queue2.shutdown();
   });
 
   test('shutdown clears queues, active runs, permission waits and retry timers', async () => {

@@ -95,42 +95,57 @@ export class VersionedCollection<T> {
     return this.valuesById.get(id)?.syncId ?? this.tombstonesById.get(id) ?? null;
   }
 
-  replace(value: T): Extract<PublishedChange<T>, { kind: 'upsert' }> | null {
+  replace(value: T, syncId?: number): Extract<PublishedChange<T>, { kind: 'upsert' }> | null {
     const id = this.getId(value);
     const fingerprint = this.fingerprint(value);
     const previous = this.valuesById.get(id);
     if (previous?.fingerprint === fingerprint) return null;
 
-    const syncId = this.allocateSyncId();
-    this.valuesById.set(id, { syncId, fingerprint, value });
+    const allocated = syncId ?? this.allocateSyncId();
+    assertSyncId(allocated);
+    this.valuesById.set(id, { syncId: allocated, fingerprint, value });
     this.tombstonesById.delete(id);
-    return { kind: 'upsert', syncId, value };
+    return { kind: 'upsert', syncId: allocated, value };
   }
 
-  remove(id: string): Extract<PublishedChange<T>, { kind: 'remove' }> | null {
+  remove(id: string, syncId?: number): Extract<PublishedChange<T>, { kind: 'remove' }> | null {
     if (!this.valuesById.has(id) && this.tombstonesById.has(id)) return null;
     if (!this.valuesById.delete(id) && !this.tombstonesById.has(id)) return null;
 
-    const syncId = this.allocateSyncId();
+    const allocated = syncId ?? this.allocateSyncId();
+    assertSyncId(allocated);
     this.tombstonesById.delete(id);
-    this.tombstonesById.set(id, syncId);
+    this.tombstonesById.set(id, allocated);
     this.trimTombstones();
-    return { kind: 'remove', syncId, id };
+    return { kind: 'remove', syncId: allocated, id };
   }
 
   replaceAll(values: Iterable<T>): CollectionChanges<T> {
+    return this.replaceAllWith(values, undefined);
+  }
+
+  /**
+   * Rebuilds to `values` assigning one explicit committed sync id to every changed entry.
+   * Retrying with the same state and sync id is a no-op.
+   */
+  replaceAllAt(values: Iterable<T>, syncId: number): CollectionChanges<T> {
+    assertSyncId(syncId);
+    return this.replaceAllWith(values, syncId);
+  }
+
+  private replaceAllWith(values: Iterable<T>, syncId: number | undefined): CollectionChanges<T> {
     const retainedIds = new Set<string>();
     const upserts: VersionedItem<T>[] = [];
     const removals: VersionedRemoval[] = [];
     for (const value of values) {
       const id = this.getId(value);
       retainedIds.add(id);
-      const change = this.replace(value);
+      const change = this.replace(value, syncId);
       if (change) upserts.push({ syncId: change.syncId, value: change.value });
     }
     for (const id of this.valuesById.keys()) {
       if (retainedIds.has(id)) continue;
-      const change = this.remove(id);
+      const change = this.remove(id, syncId);
       if (change) removals.push({ id: change.id, syncId: change.syncId });
     }
     return { upserts, removals, headSyncId: lastSyncId(upserts, removals) };
@@ -200,4 +215,10 @@ function lastSyncId<T>(upserts: VersionedItem<T>[], removals: VersionedRemoval[]
   for (const entry of upserts) head = Math.max(head, entry.syncId);
   for (const entry of removals) head = Math.max(head, entry.syncId);
   return head;
+}
+
+function assertSyncId(syncId: number): void {
+  if (!Number.isSafeInteger(syncId) || syncId < 0) {
+    throw new RangeError('Sync id must be a non-negative safe integer');
+  }
 }

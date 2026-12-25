@@ -4,6 +4,8 @@ import {
   LLM_ERROR_CODES,
   LlmPermissionsSchemas,
   LlmProvidersSchemas,
+  LlmRecoverySchemas,
+  LlmRecoveryStatusSchema,
   McpServerConfigSchema,
   PermissionRequestSchema,
   PermissionResponseSchema,
@@ -263,6 +265,7 @@ describe('LLM schemas', () => {
       'toolGroups',
       'permissions',
       'routing',
+      'recovery',
     ]);
     expect(llmSyncResources.providers.requestType).toBe('llm.providers.sync.request');
     expect(LlmProvidersSchemas.request.shape.type.value).toBe('llm.providers.sync.request');
@@ -279,6 +282,19 @@ describe('LLM schemas', () => {
         meta: { pendingCount: 0 },
       }),
     ).toEqual({ items: [], meta: { pendingCount: 0 } });
+    expect(
+      LlmRecoveryStatusSchema.parse({
+        state: 'degraded',
+        admissionPaused: true,
+        reason: 'Task storage is unavailable',
+        operation: 'launch-save',
+        taskId: 'task-1',
+        pendingTransitions: 1,
+        pendingPermissionWrites: 1,
+        updatedAt: '2026-12-25T00:00:00.000Z',
+      }).admissionPaused,
+    ).toBe(true);
+    expect(LlmRecoverySchemas.request.shape.type.value).toBe('llm.recovery.sync.request');
   });
 
   test('task record schema round-trip', () => {
@@ -319,8 +335,10 @@ describe('LLM schemas', () => {
       toolCalls: { total: 0, events: [] },
       permissionSummary: { requested: 1, allowed: 0, denied: 0, timedOut: 0 },
       workspaceId: null,
-      schemaVersion: 1,
+      nextAttemptAt: '2026-12-24T00:00:05.000Z',
+      schemaVersion: 2,
     });
     expect(record.status).toBe('awaiting_permission');
+    expect(record.nextAttemptAt).toBe('2026-12-24T00:00:05.000Z');
   });
 });

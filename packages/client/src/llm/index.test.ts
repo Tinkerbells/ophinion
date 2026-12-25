@@ -86,6 +86,44 @@ function updateFrame(
 }
 
 describe('client LLM sync helpers', () => {
+  test('opens the recovery slice and receives snapshot and live degradation updates', async () => {
+    const host = new FakeHost();
+    const registry = new SyncedStoreRegistry({ host });
+    const stores = openLlmSyncStores(registry);
+    stores.recovery.subscribe(() => {});
+    await host.subscriptions[0]?.waitForObserver();
+    const ready = {
+      state: 'ready',
+      admissionPaused: false,
+      pendingTransitions: 0,
+      pendingPermissionWrites: 0,
+      updatedAt: '2026-12-25T00:00:00.000Z',
+    };
+    host.acceptObserve(0, snapshotPayload('e1', 1, [ready]));
+    await flush();
+    expect(stores.recovery.getSnapshot().data?.byId.get('status')).toEqual(ready);
+
+    const sub = host.subscriptions[0]!;
+    const degraded = {
+      state: 'degraded',
+      admissionPaused: true,
+      reason: 'Task storage is unavailable',
+      operation: 'launch-save',
+      taskId: 'task-1',
+      pendingTransitions: 0,
+      pendingPermissionWrites: 0,
+      updatedAt: '2026-12-25T00:00:01.000Z',
+    };
+    sub.emit(
+      updateFrame(sub.subscriptionId ?? 'sub-1', 'e1', 1, 2, {
+        upserts: [{ syncId: 2, value: degraded }],
+        removals: [],
+      }) as never,
+    );
+    await flush();
+    expect(stores.recovery.getSnapshot().data?.byId.get('status')).toEqual(degraded);
+  });
+
   test('initial snapshots, live propagation to two clients, permission visibility/removal and secret absence', async () => {
     const hostA = new FakeHost();
     const hostB = new FakeHost();

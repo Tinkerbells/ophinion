@@ -9,8 +9,10 @@ import {
   type TaskRequest,
   type TaskStatus,
 } from '@ophinion/protocol/llm/descriptor';
+import { UsageLedger, UsageLedgerUnavailableError } from './usage-ledger.js';
 
-export const TASK_STORE_SCHEMA_VERSION = 1;
+export const TASK_STORE_SCHEMA_VERSION = 2;
+export const LEGACY_TASK_STORE_SCHEMA_VERSION = 1;
 export const DEFAULT_TASK_RETENTION_MAX_COMPLETED = 10_000;
 export const DEFAULT_TASK_RETENTION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_TASK_RETENTION_MAX_COMPLETED = 50_000;
@@ -45,6 +47,8 @@ export interface TaskStoreFs {
   open(path: string, flags: 'a' | 'w' | 'r'): Promise<TaskStoreFileHandle>;
   rename(oldPath: string, newPath: string): Promise<void>;
   unlink(path: string): Promise<void>;
+  readdir?(path: string): Promise<string[]>;
+  stat?(path: string): Promise<{ mtimeMs: number }>;
 }
 
 export const nodeTaskStoreFs: TaskStoreFs = {
@@ -74,10 +78,32 @@ export const nodeTaskStoreFs: TaskStoreFs = {
   unlink(path) {
     return nodeFs.unlink(path);
   },
+  readdir(path) {
+    return nodeFs.readdir(path);
+  },
+  async stat(path) {
+    const info = await nodeFs.stat(path);
+    return { mtimeMs: info.mtimeMs };
+  },
 };
 
 export interface TaskStoreErrorContext {
-  operation: 'load' | 'append' | 'compact' | 'quarantine' | 'flush' | 'permission';
+  operation:
+    | 'load'
+    | 'append'
+    | 'compact'
+    | 'quarantine'
+    | 'flush'
+    | 'permission'
+    | 'snapshot'
+    | 'migrate'
+    | 'usage-load'
+    | 'usage-append'
+    | 'usage-compact'
+    | 'usage-snapshot'
+    | 'usage-retire'
+    | 'usage-repair'
+    | 'usage-outbox';
   path?: string;
   line?: number;
   taskId?: string;
@@ -242,6 +268,8 @@ export class IdempotencyIndex {
   remember(record: Pick<TaskRecord, 'id' | 'callerId' | 'idempotencyKey' | 'payloadHash'>): void {
     this.deleteByTaskId(record.id);
     const key = idempotencyKeyFor(record.callerId, record.idempotencyKey);
+    const previous = this.entries.get(key);
+    if (previous && previous.taskId !== record.id) this.taskKeys.delete(previous.taskId);
     this.entries.delete(key);
     this.entries.set(key, { taskId: record.id, payloadHash: record.payloadHash });
     this.taskKeys.set(record.id, key);
@@ -258,6 +286,8 @@ export class IdempotencyIndex {
     const key = this.taskKeys.get(taskId);
     if (key === undefined) return false;
     this.taskKeys.delete(taskId);
+    const entry = this.entries.get(key);
+    if (!entry || entry.taskId !== taskId) return false;
     return this.entries.delete(key);
   }
 
@@ -304,6 +334,13 @@ function isTaskRecordPayload(value: unknown): value is TaskRecord {
   if (typeof value.createdAt !== 'string') return false;
   if (typeof value.schemaVersion !== 'number' || !Number.isInteger(value.schemaVersion))
     return false;
+  if (
+    value.nextAttemptAt !== undefined &&
+    value.nextAttemptAt !== null &&
+    typeof value.nextAttemptAt !== 'string'
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -339,7 +376,9 @@ export class TaskStore {
   readonly logPath: string;
   readonly llmDir: string;
   readonly quarantineDir: string;
+  readonly schemaSnapshotPath: string;
   readonly idempotency: IdempotencyIndex;
+  readonly usageLedger: UsageLedger;
 
   private readonly fs: TaskStoreFs;
   private readonly reporter: TaskStoreErrorReporter;
@@ -350,11 +389,13 @@ export class TaskStore {
   private readonly compactionThreshold: number;
   private readonly records = new Map<string, TaskRecord>();
   private readonly permissions = new Map<string, PendingPermissionRecord>();
+  private usageRetentionGuard: ((taskId: string) => boolean) | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private recordsSinceCompaction = 0;
   private quarantineSequence = 0;
   private loaded = false;
   private pendingSeparator = false;
+  private migratedFromLegacy = false;
 
   constructor(options: TaskStoreOptions) {
     if (!options.dataDir || options.dataDir.trim().length === 0) {
@@ -366,6 +407,7 @@ export class TaskStore {
     this.llmDir = join(options.dataDir, 'llm');
     this.logPath = join(this.llmDir, 'tasks.log');
     this.quarantineDir = join(this.llmDir, 'quarantine');
+    this.schemaSnapshotPath = join(this.llmDir, 'tasks.log.v1.snapshot');
     this.maxCompleted = this.normalizeRetention(
       options.retention?.maxCompleted ?? DEFAULT_TASK_RETENTION_MAX_COMPLETED,
       MAX_TASK_RETENTION_MAX_COMPLETED,
@@ -378,6 +420,13 @@ export class TaskStore {
       'ttlMs',
       true,
     );
+    this.usageLedger = new UsageLedger({
+      dataDir: options.dataDir,
+      clock: this.clock,
+      fs: this.fs,
+      ...(options.reporter ? { reporter: options.reporter } : {}),
+      snapshotTtlMs: this.ttlMs,
+    });
     const maxPending = options.maxPendingPermissions ?? DEFAULT_MAX_PENDING_PERMISSIONS;
     if (!Number.isInteger(maxPending) || maxPending < 1) {
       throw new RangeError('TaskStore maxPendingPermissions must be a positive integer');
@@ -413,6 +462,11 @@ export class TaskStore {
     return this.permissions.size;
   }
 
+  /** True when the current process upgraded a legacy log after snapshotting it. */
+  get migrated(): boolean {
+    return this.migratedFromLegacy;
+  }
+
   private ensureLoaded(): void {
     if (!this.loaded) {
       throw new Error('TaskStore must be loaded before use');
@@ -424,38 +478,135 @@ export class TaskStore {
   }
 
   async load(): Promise<void> {
+    await this.enqueueWrite(() => this.loadStaged());
+  }
+
+  private async readLogText(): Promise<string | null> {
     await this.fs.mkdir(this.llmDir, { recursive: true });
-    this.records.clear();
-    this.permissions.clear();
-    this.idempotency.clear();
-    this.recordsSinceCompaction = 0;
-
-    let text: string | null = null;
     try {
-      text = await this.fs.readFile(this.logPath, 'utf8');
+      return await this.fs.readFile(this.logPath, 'utf8');
     } catch (error) {
-      if (!isErrnoCode(error, 'ENOENT')) {
-        this.report(error, { operation: 'load', path: this.logPath });
-        throw error;
-      }
-    }
-
-    if (text !== null && text.length > 0) {
-      await this.replay(text);
-    }
-
-    this.evictRetention(this.clock());
-    this.idempotency.rebuild(this.records.values());
-    this.loaded = true;
-
-    if (this.recordsSinceCompaction >= this.compactionThreshold) {
-      await this.compact();
+      if (isErrnoCode(error, 'ENOENT')) return null;
+      this.report(error, { operation: 'load', path: this.logPath });
+      throw error;
     }
   }
 
-  private async replay(text: string): Promise<void> {
+  private async loadStaged(): Promise<void> {
+    const text = await this.readLogText();
+    const records = new Map<string, TaskRecord>();
+    const permissions = new Map<string, PendingPermissionRecord>();
+    let pendingSeparator = false;
+    let recordsSinceCompaction = 0;
+    let migratedFromLegacy = false;
+
+    let sawLegacy = false;
+    if (text !== null && text.length > 0) {
+      const replayed = await this.replay(text, records, permissions);
+      sawLegacy = replayed.sawLegacy;
+      pendingSeparator = replayed.pendingSeparator;
+      recordsSinceCompaction = replayed.recordsSinceCompaction;
+    }
+
+    const usageRecords = [...records.values()];
+    const stalePermissionTaskIds = this.collectStalePermissionTaskIds(records, permissions);
+    const evictedForUsage = this.evictRetention(this.clock(), records, permissions);
+
+    if (sawLegacy) {
+      await this.writeLegacySnapshot(text ?? '');
+      this.upgradeLegacyRecords(records);
+      await this.rewriteCurrentSnapshot(records, permissions);
+      migratedFromLegacy = true;
+      pendingSeparator = false;
+      recordsSinceCompaction = 0;
+    } else if (stalePermissionTaskIds.size > 0) {
+      await this.appendRepairLines(stalePermissionTaskIds, pendingSeparator);
+      pendingSeparator = false;
+      recordsSinceCompaction += stalePermissionTaskIds.size;
+    }
+
+    await this.restoreUsageLedger(usageRecords);
+
+    // Swap staged state only after reads, migration and repair all succeeded.
+    this.records.clear();
+    for (const [taskId, record] of records) this.records.set(taskId, record);
+    this.permissions.clear();
+    for (const [requestId, permission] of permissions) {
+      this.permissions.set(requestId, permission);
+    }
+    this.idempotency.rebuild(this.records.values());
+    this.recordsSinceCompaction = recordsSinceCompaction;
+    this.pendingSeparator = pendingSeparator;
+    this.migratedFromLegacy = migratedFromLegacy;
+    this.loaded = true;
+
+    await this.retireUsageKeys(evictedForUsage);
+    if (!sawLegacy) await this.pruneSchemaSnapshotIfExpired();
+
+    if (this.recordsSinceCompaction >= this.compactionThreshold) {
+      try {
+        await this.rewriteLogFile();
+        this.recordsSinceCompaction = 0;
+        this.pendingSeparator = false;
+      } catch (error) {
+        this.report(error, { operation: 'compact', path: this.logPath });
+      }
+    }
+  }
+
+  /**
+   * Restores durable daily usage accounting and migrates retained usage before admitting calls.
+   * A degraded ledger leaves the task store usable while LLM admission fails closed.
+   */
+  private async restoreUsageLedger(usageRecords: readonly TaskRecord[]): Promise<void> {
+    await this.usageLedger.load();
+    if (this.usageLedger.isDegraded) return;
+    try {
+      await this.usageLedger.migrateFromTasks(usageRecords, this.clock());
+    } catch (error) {
+      if (!(error instanceof UsageLedgerUnavailableError)) throw error;
+      // The ledger already reported the failure and is fail-closed for admission.
+    }
+  }
+
+  private collectStalePermissionTaskIds(
+    records: Map<string, TaskRecord>,
+    permissions: Map<string, PendingPermissionRecord>,
+  ): Set<string> {
+    const stale = new Set<string>();
+    for (const permission of permissions.values()) {
+      const task = records.get(permission.request.taskId);
+      if (!task || !isActiveStatus(task.status)) stale.add(permission.request.taskId);
+    }
+    return stale;
+  }
+
+  private async appendRepairLines(taskIds: Iterable<string>, separator: boolean): Promise<void> {
+    const lines = [...taskIds].map((taskId) => encodeEnvelope('permission-clear', { taskId }));
+    try {
+      await this.writeAppendedLines(lines, separator);
+    } catch (error) {
+      // The failed repair may have left an unterminated tail in the log the old state still owns.
+      this.pendingSeparator = true;
+      this.report(error, { operation: 'append', path: this.logPath });
+      throw error;
+    }
+  }
+
+  private async replay(
+    text: string,
+    records: Map<string, TaskRecord>,
+    permissions: Map<string, PendingPermissionRecord>,
+  ): Promise<{
+    sawLegacy: boolean;
+    pendingSeparator: boolean;
+    recordsSinceCompaction: number;
+  }> {
     const lines = text.split('\n');
     const hasTrailingNewline = text.endsWith('\n');
+    let sawLegacy = false;
+    let pendingSeparator = false;
+    let recordsSinceCompaction = 0;
     for (let index = 0; index < lines.length; index += 1) {
       const raw = lines[index] ?? '';
       if (raw.trim().length === 0) continue;
@@ -463,12 +614,12 @@ export class TaskStore {
       if (isLast && !hasTrailingNewline) {
         // Crash tail: an unterminated line may be a partially written record and is ignored.
         // A newline is inserted before the next append so new records stay separate and parseable.
-        this.pendingSeparator = true;
+        pendingSeparator = true;
         break;
       }
       try {
-        this.applyWalLine(raw);
-        this.recordsSinceCompaction += 1;
+        if (this.applyWalLine(raw, records, permissions)) sawLegacy = true;
+        recordsSinceCompaction += 1;
       } catch (error) {
         if (error instanceof UnsupportedTaskStoreSchemaVersionError) {
           this.report(error, { operation: 'load', path: this.logPath, line: index + 1 });
@@ -477,6 +628,7 @@ export class TaskStore {
         await this.quarantineLine(raw, index + 1, error);
       }
     }
+    return { sawLegacy, pendingSeparator, recordsSinceCompaction };
   }
 
   private parseWalRecord(raw: string): unknown {
@@ -487,8 +639,13 @@ export class TaskStore {
     }
   }
 
-  private applyWalLine(raw: string): void {
+  private applyWalLine(
+    raw: string,
+    records: Map<string, TaskRecord>,
+    permissions: Map<string, PendingPermissionRecord>,
+  ): boolean {
     const envelope = this.decodeEnvelope(this.parseWalRecord(raw));
+    const legacyEnvelope = envelope.v < TASK_STORE_SCHEMA_VERSION;
     switch (envelope.kind) {
       case 'task': {
         const record = envelope.payload;
@@ -499,31 +656,31 @@ export class TaskStore {
             TASK_STORE_SCHEMA_VERSION,
           );
         }
-        this.records.set(record.id, record);
-        break;
+        records.set(record.id, record);
+        return legacyEnvelope || record.schemaVersion < TASK_STORE_SCHEMA_VERSION;
       }
       case 'task-remove': {
         if (!isObject(envelope.payload) || typeof envelope.payload.taskId !== 'string') {
           throw new Error('Malformed task-remove payload');
         }
-        this.records.delete(envelope.payload.taskId);
-        break;
+        records.delete(envelope.payload.taskId);
+        return legacyEnvelope;
       }
       case 'permission': {
         const record = envelope.payload;
         if (!isPermissionRecordPayload(record)) throw new Error('Malformed permission payload');
-        this.permissions.delete(record.request.id);
-        this.permissions.set(record.request.id, record);
-        this.boundPermissionMap();
-        break;
+        permissions.delete(record.request.id);
+        permissions.set(record.request.id, record);
+        this.boundPermissionMap(permissions);
+        return legacyEnvelope;
       }
       case 'permission-clear': {
         const payload = envelope.payload;
         if (!isPermissionClearPayload(payload))
           throw new Error('Malformed permission-clear payload');
-        if (payload.requestId) this.permissions.delete(payload.requestId);
-        if (payload.taskId) this.removePermissionsForTaskInMemory(payload.taskId);
-        break;
+        if (payload.requestId) permissions.delete(payload.requestId);
+        if (payload.taskId) this.removePermissionsForTaskInMemory(payload.taskId, permissions);
+        return legacyEnvelope;
       }
     }
   }
@@ -607,23 +764,42 @@ export class TaskStore {
 
   async save(record: TaskRecord): Promise<void> {
     this.ensureLoaded();
-    const line = encodeEnvelope('task', record);
+    const storedRecord: TaskRecord =
+      record.schemaVersion === TASK_STORE_SCHEMA_VERSION
+        ? record
+        : { ...record, schemaVersion: TASK_STORE_SCHEMA_VERSION };
+    const line = encodeEnvelope('task', storedRecord);
     await this.enqueueWrite(async () => {
-      await this.appendLine(line);
-      this.records.set(record.id, record);
-      this.idempotency.remember(record);
-      const evicted = this.evictRetention(this.clock());
-      if (evicted.length > 0) {
-        for (const taskId of evicted) {
-          await this.appendLine(encodeEnvelope('task-remove', { taskId }));
-        }
+      const evicted = this.retentionEvictions(
+        this.recordsWithCandidate(storedRecord),
+        this.clock(),
+      );
+      const clearPermissions =
+        !isActiveStatus(storedRecord.status) && this.hasPermissionsForTask(storedRecord.id);
+      const lines = [line];
+      for (const taskId of evicted) {
+        lines.push(encodeEnvelope('task-remove', { taskId }));
       }
-      this.recordsSinceCompaction += 1 + evicted.length;
+      if (clearPermissions) {
+        lines.push(encodeEnvelope('permission-clear', { taskId: storedRecord.id }));
+      }
+      await this.appendLines(lines);
+      this.records.set(storedRecord.id, storedRecord);
+      for (const taskId of evicted) {
+        this.records.delete(taskId);
+        this.idempotency.deleteByTaskId(taskId);
+        this.removePermissionsForTaskInMemory(taskId);
+      }
+      // Remember only a retained record: a candidate evicted by its own save must not erase
+      // the idempotency key of an older retained task, including one with the same key.
+      if (this.records.get(storedRecord.id) === storedRecord) {
+        this.idempotency.remember(storedRecord);
+      }
+      this.pruneOrphanPermissions(this.records, this.permissions);
+      this.recordsSinceCompaction += 1 + evicted.length + (clearPermissions ? 1 : 0);
+      await this.retireUsageKeys(evicted);
     });
 
-    if (!isActiveStatus(record.status)) {
-      await this.clearPermissionsForTask(record.id);
-    }
     await this.maybeCompact();
   }
 
@@ -632,12 +808,18 @@ export class TaskStore {
     const existing = this.records.get(taskId);
     if (!existing) return false;
     await this.enqueueWrite(async () => {
-      await this.appendLine(encodeEnvelope('task-remove', { taskId }));
+      const clearPermissions = this.hasPermissionsForTask(taskId);
+      const lines = [encodeEnvelope('task-remove', { taskId })];
+      if (clearPermissions) {
+        lines.push(encodeEnvelope('permission-clear', { taskId }));
+      }
+      await this.appendLines(lines);
       this.records.delete(taskId);
       this.idempotency.deleteByTaskId(taskId);
-      this.recordsSinceCompaction += 1;
+      this.removePermissionsForTaskInMemory(taskId);
+      this.recordsSinceCompaction += 1 + (clearPermissions ? 1 : 0);
+      await this.retireUsageKeys([taskId]);
     });
-    await this.clearPermissionsForTask(taskId);
     return true;
   }
 
@@ -650,7 +832,7 @@ export class TaskStore {
     };
     const line = encodeEnvelope('permission', record);
     await this.enqueueWrite(async () => {
-      await this.appendLine(line);
+      await this.appendLines([line]);
       this.permissions.delete(request.id);
       this.permissions.set(request.id, record);
       this.boundPermissionMap();
@@ -670,7 +852,7 @@ export class TaskStore {
     };
     const line = encodeEnvelope('permission', updated);
     await this.enqueueWrite(async () => {
-      await this.appendLine(line);
+      await this.appendLines([line]);
       this.permissions.set(updated.request.id, updated);
       this.recordsSinceCompaction += 1;
     });
@@ -688,7 +870,7 @@ export class TaskStore {
     };
     const line = encodeEnvelope('permission', updated);
     await this.enqueueWrite(async () => {
-      await this.appendLine(line);
+      await this.appendLines([line]);
       this.permissions.set(updated.request.id, updated);
       this.recordsSinceCompaction += 1;
     });
@@ -697,14 +879,69 @@ export class TaskStore {
 
   async clearPermissionsForTask(taskId: string): Promise<number> {
     this.ensureLoaded();
-    const removed = this.removePermissionsForTaskInMemory(taskId);
-    if (removed === 0) return 0;
-    const line = encodeEnvelope('permission-clear', { taskId });
+    let removed = 0;
     await this.enqueueWrite(async () => {
-      await this.appendLine(line);
+      removed = this.countPermissionsForTask(taskId);
+      if (removed === 0) return;
+      await this.appendLines([encodeEnvelope('permission-clear', { taskId })]);
+      this.removePermissionsForTaskInMemory(taskId);
       this.recordsSinceCompaction += 1;
     });
     return removed;
+  }
+
+  /** Re-reads durable state from disk; used to reconcile ambiguous writes after degradation. */
+  async reload(): Promise<void> {
+    await this.load();
+  }
+
+  /**
+   * Restores the pre-migration snapshot taken before a legacy schema upgrade. Intended for an
+   * explicit rollback to the prior daemon; callers should stop the current daemon first.
+   * By default the store is left unloaded so the restored legacy log is not re-migrated.
+   */
+  async restoreSchemaSnapshot(options: { reload?: boolean } = {}): Promise<boolean> {
+    let restoredTasks = false;
+    await this.enqueueWrite(async () => {
+      let snapshot: string;
+      try {
+        snapshot = await this.fs.readFile(this.schemaSnapshotPath, 'utf8');
+      } catch (error) {
+        if (isErrnoCode(error, 'ENOENT')) return;
+        this.report(error, { operation: 'snapshot', path: this.schemaSnapshotPath });
+        throw error;
+      }
+      await this.writeAtomic(this.logPath, snapshot);
+      this.records.clear();
+      this.permissions.clear();
+      this.idempotency.clear();
+      this.pendingSeparator = false;
+      this.recordsSinceCompaction = 0;
+      this.migratedFromLegacy = false;
+      this.loaded = false;
+      try {
+        await this.fs.unlink(this.schemaSnapshotPath);
+      } catch (error) {
+        if (!isErrnoCode(error, 'ENOENT')) {
+          this.report(error, { operation: 'snapshot', path: this.schemaSnapshotPath });
+        }
+      }
+      restoredTasks = true;
+    });
+    let restoredLedger: boolean;
+    try {
+      restoredLedger = await this.usageLedger.restoreMigrationSnapshot();
+    } catch (error) {
+      this.report(error, {
+        operation: 'usage-snapshot',
+        path: this.usageLedger.migrationSnapshotPath,
+      });
+      throw error;
+    }
+    if (restoredLedger) this.loaded = false;
+    const restored = restoredTasks || restoredLedger;
+    if (restored && options.reload === true) await this.load();
+    return restored;
   }
 
   async flush(): Promise<void> {
@@ -727,44 +964,139 @@ export class TaskStore {
   async compact(): Promise<void> {
     this.ensureLoaded();
     await this.enqueueWrite(async () => {
-      const lines: string[] = [];
-      for (const record of this.records.values()) {
-        lines.push(encodeEnvelope('task', record));
-      }
-      for (const permission of this.permissions.values()) {
-        lines.push(encodeEnvelope('permission', permission));
-      }
-      const content = lines.length > 0 ? `${lines.join('\n')}\n` : '';
-      const tempPath = `${this.logPath}.tmp`;
       try {
-        const handle = await this.fs.open(tempPath, 'w');
-        try {
-          await handle.writeFile(content, 'utf8');
-          await handle.sync();
-        } finally {
-          await handle.close();
-        }
-        await this.fs.rename(tempPath, this.logPath);
+        await this.rewriteLogFile();
         this.recordsSinceCompaction = 0;
         this.pendingSeparator = false;
       } catch (error) {
         this.report(error, { operation: 'compact', path: this.logPath });
-        try {
-          await this.fs.unlink(tempPath);
-        } catch (cleanupError) {
-          if (!isErrnoCode(cleanupError, 'ENOENT')) {
-            this.report(cleanupError, { operation: 'compact', path: tempPath });
-          }
-        }
         throw error;
       }
     });
   }
 
+  private async writeLegacySnapshot(text: string): Promise<void> {
+    try {
+      await this.writeAtomic(this.schemaSnapshotPath, text);
+    } catch (error) {
+      this.report(error, { operation: 'snapshot', path: this.schemaSnapshotPath });
+      throw error;
+    }
+  }
+
+  private async pruneSchemaSnapshotIfExpired(): Promise<void> {
+    if (!this.fs.stat) return;
+    let mtimeMs: number;
+    try {
+      ({ mtimeMs } = await this.fs.stat(this.schemaSnapshotPath));
+    } catch (error) {
+      if (isErrnoCode(error, 'ENOENT')) return;
+      this.report(error, { operation: 'snapshot', path: this.schemaSnapshotPath });
+      return;
+    }
+    if (this.clock() - mtimeMs < this.ttlMs) return;
+    try {
+      await this.fs.unlink(this.schemaSnapshotPath);
+    } catch (error) {
+      if (!isErrnoCode(error, 'ENOENT')) {
+        this.report(error, { operation: 'snapshot', path: this.schemaSnapshotPath });
+      }
+    }
+  }
+
+  private upgradeLegacyRecords(records: Map<string, TaskRecord>): void {
+    for (const [taskId, record] of records) {
+      if (record.schemaVersion >= TASK_STORE_SCHEMA_VERSION) continue;
+      records.set(taskId, { ...record, schemaVersion: TASK_STORE_SCHEMA_VERSION });
+    }
+  }
+
+  private async rewriteCurrentSnapshot(
+    records: Map<string, TaskRecord>,
+    permissions: Map<string, PendingPermissionRecord>,
+  ): Promise<void> {
+    try {
+      await this.rewriteLogFile(records, permissions);
+    } catch (error) {
+      this.report(error, { operation: 'migrate', path: this.logPath });
+      throw error;
+    }
+  }
+
+  private async rewriteLogFile(
+    records: Map<string, TaskRecord> = this.records,
+    permissions: Map<string, PendingPermissionRecord> = this.permissions,
+  ): Promise<void> {
+    const lines: string[] = [];
+    for (const record of records.values()) {
+      lines.push(encodeEnvelope('task', record));
+    }
+    for (const permission of permissions.values()) {
+      lines.push(encodeEnvelope('permission', permission));
+    }
+    const content = lines.length > 0 ? `${lines.join('\n')}\n` : '';
+    await this.writeAtomic(this.logPath, content);
+  }
+
+  private async writeAtomic(path: string, content: string): Promise<void> {
+    const tempPath = `${path}.tmp`;
+    try {
+      const handle = await this.fs.open(tempPath, 'w');
+      try {
+        await handle.writeFile(content, 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await this.fs.rename(tempPath, path);
+    } catch (error) {
+      try {
+        await this.fs.unlink(tempPath);
+      } catch (cleanupError) {
+        if (!isErrnoCode(cleanupError, 'ENOENT')) {
+          this.report(cleanupError, { operation: 'compact', path: tempPath });
+        }
+      }
+      throw error;
+    }
+  }
+
   /** Evicts completed tasks beyond retention caps/TTL; active tasks are never evicted. */
   pruneRetention(nowMs = this.clock()): string[] {
     this.ensureLoaded();
-    return this.evictRetention(nowMs);
+    const evicted = this.evictRetention(nowMs, this.records, this.permissions, this.idempotency);
+    if (evicted.length > 0) void this.retireUsageKeys(evicted);
+    return evicted;
+  }
+
+  /**
+   * Registers a guard for tasks whose usage settlements may still replay (e.g. pending recovery
+   * entries). Guarded tasks keep their ledger dedup keys even after eviction.
+   */
+  setUsageRetentionGuard(guard: ((taskId: string) => boolean) | null): void {
+    this.usageRetentionGuard = guard;
+  }
+
+  /** Retires dedup keys for tasks no longer retained once guarded settlements have drained. */
+  async retireMissingUsageKeys(): Promise<void> {
+    this.ensureLoaded();
+    const missing = this.usageLedger
+      .taskIdsWithKeys()
+      .filter((taskId) => !this.records.has(taskId));
+    await this.retireUsageKeys(missing);
+  }
+
+  /** Retires ledger dedup keys for tasks that can no longer replay; failures are non-fatal. */
+  private async retireUsageKeys(taskIds: Iterable<string>): Promise<void> {
+    for (const taskId of taskIds) {
+      if (this.usageRetentionGuard?.(taskId) === true) continue;
+      if (!this.usageLedger.hasTaskKeys(taskId)) continue;
+      try {
+        await this.usageLedger.retireTaskKeys(taskId);
+      } catch (error) {
+        this.report(error, { operation: 'usage-retire', taskId });
+      }
+    }
   }
 
   private async maybeCompact(): Promise<void> {
@@ -776,9 +1108,22 @@ export class TaskStore {
     }
   }
 
-  private evictRetention(nowMs: number): string[] {
-    const completed: TaskRecord[] = [];
+  private *recordsWithCandidate(candidate: TaskRecord): Generator<TaskRecord> {
+    let replaced = false;
     for (const record of this.records.values()) {
+      if (record.id === candidate.id) {
+        replaced = true;
+        yield candidate;
+      } else {
+        yield record;
+      }
+    }
+    if (!replaced) yield candidate;
+  }
+
+  private retentionEvictions(records: Iterable<TaskRecord>, nowMs: number): string[] {
+    const completed: TaskRecord[] = [];
+    for (const record of records) {
       if (!isActiveStatus(record.status)) completed.push(record);
     }
     completed.sort((left, right) => {
@@ -803,56 +1148,100 @@ export class TaskStore {
       const record = survivors[index];
       if (record) evicted.push(record.id);
     }
-
-    for (const taskId of evicted) {
-      this.records.delete(taskId);
-      this.idempotency.deleteByTaskId(taskId);
-      this.removePermissionsForTaskInMemory(taskId);
-    }
-
-    // Orphaned permission records and permissions of terminal tasks are pruned as well.
-    for (const [requestId, permission] of [...this.permissions]) {
-      const task = this.records.get(permission.request.taskId);
-      if (!task || !isActiveStatus(task.status)) this.permissions.delete(requestId);
-    }
-    this.idempotency.retain(new Set(this.records.keys()));
     return evicted;
   }
 
-  private removePermissionsForTaskInMemory(taskId: string): number {
+  private evictRetention(
+    nowMs: number,
+    records: Map<string, TaskRecord>,
+    permissions: Map<string, PendingPermissionRecord>,
+    idempotency?: IdempotencyIndex,
+  ): string[] {
+    const evicted = this.retentionEvictions(records.values(), nowMs);
+    for (const taskId of evicted) {
+      records.delete(taskId);
+      idempotency?.deleteByTaskId(taskId);
+      this.removePermissionsForTaskInMemory(taskId, permissions);
+    }
+
+    this.pruneOrphanPermissions(records, permissions);
+    idempotency?.retain(new Set(records.keys()));
+    return evicted;
+  }
+
+  private pruneOrphanPermissions(
+    records: Map<string, TaskRecord>,
+    permissions: Map<string, PendingPermissionRecord>,
+  ): void {
+    // Orphaned permission records and permissions of terminal tasks are pruned as well.
+    for (const [requestId, permission] of [...permissions]) {
+      const task = records.get(permission.request.taskId);
+      if (!task || !isActiveStatus(task.status)) permissions.delete(requestId);
+    }
+  }
+
+  private countPermissionsForTask(taskId: string): number {
+    let count = 0;
+    for (const permission of this.permissions.values()) {
+      if (permission.request.taskId === taskId) count += 1;
+    }
+    return count;
+  }
+
+  private hasPermissionsForTask(taskId: string): boolean {
+    for (const permission of this.permissions.values()) {
+      if (permission.request.taskId === taskId) return true;
+    }
+    return false;
+  }
+
+  private removePermissionsForTaskInMemory(
+    taskId: string,
+    permissions: Map<string, PendingPermissionRecord> = this.permissions,
+  ): number {
     let removed = 0;
-    for (const [requestId, permission] of [...this.permissions]) {
+    for (const [requestId, permission] of [...permissions]) {
       if (permission.request.taskId === taskId) {
-        this.permissions.delete(requestId);
+        permissions.delete(requestId);
         removed += 1;
       }
     }
     return removed;
   }
 
-  private boundPermissionMap(): void {
-    if (this.permissions.size <= this.maxPendingPermissions) return;
-    const candidates = [...this.permissions.values()].sort((left, right) => {
+  private boundPermissionMap(
+    permissions: Map<string, PendingPermissionRecord> = this.permissions,
+  ): void {
+    if (permissions.size <= this.maxPendingPermissions) return;
+    const candidates = [...permissions.values()].sort((left, right) => {
       const leftPending = left.status === 'pending' ? 1 : 0;
       const rightPending = right.status === 'pending' ? 1 : 0;
       return leftPending - rightPending;
     });
     for (const candidate of candidates) {
-      if (this.permissions.size <= this.maxPendingPermissions) break;
-      this.permissions.delete(candidate.request.id);
+      if (permissions.size <= this.maxPendingPermissions) break;
+      permissions.delete(candidate.request.id);
     }
   }
 
-  private async appendLine(line: string): Promise<void> {
+  private async writeAppendedLines(lines: string[], separator: boolean): Promise<void> {
+    const handle = await this.fs.open(this.logPath, 'a');
     try {
-      const handle = await this.fs.open(this.logPath, 'a');
-      try {
-        await handle.writeFile(`${this.pendingSeparator ? '\n' : ''}${line}\n`, 'utf8');
-        this.pendingSeparator = false;
-      } finally {
-        await handle.close();
-      }
+      await handle.writeFile(`${separator ? '\n' : ''}${lines.join('\n')}\n`, 'utf8');
+      // Confirmed transitions require the bytes to survive a crash, not just reach the cache.
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async appendLines(lines: string[]): Promise<void> {
+    try {
+      await this.writeAppendedLines(lines, this.pendingSeparator);
+      this.pendingSeparator = false;
     } catch (error) {
+      // A partial write may have left an unterminated tail; separate the next append from it.
+      this.pendingSeparator = true;
       this.report(error, { operation: 'append', path: this.logPath });
       throw error;
     }

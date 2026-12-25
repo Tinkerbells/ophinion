@@ -44,6 +44,58 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
   }
 }
 
+interface RecordedTransactionRequest {
+  socketIndex: number;
+  clientId: string;
+  transactionId: number;
+  requestId: string;
+  itemId: string | undefined;
+}
+
+function transactionItemId(intent: unknown): string | undefined {
+  if (typeof intent !== 'object' || intent === null || Array.isArray(intent)) return undefined;
+  if (!('item' in intent)) return undefined;
+  const item = intent.item;
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) return undefined;
+  if (!('id' in item) || typeof item.id !== 'string') return undefined;
+  return item.id;
+}
+
+function parseTransactionRequestFrame(
+  raw: string,
+  socketIndex: number,
+): RecordedTransactionRequest | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+  const frame = parsed as Record<string, unknown>;
+  if (frame.type !== 'e2e.items.transaction.request') return null;
+  return {
+    socketIndex,
+    clientId: typeof frame.clientId === 'string' ? frame.clientId : '',
+    transactionId: typeof frame.transactionId === 'number' ? frame.transactionId : -1,
+    requestId: typeof frame.requestId === 'string' ? frame.requestId : '',
+    itemId: transactionItemId(frame.intent),
+  };
+}
+
+function recordedTransactionRequests(
+  sentFrames: readonly string[][],
+): RecordedTransactionRequest[] {
+  const requests: RecordedTransactionRequest[] = [];
+  for (const [socketIndex, frames] of sentFrames.entries()) {
+    for (const raw of frames) {
+      const request = parseTransactionRequestFrame(raw, socketIndex);
+      if (request !== null) requests.push(request);
+    }
+  }
+  return requests;
+}
+
 describe('daemon runtime and WebSocket client integration', () => {
   test('sync, transactions, settings, live delivery and reconnect catch-up work end to end', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'ophinion-runtime-e2e-'));
@@ -58,6 +110,11 @@ describe('daemon runtime and WebSocket client integration', () => {
     });
     cleanups.push(() => runtime.stop());
     const items = new Map<string, Item>();
+    let pendingCommitStarted = false;
+    let releasePendingCommit = (): void => undefined;
+    const pendingCommitGate = new Promise<void>((resolve) => {
+      releasePendingCommit = resolve;
+    });
     const backend = createMemoryCollectionBackend({
       resource: Items,
       sequencer: runtime.sequencer,
@@ -67,6 +124,10 @@ describe('daemon runtime and WebSocket client integration', () => {
     runtime.registerTransaction({
       transaction: AddItem,
       commit: async (request) => {
+        if (request.intent.item.id === 'pending') {
+          pendingCommitStarted = true;
+          await pendingCommitGate;
+        }
         items.set(request.intent.item.id, request.intent.item);
         await backend.notifyChanged({ list: request.args.list });
         const state = await backend.read({ list: request.args.list });
@@ -77,6 +138,7 @@ describe('daemon runtime and WebSocket client integration', () => {
     expect(address.port).toBeGreaterThan(0);
 
     const sockets: WebSocketLike[] = [];
+    const sentFrames: string[][] = [];
     const host = new WebSocketSyncHost({
       url: address.url,
       token: 'e2e-token',
@@ -84,7 +146,42 @@ describe('daemon runtime and WebSocket client integration', () => {
       requestTimeoutMs: 3000,
       onError: (error) => errors.push(error),
       webSocketFactory: (url) => {
-        const socket = new globalThis.WebSocket(url) as unknown as WebSocketLike;
+        const raw = new globalThis.WebSocket(url) as unknown as WebSocketLike;
+        const frames: string[] = [];
+        sentFrames.push(frames);
+        const socket: WebSocketLike = {
+          get onopen() {
+            return raw.onopen;
+          },
+          set onopen(handler) {
+            raw.onopen = handler;
+          },
+          get onmessage() {
+            return raw.onmessage;
+          },
+          set onmessage(handler) {
+            raw.onmessage = handler;
+          },
+          get onerror() {
+            return raw.onerror;
+          },
+          set onerror(handler) {
+            raw.onerror = handler;
+          },
+          get onclose() {
+            return raw.onclose;
+          },
+          set onclose(handler) {
+            raw.onclose = handler;
+          },
+          send(data) {
+            frames.push(data);
+            raw.send(data);
+          },
+          close(code, reason) {
+            raw.close(code, reason);
+          },
+        };
         sockets.push(socket);
         return socket;
       },
@@ -99,9 +196,16 @@ describe('daemon runtime and WebSocket client integration', () => {
     });
     registry.connected();
     cleanups.push(() => registry.clear());
+    const statusClients: Array<{ disconnected(): void; connected(): void }> = [];
     host.addStatusListener((status) => {
-      if (status === 'reconnecting') registry.disconnected();
-      if (status === 'connected') registry.connected();
+      if (status === 'reconnecting') {
+        registry.disconnected();
+        for (const client of statusClients) client.disconnected();
+      }
+      if (status === 'connected') {
+        registry.connected();
+        for (const client of statusClients) client.connected();
+      }
     });
 
     const stores = openLlmSyncStores(registry);
@@ -128,7 +232,9 @@ describe('daemon runtime and WebSocket client integration', () => {
       host,
       clientId: 'e2e-client',
       registry,
+      onError: () => undefined,
     });
+    statusClients.push(transactions);
     transactions.connected();
     cleanups.push(() => transactions.dispose());
     const accepted = await transactions.submit({
@@ -144,6 +250,7 @@ describe('daemon runtime and WebSocket client integration', () => {
       clientId: 'e2e-learning',
       registry,
     });
+    statusClients.push(learning);
     learning.connected();
     cleanups.push(() => learning.dispose());
     const conceptResult = await learning.upsertConcept({
@@ -187,6 +294,44 @@ describe('daemon runtime and WebSocket client integration', () => {
       () => learningStores.graph.getSnapshot().data?.byId.get('c1')?.mastery === 'mastered',
     );
 
+    const transactionRequests = () => recordedTransactionRequests(sentFrames);
+
+    const pendingResult = transactions.submit({
+      transaction: AddItem,
+      args: { list: 'main' },
+      intent: { item: { id: 'pending', text: 'wait' } },
+    });
+    const queuedResult = transactions.submit({
+      transaction: AddItem,
+      args: { list: 'main' },
+      intent: { item: { id: 'queued', text: 'after' } },
+    });
+    await waitFor(() => pendingCommitStarted);
+    expect(transactionRequests().filter((request) => request.itemId === 'pending')).toHaveLength(1);
+    const pendingSocket = sockets.at(-1);
+    expect(pendingSocket).toBeDefined();
+    pendingSocket?.close();
+    await waitFor(() => host.status === 'reconnecting');
+    await waitFor(() => host.status === 'connected' && sockets.length >= 3);
+    await waitFor(
+      () => transactionRequests().filter((request) => request.itemId === 'pending').length >= 2,
+    );
+    const pendingSends = transactionRequests().filter((request) => request.itemId === 'pending');
+    expect(pendingSends).toHaveLength(2);
+    expect(pendingSends[1]).toMatchObject({
+      clientId: pendingSends[0]?.clientId,
+      transactionId: pendingSends[0]?.transactionId,
+      requestId: pendingSends[0]?.requestId,
+    });
+    expect(pendingSends[1]?.socketIndex).toBeGreaterThan(pendingSends[0]?.socketIndex ?? -1);
+    expect(transactionRequests().some((request) => request.itemId === 'queued')).toBe(false);
+
+    releasePendingCommit();
+    await expect(pendingResult).resolves.toMatchObject({ status: 'accepted', error: null });
+    await expect(queuedResult).resolves.toMatchObject({ status: 'accepted', error: null });
+    await waitFor(
+      () => store.getSnapshot().data?.items?.some((item) => item.id === 'queued') === true,
+    );
     expect(errors).toEqual([]);
   });
 });

@@ -13,6 +13,7 @@ import {
   createManualScheduler,
   errorEnvelope,
   liveFrame,
+  requestIdOf,
   snapshotResponse,
   transactionAccepted,
   transactionRejected,
@@ -106,7 +107,8 @@ describe('client end-to-end', () => {
     });
     await flush();
     expect(model.pending).toEqual(new Set(['g']));
-    host.requests.at(-1)!.resolve(transactionAccepted(1, 8));
+    const acceptedRequest = host.requests.at(-1)!;
+    acceptedRequest.resolve(transactionAccepted(1, 8, requestIdOf(acceptedRequest)));
     expect((await accepted).status).toBe('accepted');
     await flush();
     host.requests.at(-1)!.resolve(changesResponse('e1', 8, [{ syncId: 8, value: { id: 'g' } }]));
@@ -122,9 +124,14 @@ describe('client end-to-end', () => {
       overlay: { key: 'h', apply: (state) => state },
     });
     await flush();
-    host.requests
-      .at(-1)!
-      .resolve(transactionRejected(2, errorEnvelope('rejected', 'denied', false)));
+    const rejectedRequest = host.requests.at(-1)!;
+    rejectedRequest.resolve(
+      transactionRejected(
+        2,
+        errorEnvelope('rejected', 'denied', false),
+        requestIdOf(rejectedRequest),
+      ),
+    );
     const rejectedValue = await rejected;
     expect(rejectedValue.status).toBe('rejected');
     expect(rejectedValue.error?.code).toBe('rejected');

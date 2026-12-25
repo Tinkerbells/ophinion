@@ -22,6 +22,7 @@ export * from './structured-output.js';
 export * from './sync-projection.js';
 export * from './task-queue.js';
 export * from './task-store.js';
+export * from './usage-ledger.js';
 export * from './token-registry.js';
 export * from './tools.js';
 export * from './usage.js';
