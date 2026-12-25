@@ -71,7 +71,7 @@ async function readRevealSamples(page: Page): Promise<number[]> {
   });
 }
 
-test('reasoning transitions from Thinking to Reasoning, stays out of copy, and collapses on completion', async ({
+test('reasoning transitions from Thinking to Reasoning, stays out of copy, and re-expands after completion', async ({
   page,
   context,
 }) => {
@@ -127,6 +127,11 @@ test('reasoning transitions from Thinking to Reasoning, stays out of copy, and c
   await expect(page.getByText(FIRST_REASONING, { exact: true })).toHaveCount(0);
   await expect(page.getByRole('status', { name: 'Reasoning complete' })).toBeAttached();
   await expect(page.getByRole('button', { name: 'Copy turn', exact: true })).toBeVisible();
+  await reasoning.click();
+  await expect(reasoning).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByText(FIRST_REASONING, { exact: true })).toBeVisible();
+  await reasoning.click();
+  await expect(reasoning).toHaveAttribute('aria-expanded', 'false');
   await page.getByRole('button', { name: 'Copy turn', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
   const copied = await page.evaluate(() => navigator.clipboard.readText());

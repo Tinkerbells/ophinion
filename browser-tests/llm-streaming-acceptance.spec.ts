@@ -290,10 +290,15 @@ test('streams incremental text and collapsible reasoning excluded from copy and 
   expect(copied).not.toContain(reasoningOne);
   expect(copied).not.toContain(reasoningTwo);
 
-  // Collapse after completion and confirm reasoning stays excluded from later provider history.
+  // Collapse after completion, re-expand it, and confirm reasoning stays excluded from later history.
   await reasoning.click();
   await expect(reasoning).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByText(reasoningOne, { exact: false })).toHaveCount(0);
+  await reasoning.click();
+  await expect(reasoning).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByText(reasoningOne, { exact: false })).toBeVisible();
+  await reasoning.click();
+  await expect(reasoning).toHaveAttribute('aria-expanded', 'false');
 
   await sendMessage(page, 'Follow-up after reasoning');
   await expect(
