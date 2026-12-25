@@ -5,6 +5,14 @@ export function safeModelReason(reason: string | undefined, fallback: string): s
       return 'Provider is unreachable.';
     case 'disabled':
       return 'This model is disabled.';
+    case 'unauthenticated':
+      return 'The provider is not authenticated.';
+    case 'not_installed':
+      return 'The provider executable is not installed.';
+    case 'disconnected':
+      return 'Connect to the daemon to use this model.';
+    case 'stale':
+      return 'The provider catalog has not been refreshed yet.';
     default:
       return fallback;
   }

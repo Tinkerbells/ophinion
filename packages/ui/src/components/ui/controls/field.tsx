@@ -33,16 +33,30 @@ import { metrics, spacing } from '../../../tokens';
 import { PressHighlight } from './button';
 import { AnimatedView, useControlMotion } from './control-motion';
 
+export interface FieldInputHandle {
+  focus(): void;
+}
+
 export interface FieldProps {
   label: string;
   value: string;
   onChangeText: (value: string) => void;
   error?: string | null;
+  description?: string;
+  labelAccessory?: ReactNode;
   multiline?: boolean;
   secureTextEntry?: boolean;
   placeholder?: string;
   large?: boolean;
   autoFocus?: boolean;
+  editable?: boolean;
+  inputMode?: TextInputProps['inputMode'];
+  keyboardType?: TextInputProps['keyboardType'];
+  returnKeyType?: TextInputProps['returnKeyType'];
+  onSubmitEditing?: () => void;
+  autoCapitalize?: TextInputProps['autoCapitalize'];
+  autoCorrect?: boolean;
+  inputRef?: Ref<FieldInputHandle>;
   testID?: string;
 }
 
@@ -53,6 +67,8 @@ export interface SearchInputHandle {
 export interface SearchFieldProps extends Omit<FieldProps, 'multiline' | 'secureTextEntry'> {
   clearLabel?: string;
   inputRef?: Ref<SearchInputHandle>;
+  /** Web key handler for menu-embedded search fields (arrows, Escape). */
+  onKeyDown?: (event: { key: string; preventDefault(): void; stopPropagation(): void }) => void;
 }
 
 const fieldFrameVariants = cva('flex-row items-center gap-2 rounded-md border bg-surface1 px-3', {
@@ -130,6 +146,8 @@ function inputStyle(large: boolean, multiline: boolean): TextStyle {
 
 interface FieldFrameProps {
   label: string;
+  description?: string;
+  labelAccessory?: ReactNode;
   error?: string | null;
   errorId: string;
   focused: boolean;
@@ -140,6 +158,8 @@ interface FieldFrameProps {
 
 function FieldFrame({
   label,
+  description,
+  labelAccessory,
   error,
   errorId,
   focused,
@@ -163,7 +183,15 @@ function FieldFrame({
 
   return (
     <View className="gap-2" testID={testID}>
-      <Text className={fieldLabelVariants()}>{label}</Text>
+      <View className="gap-1">
+        <View className="flex-row flex-wrap items-center justify-between gap-2">
+          <Text className={fieldLabelVariants()}>{label}</Text>
+          {labelAccessory ?? null}
+        </View>
+        {description ? (
+          <Text className="text-caption text-foregroundMuted">{description}</Text>
+        ) : null}
+      </View>
       <AnimatedView className={fieldFrameVariants({ state })} style={[frameStyle, motionStyle]}>
         {children}
       </AnimatedView>
@@ -190,11 +218,21 @@ export function Field({
   value,
   onChangeText,
   error = null,
+  description,
+  labelAccessory,
   multiline = false,
   secureTextEntry = false,
   placeholder,
   large = false,
   autoFocus = false,
+  editable = true,
+  inputMode,
+  keyboardType,
+  returnKeyType,
+  onSubmitEditing,
+  autoCapitalize,
+  autoCorrect,
+  inputRef,
   testID,
 }: FieldProps) {
   const colors = useTheme();
@@ -205,6 +243,8 @@ export function Field({
   return (
     <FieldFrame
       label={label}
+      description={description}
+      labelAccessory={labelAccessory}
       error={error}
       errorId={errorId}
       focused={focused}
@@ -212,6 +252,7 @@ export function Field({
       testID={testID}
     >
       <TextInput
+        ref={inputRef as Ref<TextInput>}
         accessibilityLabel={label}
         value={value}
         onChangeText={onChangeText}
@@ -219,9 +260,14 @@ export function Field({
         placeholderTextColor={colors.foregroundMuted}
         multiline={multiline && !secureTextEntry}
         secureTextEntry={secureTextEntry}
-        autoCapitalize={secureTextEntry ? 'none' : undefined}
+        editable={editable}
+        inputMode={inputMode}
+        keyboardType={keyboardType}
+        returnKeyType={returnKeyType}
+        onSubmitEditing={onSubmitEditing}
+        autoCapitalize={secureTextEntry ? 'none' : autoCapitalize}
         autoComplete={secureTextEntry ? 'off' : undefined}
-        autoCorrect={secureTextEntry ? false : undefined}
+        autoCorrect={secureTextEntry ? false : autoCorrect}
         autoFocus={autoFocus}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
@@ -238,11 +284,14 @@ export function SearchField({
   value,
   onChangeText,
   error = null,
+  description,
+  labelAccessory,
   placeholder,
   large = false,
   clearLabel,
   testID,
   inputRef,
+  onKeyDown,
 }: SearchFieldProps) {
   const colors = useTheme();
   const { controlHeight, smallHeight } = useLayout();
@@ -253,6 +302,8 @@ export function SearchField({
   return (
     <FieldFrame
       label={label}
+      description={description}
+      labelAccessory={labelAccessory}
       error={error}
       errorId={errorId}
       focused={focused}
@@ -270,10 +321,29 @@ export function SearchField({
         placeholder={placeholder}
         placeholderTextColor={colors.foregroundMuted}
         returnKeyType="search"
+        autoCapitalize="none"
+        autoCorrect={false}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         className={inputVariants({ size: large ? 'large' : 'default', multiline: false })}
         style={inputStyle(large, false)}
+        onKeyPress={
+          onKeyDown
+            ? (event) => {
+                const raw = event as unknown as {
+                  readonly key?: string;
+                  readonly nativeEvent?: { readonly key?: string };
+                  readonly preventDefault?: () => void;
+                  readonly stopPropagation?: () => void;
+                };
+                onKeyDown({
+                  key: raw.nativeEvent?.key ?? raw.key ?? '',
+                  preventDefault: () => raw.preventDefault?.(),
+                  stopPropagation: () => raw.stopPropagation?.(),
+                });
+              }
+            : undefined
+        }
         {...errorAccessibility(error, errorId)}
       />
       {value.length > 0 ? (

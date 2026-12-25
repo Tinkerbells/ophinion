@@ -13,6 +13,8 @@
  * packages/app/src/components/ui/stepped-slider.tsx,
  * packages/app/src/components/ui/stepped-slider-math.ts and
  * packages/app/src/agent-controls/labels.ts; context ring delegated to model-context.tsx.
+ * Provider-grouped searchable model rows adapted from
+ * packages/app/src/provider-selection/model-catalog.ts and provider-selection.ts.
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
@@ -41,6 +43,7 @@ import { Text } from '../layout';
 import { AnchoredMenu, type AnchoredMenuOption } from './anchored-menu';
 import { useComposerConfiguration } from './composer-config';
 import { ModelContext } from './model-context';
+import { groupModelOptions } from './model-picker';
 import { formatReasoningLabel } from './reasoning-label';
 import { safeModelReason } from './safe-reason';
 import type { ModelOption, ModelSelection } from './types';
@@ -55,6 +58,8 @@ export interface ModelSelectorProps {
   disabled?: boolean;
   openSignal?: number;
   contextUsedTokens?: number;
+  /** Called when the model picker opens so the app can request one stale catalog refresh. */
+  onOpenPicker?: () => void;
 }
 
 interface ReasoningChoice {
@@ -646,10 +651,13 @@ function useMenuState(input: {
   readonly openSignal: number;
   readonly inactive: boolean;
   readonly rootRef: RefObject<View | null>;
+  readonly onOpenPicker?: () => void;
 }) {
-  const { models, showReasoning, openSignal, inactive, rootRef } = input;
+  const { models, showReasoning, openSignal, inactive, rootRef, onOpenPicker } = input;
   const [openMenu, setOpenMenu] = useState<'model' | 'reasoning' | null>(null);
   const handledOpenSignal = useRef(openSignal);
+  const onOpenPickerRef = useRef(onOpenPicker);
+  onOpenPickerRef.current = onOpenPicker;
 
   useEffect(() => {
     if (inactive || models.length === 0 || (openMenu === 'reasoning' && !showReasoning)) {
@@ -662,6 +670,7 @@ function useMenuState(input: {
     handledOpenSignal.current = openSignal;
     if (inactive) return;
     if (models.length > 0) {
+      onOpenPickerRef.current?.();
       setOpenMenu('model');
       return;
     }
@@ -672,7 +681,13 @@ function useMenuState(input: {
   }, [inactive, models.length, openSignal, rootRef]);
 
   function openMenuFor(menu: 'model' | 'reasoning'): void {
-    if (!inactive) setOpenMenu((current) => (current === menu ? null : menu));
+    if (inactive) return;
+    if (openMenu === menu) {
+      setOpenMenu(null);
+      return;
+    }
+    if (menu === 'model') onOpenPickerRef.current?.();
+    setOpenMenu(menu);
   }
   function closeMenu(menu: 'model' | 'reasoning'): void {
     setOpenMenu((current) => (current === menu ? null : current));
@@ -732,6 +747,7 @@ function resolveToolbarPresentation(input: {
   };
 }
 
+// eslint-disable-next-line sonarjs/cognitive-complexity -- toolbar selection and menu wiring
 function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOption[] }) {
   const {
     models,
@@ -742,6 +758,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
     disabled = false,
     openSignal = 0,
     contextUsedTokens,
+    onOpenPicker,
   } = props;
   const colors = useTheme();
   const layout = useLayout();
@@ -750,18 +767,32 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
   const configure = onConfigure ?? composerConfiguration?.onConfigure;
   const [availableWidth, setAvailableWidth] = useState<number | null>(null);
   const rootRef = useRef<View>(null);
-  const resolved = resolveSelection(models, selection);
+  const missingModel: readonly ModelOption[] =
+    selection.modelId !== undefined && !models.some((model) => model.id === selection.modelId)
+      ? [
+          {
+            id: selection.modelId,
+            label: selection.modelId,
+            status: 'unavailable',
+            unavailableReason: 'The selected model is no longer available in this catalog.',
+          },
+        ]
+      : [];
+  const displayModels: readonly ModelOption[] =
+    missingModel.length === 0 ? models : [...missingModel, ...models];
+  const resolved = resolveSelection(displayModels, selection);
   const inactive = disabled || busy;
   const { closeMenu, openMenu, openMenuFor, setOpenMenu } = useMenuState({
-    models,
+    models: displayModels,
     showReasoning: resolved.showReasoning && !compact,
     openSignal,
     inactive,
     rootRef,
+    ...(onOpenPicker !== undefined ? { onOpenPicker } : {}),
   });
 
   function selectModel(value: string): void {
-    const next = models.find((model) => model.id === value);
+    const next = displayModels.find((model) => model.id === value);
     if (!next || next.status !== 'ready') return;
     const level = next.reasoningLevels?.[0];
     onChange(
@@ -781,7 +812,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
     setAvailableWidth((current) => (current === nextWidth ? current : nextWidth));
   }
 
-  if (models.length === 0) {
+  if (displayModels.length === 0) {
     return (
       <View ref={rootRef} className="w-full min-w-0 flex-row flex-wrap items-center gap-2">
         <View className="min-w-0 max-w-full shrink">
@@ -798,15 +829,21 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
     );
   }
 
-  const modelOptions: readonly AnchoredMenuOption[] = models.map((model) => ({
-    value: model.id,
-    label: model.label,
-    description:
-      model.status === 'unavailable'
-        ? `Unavailable: ${safeReason(model.unavailableReason)}`
-        : undefined,
-    disabled: model.status !== 'ready',
-  }));
+  const modelOptions: readonly AnchoredMenuOption[] = groupModelOptions(displayModels).flatMap(
+    (group) =>
+      group.models.map((model) => ({
+        value: model.id,
+        label: model.label,
+        group: group.providerLabel,
+        searchText: `${model.id} ${group.providerLabel}`,
+        description:
+          model.status === 'unavailable'
+            ? `Unavailable: ${safeReason(model.unavailableReason)}`
+            : undefined,
+        badge: model.stale ? { label: 'Stale', tone: 'warning' as const } : undefined,
+        disabled: model.status !== 'ready',
+      })),
+  );
   const thinkingIcon = <Brain size={metrics.iconSize.sm} color={colors.foreground} />;
   const reasoningChoices: readonly ReasoningChoice[] = resolved.levels.map((level) => ({
     value: level,
@@ -869,6 +906,10 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
             options={modelOptions}
             value={selection.modelId}
             onSelect={selectModel}
+            searchable
+            searchLabel="Search models"
+            searchPlaceholder="Search by model or provider"
+            emptyMessage="No matching models"
           />
           {showReasoningTrigger ? (
             <AnchoredMenu
@@ -902,6 +943,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
       {resolved.unavailableReason ? (
         <View className="min-w-0 flex-row flex-wrap items-center gap-2">
           <StatusBadge label="Unavailable" tone="danger" />
+          {resolved.selectedModel?.stale ? <StatusBadge label="Stale" tone="warning" /> : null}
           <Text variant="caption" muted>
             {resolved.unavailableReason}
           </Text>

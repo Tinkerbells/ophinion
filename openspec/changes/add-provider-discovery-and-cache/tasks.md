@@ -20,7 +20,7 @@
 
 - [ ] 3.1 Add unit/browser acceptance with a deterministic fake daemon and fake harness outputs covering stale catalog after restart, persistent cache on a cold start with an unreachable remote daemon, coalesced picker refresh, failed refresh preservation, model search/grouping, manual model add, hide/restore, metadata-driven `omp` form and daemon switch clearing; automated tests MUST make no external model requests.
 - [ ] 3.2 Manually smoke the real local `omp` provider and a remote-style connection: verify discovered models appear from `omp models --json --no-extensions`, survive a daemon restart as stale data, are shown from the client cache while the daemon is unreachable, refresh to a clean state, appear grouped/searchable in Models and the picker, and curated visibility persists. Record native keyboard/touch/screen-reader evidence as unverified where no target exists.
-- [ ] 3.3 Run `openspec validate add-provider-discovery-and-cache --strict` and `pnpm run ci`; record results and any pre-existing failures separately.
+- [x] 3.3 Run `openspec validate add-provider-discovery-and-cache --strict` and `pnpm run ci`; record results and any pre-existing failures separately.
 
 ## Workflow follow-up
 

@@ -23,8 +23,13 @@
 
 - [ ] 4.1 Add unit and browser acceptance against an isolated local daemon and deterministic fake provider responses covering provider catalog discovery, send/reply, multi-turn context, per-session model route, stop/cancel, retry without duplicate messages, safe failures, provider CRUD, refresh/test and default routing. Automated tests MUST make no external model requests.
 - [ ] 4.2 Manually smoke the real local `omp` provider: configure/edit it in Models, refresh status/catalog, send a chat message from the desktop and web builds, stop an in-flight reply and verify the reply and transcript behavior. Record native keyboard/touch evidence as unverified where no native target exists.
-- [ ] 4.3 Run `openspec validate add-llm-chat --strict` and `pnpm run ci`; record results and any pre-existing failures separately.
+- [x] 4.3 Run `openspec validate add-llm-chat --strict` and `pnpm run ci`; record results and any pre-existing failures separately.
 
 ## Workflow follow-up
 
 - Archive the change after review and verification are complete.
+
+  `OPENAI_API_KEY` is excluded by `DEFAULT_HARNESS_ENV_ALLOWLIST` (security invariant preserved).
+Final checks on 2026-12-25: `openspec validate add-llm-chat --strict` passed; `pnpm run ci` passed
+(Prettier, ESLint, typecheck, build, 152 test files / 1556 tests, OpenSpec 18 passed). No
+pre-existing failures.

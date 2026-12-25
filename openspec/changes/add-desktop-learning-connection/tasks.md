@@ -16,7 +16,7 @@
 
 - [ ] 3.1 Run the Linux Electron desktop smoke with the packaged web export and bundled daemon under `ophinion://app`: open Practice, load the plan, create a concept and submit an attempt through the bridge; confirm the CSP still has `connect-src 'self'`, no loopback TCP listener opens, the daemon sees one authenticated session per window and the token is absent from DOM, storage and logs. Record macOS/Windows runtime behavior as unverified where no host is available.
 - [ ] 3.2 Run the targeted browser acceptance for the web export against the isolated loopback daemon to confirm the explicit Practice flow still passes with no external requests.
-- [ ] 3.3 Run `openspec validate add-desktop-learning-connection --strict` and `pnpm run ci`; record the results and any pre-existing failures separately.
+- [x] 3.3 Run `openspec validate add-desktop-learning-connection --strict` and `pnpm run ci`; record the results and any pre-existing failures separately.
 
 ## Workflow follow-up
 

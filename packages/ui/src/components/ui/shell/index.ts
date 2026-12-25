@@ -3,6 +3,7 @@ export { releaseAttachmentUri } from './composer-attachment-uri';
 export type { ComposerAttachment } from './composer-attachments';
 export * from './composer-input';
 export * from './layout';
+export * from './model-picker';
 export * from './model-selector';
 export * from './reasoning-label';
 export * from './registry';

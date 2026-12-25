@@ -110,6 +110,7 @@ export interface PressHighlightProps {
   disabled?: boolean;
   busy?: boolean;
   accessibilityLabel?: string;
+  accessibilityHint?: string;
   accessibilityRole?: AccessibilityRole;
   accessibilityState?: AccessibilityState;
   accessibilityCurrent?: 'page' | 'step' | 'location' | 'date' | 'time' | 'true' | 'false';
@@ -162,6 +163,7 @@ export function PressHighlight({
   disabled = false,
   busy = false,
   accessibilityLabel,
+  accessibilityHint,
   accessibilityRole,
   accessibilityState,
   accessibilityCurrent,
@@ -218,6 +220,7 @@ export function PressHighlight({
       ref={ref}
       accessibilityRole={accessibilityRole ?? 'button'}
       accessibilityLabel={accessibilityLabel}
+      accessibilityHint={accessibilityHint}
       accessibilityState={{ ...accessibilityState, disabled: inactive, busy: busyState }}
       aria-busy={busyState || undefined}
       aria-disabled={inactive || undefined}

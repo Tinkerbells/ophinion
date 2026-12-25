@@ -43,7 +43,10 @@ const pressRowTextVariants = cva('flex-1 text-label text-foreground', {
 
 export interface PressRowProps {
   label: string;
-  onPress: () => void;
+  /** Omit to render a static row that may contain its own trailing controls. */
+  onPress?: () => void;
+  description?: string;
+  trailing?: ReactNode;
   selected?: boolean;
   wrap?: boolean;
   disabled?: boolean;
@@ -54,6 +57,8 @@ export interface PressRowProps {
 export function PressRow({
   label,
   onPress,
+  description,
+  trailing,
   selected = false,
   wrap = false,
   disabled = false,
@@ -62,12 +67,54 @@ export function PressRow({
 }: PressRowProps) {
   const colors = useTheme();
   const { controlHeight } = useLayout();
+  const content = (
+    <>
+      {icon ? (
+        <View accessible={false} className="items-center justify-center">
+          {icon}
+        </View>
+      ) : null}
+      <View className="min-w-0 flex-1 gap-1">
+        <Text numberOfLines={wrap ? undefined : 1} className={pressRowTextVariants({ selected })}>
+          {label}
+        </Text>
+        {description ? (
+          <Text numberOfLines={wrap ? undefined : 2} className="text-caption text-foregroundMuted">
+            {description}
+          </Text>
+        ) : null}
+      </View>
+      {trailing ? <View className="shrink-0 flex-row items-center gap-2">{trailing}</View> : null}
+      {onPress ? (
+        <View
+          accessible={false}
+          className="items-center justify-center"
+          style={{ width: metrics.iconSize.sm }}
+        >
+          {selected ? <Check size={metrics.iconSize.sm} color={colors.accent} /> : null}
+        </View>
+      ) : null}
+    </>
+  );
+
+  if (onPress === undefined) {
+    return (
+      <View
+        className={pressRowVariants({ selected })}
+        style={{ minHeight: controlHeight }}
+        testID={testID}
+      >
+        {content}
+      </View>
+    );
+  }
 
   return (
     <PressHighlight
       onPress={onPress}
       disabled={disabled}
       accessibilityLabel={label}
+      accessibilityHint={description}
       accessibilityState={{ selected }}
       accessibilityCurrent={selected ? 'true' : undefined}
       testID={testID}
@@ -76,21 +123,7 @@ export function PressRow({
       hoverStyle={selected ? { backgroundColor: colors.accentSoft } : undefined}
       pressScale={0.99}
     >
-      {icon ? (
-        <View accessible={false} className="items-center justify-center">
-          {icon}
-        </View>
-      ) : null}
-      <Text numberOfLines={wrap ? undefined : 1} className={pressRowTextVariants({ selected })}>
-        {label}
-      </Text>
-      <View
-        accessible={false}
-        className="items-center justify-center"
-        style={{ width: metrics.iconSize.sm }}
-      >
-        {selected ? <Check size={metrics.iconSize.sm} color={colors.accent} /> : null}
-      </View>
+      {content}
     </PressHighlight>
   );
 }

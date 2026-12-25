@@ -159,14 +159,20 @@ export function Inline({ gap = 2, children }: InlineProps) {
 export interface SectionProps {
   title: string;
   children: ReactNode;
+  trailing?: ReactNode;
 }
 
-export function Section({ title, children }: SectionProps) {
+export function Section({ title, children, trailing }: SectionProps) {
   return (
     <View className="gap-2">
-      <Text variant="label" muted>
-        {title}
-      </Text>
+      <View className="flex-row flex-wrap items-center justify-between gap-2">
+        <Text variant="label" muted>
+          {title}
+        </Text>
+        {trailing ? (
+          <View className="min-w-0 shrink flex-row items-center gap-2">{trailing}</View>
+        ) : null}
+      </View>
       {children}
     </View>
   );

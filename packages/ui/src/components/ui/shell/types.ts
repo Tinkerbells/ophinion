@@ -24,6 +24,7 @@ export interface ModelOption {
   readonly label: string;
   readonly providerLabel?: string;
   readonly status: ModelStatus;
+  readonly stale?: boolean;
   readonly reasoningLevels?: readonly string[];
   readonly unavailableReason?: string;
   readonly contextWindow?: number;
