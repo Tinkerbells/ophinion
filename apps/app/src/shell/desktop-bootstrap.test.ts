@@ -55,14 +55,21 @@ class FakeDesktopApi implements OphinionDesktopApi {
   connectionResponse: unknown = { endpoint: ENDPOINT, token: TOKEN };
   connectionError: Error | null = null;
   deferConnection = false;
+  deferStatus = false;
+  private readonly pendingStatuses: Array<(value: unknown) => void> = [];
   private readonly pendingConnections: Array<(value: unknown) => void> = [];
+  private sessionCounter = 0;
 
   invoke(command: string, payload?: unknown): Promise<unknown> {
     this.invocations.push({ command, payload });
     if (command === DESKTOP_BRIDGE_COMMANDS.statusGet) {
-      return this.statusResponse instanceof Error
-        ? Promise.reject(this.statusResponse)
-        : Promise.resolve(this.statusResponse);
+      if (this.statusResponse instanceof Error) return Promise.reject(this.statusResponse);
+      if (this.deferStatus) {
+        return new Promise((resolve) => {
+          this.pendingStatuses.push(resolve);
+        });
+      }
+      return Promise.resolve(this.statusResponse);
     }
     if (command === DESKTOP_BRIDGE_COMMANDS.connectionGet) {
       if (this.connectionError !== null) return Promise.reject(this.connectionError);
@@ -74,7 +81,8 @@ class FakeDesktopApi implements OphinionDesktopApi {
       return Promise.resolve(this.connectionResponse);
     }
     if (command === DESKTOP_BRIDGE_COMMANDS.transportOpen) {
-      return Promise.resolve({ sessionId: 'session-1' });
+      this.sessionCounter += 1;
+      return Promise.resolve({ sessionId: `session-${this.sessionCounter}` });
     }
     return Promise.resolve(null);
   }
@@ -96,6 +104,10 @@ class FakeDesktopApi implements OphinionDesktopApi {
 
   resolvePendingConnection(value: unknown): void {
     this.pendingConnections.shift()?.(value);
+  }
+
+  resolvePendingStatus(value: unknown): void {
+    this.pendingStatuses.shift()?.(value);
   }
 }
 
@@ -382,6 +394,12 @@ describe('DesktopBootstrap', () => {
     expect(sanitizeDesktopReason('Bearer abc token=xyz secret: q', [])).toBe(
       'Bearer [redacted] token=[redacted] secret=[redacted]',
     );
+    expect(sanitizeDesktopReason('authorization: Bearer top-secret-credential', [])).toBe(
+      'authorization=[redacted]',
+    );
+    expect(sanitizeDesktopReason('Authorization: Bearer top-secret-credential', [])).not.toContain(
+      'top-secret-credential',
+    );
     expect(sanitizeDesktopReason('token leaked here', ['leaked'])).toBe('token [redacted] here');
   });
 
@@ -427,5 +445,189 @@ describe('DesktopBootstrap', () => {
     expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportOpen)).toEqual([]);
     expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportClose)).toEqual([]);
     expect(api.listeners.size).toBe(0);
+  });
+
+  test('exposes one shared host and connection source while keeping the token private', async () => {
+    const api = new FakeDesktopApi();
+    const bootstrap = new DesktopBootstrap(api);
+    expect(bootstrap.isDesktop).toBe(true);
+    expect(bootstrap.host).toBeNull();
+    const notifications: number[] = [];
+    const removeConnectionListener = bootstrap.addConnectionListener(() => {
+      notifications.push(notifications.length + 1);
+    });
+
+    const firstStart = bootstrap.start();
+    const secondStart = bootstrap.start();
+    expect(secondStart).toBe(firstStart);
+    await firstStart;
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.connectionGet)).toEqual([undefined]);
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportOpen)).toEqual([{ endpoint: ENDPOINT }]);
+    const sharedHost = bootstrap.host;
+    expect(sharedHost).not.toBeNull();
+    expect(notifications.length).toBeGreaterThanOrEqual(2);
+
+    await bootstrap.start();
+    expect(bootstrap.host).toBe(sharedHost);
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.connectionGet)).toEqual([undefined]);
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportOpen)).toEqual([{ endpoint: ENDPOINT }]);
+
+    // The host and the shell status never expose the runtime token.
+    expect('token' in bootstrap).toBe(false);
+    expect(Object.getOwnPropertyNames(bootstrap)).not.toContain('token');
+    expect(Object.getOwnPropertyNames(sharedHost as object)).not.toContain('token');
+    expect(JSON.stringify(bootstrap.status)).not.toContain(TOKEN);
+
+    api.emit({ kind: 'transport', sessionId: 'session-1', event: { type: 'open' } });
+    await flush();
+    const sent = api.payloads(DESKTOP_BRIDGE_COMMANDS.transportSend);
+    const hello = JSON.parse((sent[0] as { data: string }).data) as Record<string, unknown>;
+    const requestId = hello.requestId;
+    if (typeof requestId !== 'string') throw new Error('hello requestId missing');
+    api.emit({
+      kind: 'transport',
+      sessionId: 'session-1',
+      event: {
+        type: 'message',
+        data: JSON.stringify({
+          type: RUNTIME_WELCOME_TYPE,
+          payload: {
+            requestId,
+            protocolVersion: RUNTIME_PROTOCOL_VERSION,
+            serverVersion: '0.1.0',
+            connectionId: 'conn-shared',
+          },
+        }),
+      },
+    });
+    await flush();
+    expect(bootstrap.status.transport).toBe('connected');
+
+    const beforeDispose = notifications.length;
+    removeConnectionListener();
+    api.emit({ kind: 'status', status: { state: 'errored', ownership: 'owned', reason: 'boom' } });
+    expect(notifications).toHaveLength(beforeDispose);
+    expect(bootstrap.status.reason).toBe('boom');
+
+    bootstrap.dispose();
+    expect(bootstrap.host).toBeNull();
+    expect(JSON.stringify(bootstrap.status)).not.toContain(TOKEN);
+  });
+
+  test('disposes idempotently and restarts one fresh host on a StrictMode remount', async () => {
+    const api = new FakeDesktopApi();
+    const bootstrap = new DesktopBootstrap(api);
+    await bootstrap.start();
+    const firstHost = bootstrap.host;
+    expect(firstHost).not.toBeNull();
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportOpen)).toEqual([{ endpoint: ENDPOINT }]);
+
+    bootstrap.dispose();
+    bootstrap.dispose();
+    expect(bootstrap.host).toBeNull();
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportClose)).toEqual([
+      { sessionId: 'session-1' },
+    ]);
+    expect(api.listeners.size).toBe(0);
+
+    // StrictMode cleanup followed by setup reuses the instance and opens exactly one new host.
+    const restarted = bootstrap.start();
+    await restarted;
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportOpen)).toEqual([
+      { endpoint: ENDPOINT },
+      { endpoint: ENDPOINT },
+    ]);
+    // One bridge subscription for shell status and one active transport session per window.
+    expect(api.listeners.size).toBe(2);
+    const secondHost = bootstrap.host;
+    expect(secondHost).not.toBeNull();
+    expect(secondHost).not.toBe(firstHost);
+
+    api.emit({ kind: 'transport', sessionId: 'session-2', event: { type: 'open' } });
+    await flush();
+    const sent = api.payloads(DESKTOP_BRIDGE_COMMANDS.transportSend);
+    expect(sent).toHaveLength(1);
+    const hello = JSON.parse((sent[0] as { data: string }).data) as Record<string, unknown>;
+    const requestId = hello.requestId;
+    if (typeof requestId !== 'string') throw new Error('hello requestId missing');
+    api.emit({
+      kind: 'transport',
+      sessionId: 'session-2',
+      event: {
+        type: 'message',
+        data: JSON.stringify({
+          type: RUNTIME_WELCOME_TYPE,
+          payload: {
+            requestId,
+            protocolVersion: RUNTIME_PROTOCOL_VERSION,
+            serverVersion: '0.1.0',
+            connectionId: 'conn-restarted',
+          },
+        }),
+      },
+    });
+    await flush();
+    expect(bootstrap.status.transport).toBe('connected');
+
+    // Late events from the released session cannot affect the restarted connection.
+    api.emit({ kind: 'transport', sessionId: 'session-1', event: { type: 'close' } });
+    await flush();
+    expect(bootstrap.status.transport).toBe('connected');
+
+    bootstrap.dispose();
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportClose)).toEqual([
+      { sessionId: 'session-1' },
+      { sessionId: 'session-2' },
+    ]);
+    expect(api.listeners.size).toBe(0);
+  });
+
+  test('keeps listeners registered between a StrictMode cleanup and restart', async () => {
+    const api = new FakeDesktopApi();
+    const bootstrap = new DesktopBootstrap(api);
+    await bootstrap.start();
+    bootstrap.dispose();
+
+    // React re-runs child effects before the parent effect that revives the bootstrap.
+    const statuses: DesktopShellStatus[] = [];
+    let connectionNotifications = 0;
+    bootstrap.addStatusListener((status) => statuses.push(status));
+    bootstrap.addConnectionListener(() => {
+      connectionNotifications += 1;
+    });
+
+    await bootstrap.start();
+    expect(connectionNotifications).toBeGreaterThanOrEqual(1);
+    expect(bootstrap.host).not.toBeNull();
+    expect(statuses.some((status) => status.daemon.state === 'running')).toBe(true);
+
+    api.emit({
+      kind: 'status',
+      status: { state: 'errored', ownership: 'owned', reason: 'after restart' },
+    });
+    expect(bootstrap.status.reason).toBe('after restart');
+    expect(statuses.at(-1)?.reason).toBe('after restart');
+    bootstrap.dispose();
+  });
+
+  test('does not let a stale status snapshot overwrite a bridge status event', async () => {
+    const api = new FakeDesktopApi();
+    api.deferStatus = true;
+    const bootstrap = new DesktopBootstrap(api);
+    const started = bootstrap.start();
+    await flush();
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.statusGet)).toEqual([undefined]);
+
+    // The daemon becomes ready while statusGet is still pending.
+    api.emit({ kind: 'status', status: { state: 'running', ownership: 'owned' } });
+    await flush(20);
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportOpen)).toEqual([{ endpoint: ENDPOINT }]);
+
+    api.resolvePendingStatus({ state: 'starting', ownership: 'none' });
+    await started;
+    expect(bootstrap.status.daemon.state).toBe('running');
+    expect(bootstrap.status.transport).toBe('connecting');
+    expect(api.payloads(DESKTOP_BRIDGE_COMMANDS.transportOpen)).toEqual([{ endpoint: ENDPOINT }]);
+    bootstrap.dispose();
   });
 });

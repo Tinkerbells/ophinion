@@ -1,0 +1,658 @@
+// New file (not derived from Paseo): tests for the daemon chat workspace source.
+
+import { describe, expect, test, vi } from 'vitest';
+import type {
+  LlmErrorEnvelope,
+  TaskRecord,
+  TaskStatus,
+  TaskSubmitRequest,
+  TaskSubmitResponse,
+} from '@ophinion/protocol/llm';
+import { LLM_MESSAGES_MAX_COUNT, LLM_MESSAGE_MAX_LENGTH } from '@ophinion/protocol/llm';
+import {
+  LLM_ROUTE_ID_MAX_LENGTH,
+  LlmSettingsError,
+  SyncRpcError,
+  encodeLlmRouteId,
+  type LlmTaskSubmitClient,
+} from '@ophinion/client/llm';
+import type { ShellMessage } from '@ophinion/ui';
+import {
+  WORKSPACE_BUDGET_REASON,
+  WORKSPACE_BUSY_REASON,
+  WORKSPACE_GRANT_REASON,
+  WORKSPACE_PROVIDER_REASON,
+  WORKSPACE_ROUTE_REASON,
+  WORKSPACE_TIMEOUT_REASON,
+  WorkspaceSendError,
+} from '../shell/workspace-source';
+import {
+  CHAT_SESSION_NOT_STORED_REASON,
+  CHAT_TASK_MAX_WALL_MS,
+  CHAT_TASK_PURPOSE,
+  DaemonChatWorkspaceSource,
+  chatIdempotencyKey,
+  type ChatTaskRuntime,
+} from './chat-source';
+
+const ROUTE_A = encodeLlmRouteId('provider-a', 'model-a');
+const ROUTE_SLASH = encodeLlmRouteId('provider-a', 'org/model:latest');
+const ROUTE_B = encodeLlmRouteId('provider-b', 'model-b');
+
+const FAST_POLL = { initialMs: 1, maxMs: 2, factor: 1 };
+
+function taskRecord(
+  request: TaskSubmitRequest,
+  id: string,
+  status: TaskStatus,
+  overrides: Partial<TaskRecord> = {},
+): TaskRecord {
+  const result =
+    status === 'succeeded'
+      ? {
+          text: 'Assistant reply',
+          usage: {
+            inputTokens: null,
+            outputTokens: null,
+            totalTokens: null,
+            costUsd: null,
+            costKnown: false,
+          },
+        }
+      : null;
+  const error: LlmErrorEnvelope | null =
+    status === 'failed'
+      ? { code: 'llm_auth_failed', message: 'provider failed', retryable: false }
+      : null;
+  return {
+    id,
+    callerId: 'local',
+    idempotencyKey: request.idempotencyKey,
+    payloadHash: 'hash',
+    purpose: request.purpose,
+    request: {
+      messages: request.messages,
+      ...(request.route !== undefined ? { route: request.route } : {}),
+      budget: request.budget,
+      deadlineAt: request.deadlineAt,
+    },
+    routeSnapshot: {
+      configId: request.route?.configId ?? 'provider-a',
+      providerType: 'omp',
+      model: request.route?.model ?? 'model-a',
+      toolPolicy: { preapproved: [], unmatched: 'deny' },
+      fallbacks: [],
+    },
+    budget: request.budget,
+    deadlineAt: request.deadlineAt,
+    status,
+    attempts: 0,
+    createdAt: '2026-12-25T00:00:00.000Z',
+    result,
+    error,
+    usage: null,
+    toolCalls: { total: 0, events: [] },
+    permissionSummary: { requested: 0, allowed: 0, denied: 0, timedOut: 0 },
+    workspaceId: null,
+    schemaVersion: 1,
+    ...overrides,
+  };
+}
+
+interface SubmitScript {
+  readonly response?: Promise<TaskSubmitResponse>;
+  readonly error?: unknown;
+}
+
+interface TaskScript {
+  readonly response?: Promise<{ task: TaskRecord }>;
+  readonly error?: unknown;
+}
+
+class FakeTaskClient implements LlmTaskSubmitClient {
+  readonly submissions: TaskSubmitRequest[] = [];
+  readonly cancelled: string[] = [];
+  readonly queried: string[] = [];
+  submitScript: ((request: TaskSubmitRequest) => SubmitScript) | null = null;
+  taskScript: ((taskId: string, request: TaskSubmitRequest | undefined) => TaskScript) | null =
+    null;
+  private counter = 0;
+
+  submitTask(request: TaskSubmitRequest): Promise<TaskSubmitResponse> {
+    this.submissions.push(request);
+    const script = this.submitScript?.(request);
+    if (script?.error !== undefined) return Promise.reject(script.error);
+    if (script?.response !== undefined) return script.response;
+    this.counter += 1;
+    return Promise.resolve({
+      taskId: `task-${this.counter}`,
+      status: 'running',
+      deduplicated: false,
+    });
+  }
+
+  getTask(taskId: string): Promise<{ task: TaskRecord }> {
+    this.queried.push(taskId);
+    const request = this.submissions.find((entry) => entry.idempotencyKey.length > 0);
+    const script = this.taskScript?.(taskId, request);
+    if (script?.error !== undefined) return Promise.reject(script.error);
+    if (script?.response !== undefined) return script.response;
+    return Promise.resolve({
+      task: taskRecord(request ?? emptyRequest(), taskId, 'succeeded'),
+    });
+  }
+
+  cancelTask(taskId: string): Promise<{ taskId: string; status: TaskStatus; cancelled: boolean }> {
+    this.cancelled.push(taskId);
+    return Promise.resolve({ taskId, status: 'cancelled', cancelled: true });
+  }
+}
+
+function emptyRequest(): TaskSubmitRequest {
+  return {
+    purpose: 'chat',
+    messages: [{ role: 'user', content: 'hello' }],
+    route: { configId: 'provider-a', model: 'model-a' },
+    idempotencyKey: 'key',
+    budget: { maxWallMs: 1000 },
+    deadlineAt: new Date(Date.now() + 1000).toISOString(),
+  };
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (e: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const flush = async (turns = 8): Promise<void> => {
+  for (let index = 0; index < turns; index += 1) await Promise.resolve();
+};
+
+class FakeRuntime implements ChatTaskRuntime {
+  client: LlmTaskSubmitClient | null;
+  readonly unauthorizedCalls = vi.fn();
+
+  constructor(client: LlmTaskSubmitClient | null) {
+    this.client = client;
+  }
+
+  get taskClient(): LlmTaskSubmitClient | null {
+    return this.client;
+  }
+
+  reportChatUnauthorized(): void {
+    this.unauthorizedCalls();
+  }
+}
+
+function makeSource(
+  client: FakeTaskClient | null,
+  options: { maxWallMs?: number } = {},
+): {
+  readonly source: DaemonChatWorkspaceSource;
+  readonly runtime: FakeRuntime;
+} {
+  const runtime = new FakeRuntime(client);
+  const source = new DaemonChatWorkspaceSource(runtime, {
+    pollBackoff: FAST_POLL,
+    ...(options.maxWallMs !== undefined ? { maxWallMs: options.maxWallMs } : {}),
+  });
+  return { source, runtime };
+}
+
+const history: readonly ShellMessage[] = [
+  { id: 'm1', role: 'learner', text: 'First question' },
+  { id: 'm2', role: 'assistant', text: 'First answer' },
+  { id: 'm3', role: 'system', text: 'Use short answers' },
+];
+
+describe('DaemonChatWorkspaceSource', () => {
+  test('submits a bounded first turn with the decoded explicit route and returns the reply', async () => {
+    const client = new FakeTaskClient();
+    const { source } = makeSource(client);
+    const before = Date.now();
+    const outcome = await source.sendMessage(
+      'session-1',
+      'Hello there',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+    );
+
+    expect(outcome).toEqual({ text: 'Assistant reply' });
+    expect(client.submissions).toHaveLength(1);
+    const request = client.submissions[0];
+    expect(request).toMatchObject({
+      purpose: CHAT_TASK_PURPOSE,
+      messages: [{ role: 'user', content: 'Hello there' }],
+      route: { configId: 'provider-a', model: 'model-a' },
+      budget: { maxWallMs: CHAT_TASK_MAX_WALL_MS },
+    });
+    expect(request?.idempotencyKey.length).toBeGreaterThan(0);
+    expect(request?.idempotencyKey.length).toBeLessThanOrEqual(128);
+    const deadline = Date.parse(request?.deadlineAt ?? '');
+    expect(deadline).toBeGreaterThanOrEqual(before + CHAT_TASK_MAX_WALL_MS - 50);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + CHAT_TASK_MAX_WALL_MS + 50);
+    expect(client.queried).toEqual(['task-1']);
+  });
+
+  test('decodes model ids containing slashes', async () => {
+    const client = new FakeTaskClient();
+    const { source } = makeSource(client);
+    await source.sendMessage(
+      'session-1',
+      'Hello',
+      { modelId: ROUTE_SLASH },
+      new AbortController().signal,
+    );
+    expect(client.submissions[0]?.route).toEqual({
+      configId: 'provider-a',
+      model: 'org/model:latest',
+    });
+    expect(ROUTE_SLASH.length).toBeLessThanOrEqual(LLM_ROUTE_ID_MAX_LENGTH);
+  });
+
+  test('maps prior history, clips message bounds and preserves order before the new message', async () => {
+    const client = new FakeTaskClient();
+    const { source } = makeSource(client);
+    await source.sendMessage(
+      'session-1',
+      'Follow-up',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+      undefined,
+      history,
+    );
+    expect(client.submissions[0]?.messages).toEqual([
+      { role: 'user', content: 'First question' },
+      { role: 'assistant', content: 'First answer' },
+      { role: 'system', content: 'Use short answers' },
+      { role: 'user', content: 'Follow-up' },
+    ]);
+
+    const many: ShellMessage[] = Array.from(
+      { length: LLM_MESSAGES_MAX_COUNT + 20 },
+      (_, index) => ({
+        id: `m-${index}`,
+        role: index % 2 === 0 ? 'learner' : 'assistant',
+        text: `message ${index} ${'x'.repeat(LLM_MESSAGE_MAX_LENGTH + 20)}`,
+      }),
+    );
+    await source.sendMessage(
+      'session-1',
+      'Newest',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+      undefined,
+      many,
+    );
+    const bounded = client.submissions[1]?.messages ?? [];
+    expect(bounded).toHaveLength(LLM_MESSAGES_MAX_COUNT);
+    expect(bounded.at(-1)).toEqual({ role: 'user', content: 'Newest' });
+    expect(bounded[0]?.content.length).toBeLessThanOrEqual(LLM_MESSAGE_MAX_LENGTH);
+  });
+
+  test('uses per-session model routes and conversation-scoped idempotency keys', async () => {
+    const client = new FakeTaskClient();
+    const { source } = makeSource(client);
+    await source.sendMessage(
+      'session-a',
+      'Same text',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+    );
+    await source.sendMessage(
+      'session-b',
+      'Same text',
+      { modelId: ROUTE_B },
+      new AbortController().signal,
+    );
+    await source.sendMessage(
+      'session-a',
+      'Same text',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+    );
+    await source.sendMessage(
+      'session-a',
+      'Same text',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+      undefined,
+      history,
+    );
+
+    expect(client.submissions[0]?.route).toEqual({ configId: 'provider-a', model: 'model-a' });
+    expect(client.submissions[1]?.route).toEqual({ configId: 'provider-b', model: 'model-b' });
+    expect(client.submissions[0]?.idempotencyKey).toBe(client.submissions[2]?.idempotencyKey);
+    expect(client.submissions[0]?.idempotencyKey).not.toBe(client.submissions[1]?.idempotencyKey);
+    expect(client.submissions[0]?.idempotencyKey).not.toBe(client.submissions[3]?.idempotencyKey);
+    expect(
+      chatIdempotencyKey('session-a', { configId: 'provider-a', model: 'model-a' }, [
+        { role: 'user', content: 'Same text' },
+      ]),
+    ).toBe(client.submissions[0]?.idempotencyKey);
+  });
+
+  test('allows one active turn per session and rejects duplicate concurrent submit', async () => {
+    const client = new FakeTaskClient();
+    const firstSubmit = deferred<TaskSubmitResponse>();
+    let first = true;
+    client.submitScript = () => {
+      if (first) {
+        first = false;
+        return { response: firstSubmit.promise };
+      }
+      return {};
+    };
+    const { source } = makeSource(client);
+    const controller = new AbortController();
+    const running = source.sendMessage(
+      'session-1',
+      'First',
+      { modelId: ROUTE_A },
+      controller.signal,
+    );
+    await expect(
+      source.sendMessage('session-1', 'Duplicate', { modelId: ROUTE_A }, controller.signal),
+    ).rejects.toMatchObject({ kind: 'busy', message: WORKSPACE_BUSY_REASON });
+    expect(client.submissions).toHaveLength(1);
+
+    const other = source.sendMessage(
+      'session-2',
+      'Other session',
+      { modelId: ROUTE_B },
+      new AbortController().signal,
+    );
+    expect(client.submissions).toHaveLength(2);
+    firstSubmit.resolve({ taskId: 'task-1', status: 'running', deduplicated: false });
+    await Promise.all([running, other]);
+    expect(client.submissions).toHaveLength(2);
+  });
+
+  test('aborting cancels the daemon task and a late submit result is ignored', async () => {
+    const client = new FakeTaskClient();
+    const submit = deferred<TaskSubmitResponse>();
+    client.submitScript = () => ({ response: submit.promise });
+    const { source } = makeSource(client);
+    const controller = new AbortController();
+    const pending = source.sendMessage(
+      'session-1',
+      'Stop me',
+      { modelId: ROUTE_A },
+      controller.signal,
+    );
+    await flush();
+    controller.abort();
+    submit.resolve({ taskId: 'task-late', status: 'running', deduplicated: false });
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    await flush();
+    expect(client.cancelled).toContain('task-late');
+  });
+
+  test('retires cancelled and failed idempotency keys so a user retry starts a fresh task', async () => {
+    const client = new FakeTaskClient();
+    const firstSubmit = deferred<TaskSubmitResponse>();
+    let calls = 0;
+    client.submitScript = () => {
+      calls += 1;
+      if (calls === 1) return { response: firstSubmit.promise };
+      if (calls === 2) {
+        return {
+          error: new LlmSettingsError({
+            code: 'llm_auth_failed',
+            message: 'Provider failed',
+            retryable: false,
+          }),
+        };
+      }
+      return {};
+    };
+    const { source } = makeSource(client);
+    const base = chatIdempotencyKey('session-1', { configId: 'provider-a', model: 'model-a' }, [
+      { role: 'user', content: 'Hello' },
+    ]);
+
+    const controller = new AbortController();
+    const first = source.sendMessage('session-1', 'Hello', { modelId: ROUTE_A }, controller.signal);
+    await flush();
+    controller.abort();
+    firstSubmit.resolve({ taskId: 'task-late', status: 'running', deduplicated: false });
+    await expect(first).rejects.toMatchObject({ kind: 'cancelled' });
+    await flush();
+    expect(client.submissions[0]?.idempotencyKey).toBe(base);
+
+    await expect(
+      source.sendMessage('session-1', 'Hello', { modelId: ROUTE_A }, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: 'provider' });
+    expect(client.submissions[1]?.idempotencyKey).toBe(`${base}-c1`);
+
+    await source.sendMessage(
+      'session-1',
+      'Hello',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+    );
+    expect(client.submissions[2]?.idempotencyKey).toBe(`${base}-c2`);
+    expect(client.submissions[2]?.idempotencyKey.length).toBeLessThanOrEqual(128);
+  });
+
+  test('reuses key and deadline for uncertain retries and renews them after expiry', async () => {
+    let clock = 1_000_000;
+    const client = new FakeTaskClient();
+    let calls = 0;
+    client.submitScript = () => {
+      calls += 1;
+      if (calls <= 2) {
+        return {
+          error: new SyncRpcError({
+            code: 'unavailable',
+            message: 'offline',
+            retryable: true,
+          }),
+        };
+      }
+      return {};
+    };
+    const source = new DaemonChatWorkspaceSource(new FakeRuntime(client), {
+      pollBackoff: FAST_POLL,
+      now: () => clock,
+      maxWallMs: 1000,
+    });
+
+    await expect(
+      source.sendMessage('session-1', 'Hello', { modelId: ROUTE_A }, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: 'provider' });
+    const first = client.submissions[0];
+    expect(first?.idempotencyKey).toBe(
+      chatIdempotencyKey('session-1', { configId: 'provider-a', model: 'model-a' }, [
+        { role: 'user', content: 'Hello' },
+      ]),
+    );
+
+    clock += 400;
+    await expect(
+      source.sendMessage('session-1', 'Hello', { modelId: ROUTE_A }, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: 'provider' });
+    const second = client.submissions[1];
+    expect(second?.idempotencyKey).toBe(first?.idempotencyKey);
+    expect(second?.deadlineAt).toBe(first?.deadlineAt);
+
+    clock += 1000;
+    await source.sendMessage(
+      'session-1',
+      'Hello',
+      { modelId: ROUTE_A },
+      new AbortController().signal,
+    );
+    const third = client.submissions[2];
+    expect(third?.idempotencyKey).toBe(`${first?.idempotencyKey ?? ''}-c1`);
+    expect(Date.parse(third?.deadlineAt ?? '')).toBe(clock + 1000);
+  });
+
+  test('cancels a running task while polling and ignores its late terminal result', async () => {
+    const client = new FakeTaskClient();
+    const poll = deferred<{ task: TaskRecord }>();
+    client.taskScript = () => ({ response: poll.promise });
+    const { source } = makeSource(client);
+    const controller = new AbortController();
+    const pending = source.sendMessage(
+      'session-1',
+      'Poll me',
+      { modelId: ROUTE_A },
+      controller.signal,
+    );
+    await flush();
+    controller.abort();
+    poll.resolve({
+      task: taskRecord(emptyRequest(), 'task-1', 'succeeded'),
+    });
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    await flush();
+    expect(client.cancelled).toContain('task-1');
+  });
+
+  test('maps access, route, timeout, budget and provider failures to safe bounded reasons', async () => {
+    const unauthorizedClient = new FakeTaskClient();
+    unauthorizedClient.submitScript = () => ({
+      error: new LlmSettingsError({
+        code: 'unauthorized',
+        message: 'Caller is not granted llm.generate secret=/home/secret',
+        retryable: false,
+      }),
+    });
+    const { source: unauthorizedSource, runtime } = makeSource(unauthorizedClient);
+    await expect(
+      unauthorizedSource.sendMessage(
+        'session-1',
+        'Hi',
+        { modelId: ROUTE_A },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({
+      kind: 'grant',
+      message: WORKSPACE_GRANT_REASON,
+    });
+    expect(runtime.unauthorizedCalls).toHaveBeenCalledTimes(1);
+
+    const routeClient = new FakeTaskClient();
+    routeClient.submitScript = () => ({
+      error: new LlmSettingsError({
+        code: 'provider_not_configured',
+        message: 'Provider configuration missing',
+        retryable: false,
+      }),
+    });
+    const { source: routeSource } = makeSource(routeClient);
+    await expect(
+      routeSource.sendMessage(
+        'session-1',
+        'Hi',
+        { modelId: ROUTE_A },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ kind: 'route', message: WORKSPACE_ROUTE_REASON });
+
+    const providerClient = new FakeTaskClient();
+    providerClient.submitScript = () => ({
+      error: new LlmSettingsError({
+        code: 'llm_auth_failed',
+        message: 'raw provider body token=abc /home/secret',
+        retryable: false,
+      }),
+    });
+    const { source: providerSource } = makeSource(providerClient);
+    const providerError = await providerSource
+      .sendMessage('session-1', 'Hi', { modelId: ROUTE_A }, new AbortController().signal)
+      .catch((error: unknown) => error);
+    expect(providerError).toBeInstanceOf(WorkspaceSendError);
+    expect(providerError).toMatchObject({ kind: 'provider', message: WORKSPACE_PROVIDER_REASON });
+    expect((providerError as Error).message).not.toContain('token');
+    expect((providerError as Error).message).not.toContain('/home');
+
+    const budgetClient = new FakeTaskClient();
+    budgetClient.submitScript = () => ({
+      error: new LlmSettingsError({
+        code: 'llm_budget_exhausted',
+        message: 'Budget exhausted',
+        retryable: false,
+      }),
+    });
+    const { source: budgetSource } = makeSource(budgetClient);
+    await expect(
+      budgetSource.sendMessage(
+        'session-1',
+        'Hi',
+        { modelId: ROUTE_A },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ kind: 'budget', message: WORKSPACE_BUDGET_REASON });
+
+    const transportClient = new FakeTaskClient();
+    transportClient.submitScript = () => ({
+      error: new SyncRpcError({
+        code: 'unavailable',
+        message: 'Not connected token=abc',
+        retryable: true,
+      }),
+    });
+    const { source: transportSource } = makeSource(transportClient);
+    await expect(
+      transportSource.sendMessage(
+        'session-1',
+        'Hi',
+        { modelId: ROUTE_A },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ kind: 'provider', message: WORKSPACE_PROVIDER_REASON });
+  });
+
+  test('reports a bounded timeout when the task deadline passes', async () => {
+    const client = new FakeTaskClient();
+    client.taskScript = () => ({
+      response: new Promise(() => {
+        // The task never reaches a terminal state; the local deadline must end the wait.
+      }),
+    });
+    const { source } = makeSource(client, { maxWallMs: 25 });
+    await expect(
+      source.sendMessage('session-1', 'Slow', { modelId: ROUTE_A }, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: 'timeout', message: WORKSPACE_TIMEOUT_REASON });
+  });
+
+  test('rejects missing connection, missing model and malformed route ids safely', async () => {
+    const { source: offline } = makeSource(null);
+    await expect(
+      offline.sendMessage('session-1', 'Hi', { modelId: ROUTE_A }, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: 'provider', message: WORKSPACE_PROVIDER_REASON });
+
+    const client = new FakeTaskClient();
+    const { source } = makeSource(client);
+    await expect(
+      source.sendMessage('session-1', 'Hi', {}, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: 'route', message: WORKSPACE_ROUTE_REASON });
+    await expect(
+      source.sendMessage(
+        'session-1',
+        'Hi',
+        { modelId: 'not-a-route' },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ kind: 'route', message: WORKSPACE_ROUTE_REASON });
+    expect(client.submissions).toEqual([]);
+  });
+
+  test('does not store chat sessions on the source', async () => {
+    const { source } = makeSource(new FakeTaskClient());
+    expect(await source.listSessions()).toEqual([]);
+    await expect(source.loadSession()).rejects.toThrow(CHAT_SESSION_NOT_STORED_REASON);
+  });
+});

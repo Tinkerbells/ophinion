@@ -783,6 +783,58 @@ export const Unconfigured: Story = {
   ),
 };
 
+const MULTI_PROVIDER_MODELS: readonly ModelOption[] = [
+  {
+    id: 'omp/model-a',
+    label: 'Model A',
+    providerLabel: 'Local OMP',
+    status: 'ready',
+    reasoningLevels: ['low', 'high'],
+  },
+  {
+    id: 'omp/model-b',
+    label: 'Model B',
+    providerLabel: 'Local OMP',
+    status: 'ready',
+  },
+  {
+    id: 'api/remote-model',
+    label: 'Remote model',
+    providerLabel: 'Remote API',
+    status: 'ready',
+  },
+  {
+    id: 'api/offline-model',
+    label: 'Offline model',
+    providerLabel: 'Remote API',
+    status: 'unavailable',
+    unavailableReason: 'unreachable',
+    stale: true,
+  },
+];
+
+export const ProviderPicker: Story = {
+  render: () => (
+    <ShellDemo
+      initialSidebarOpen={false}
+      initialContextRequested={false}
+      initialModels={MULTI_PROVIDER_MODELS}
+      initialSelection={{ modelId: 'omp/model-a' }}
+    />
+  ),
+};
+
+export const UnavailableSelection: Story = {
+  render: () => (
+    <ShellDemo
+      initialSidebarOpen={false}
+      initialContextRequested={false}
+      initialModels={[READY_MODEL, SECOND_MODEL]}
+      initialSelection={{ modelId: 'missing-model' }}
+    />
+  ),
+};
+
 export const UnavailableModel: Story = {
   render: () => (
     <ShellDemo

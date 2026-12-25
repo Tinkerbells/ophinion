@@ -11,6 +11,7 @@ import {
   type OphinionDesktopApi,
   type WebSocketSyncHostStatus,
 } from '@ophinion/client/transport';
+import type { SharedHostSource } from '../learning/connection-source';
 
 export const DESKTOP_UNAVAILABLE_REASON = 'The desktop bridge is not available.';
 export const DESKTOP_DAEMON_UNAVAILABLE_REASON = 'The local daemon could not be connected.';
@@ -41,6 +42,13 @@ export const DESKTOP_UNAVAILABLE_STATUS: DesktopShellStatus = Object.freeze({
   reason: DESKTOP_UNAVAILABLE_REASON,
 });
 
+const DESKTOP_STARTING_STATUS: DesktopShellStatus = Object.freeze({
+  bridgeAvailable: true,
+  daemon: Object.freeze({ state: 'starting', ownership: 'none' }),
+  transport: 'connecting',
+  reason: null,
+});
+
 export type DesktopStatusListener = (status: DesktopShellStatus) => void;
 
 /** Reads the preload namespace, returning `null` outside the desktop wrapper. */
@@ -63,7 +71,10 @@ export function sanitizeDesktopReason(
     if (secret.length > 0) text = text.split(secret).join('[redacted]');
   }
   text = text
-    .replace(/\b(token|secret|password|authorization)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(
+      /\b(token|api[_-]?key|credential|secret|passwd|password|authorization)\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?\S+/gi,
+      '$1=[redacted]',
+    )
     .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]');
   return text.length > MAX_REASON_LENGTH ? `${text.slice(0, MAX_REASON_LENGTH - 3)}...` : text;
 }
@@ -94,39 +105,68 @@ function deriveReason(
  * and transport status, and releases everything on disposal. With no bridge it stays on the
  * unavailable status and opens nothing.
  */
-export class DesktopBootstrap {
+export class DesktopBootstrap implements SharedHostSource {
   private readonly api: OphinionDesktopApi | null;
   private readonly listeners = new Set<DesktopStatusListener>();
-  private host: WebSocketSyncHost | null = null;
-  private connection: DesktopBridgeConnection | null = null;
+  private readonly connectionListeners = new Set<() => void>();
+  private sharedHost: WebSocketSyncHost | null = null;
+  #connection: DesktopBridgeConnection | null = null;
   private unsubscribeStatus: (() => void) | null = null;
-  private token: string | null = null;
+  #token: string | null = null;
   private startPromise: Promise<void> | null = null;
   private currentStatus: DesktopShellStatus = DESKTOP_UNAVAILABLE_STATUS;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryDelayMs = INITIAL_CONNECTION_RETRY_MS;
   private connecting = false;
   private disposed = false;
+  private generation = 0;
+  private statusVersion = 0;
 
   constructor(api: OphinionDesktopApi | null = readDesktopBridge()) {
     this.api = api;
+  }
+
+  get isDesktop(): boolean {
+    return this.api !== null;
+  }
+
+  get host(): WebSocketSyncHost | null {
+    return this.sharedHost;
   }
 
   get status(): DesktopShellStatus {
     return this.currentStatus;
   }
 
+  /**
+   * Registers a status listener even while disposed: React StrictMode re-runs child effects before
+   * the parent effect that revives the bootstrap, and disposal already clears old listeners.
+   */
   addStatusListener(listener: DesktopStatusListener): () => void {
-    if (this.disposed) return () => {};
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
-  /** Starts once; repeated calls share the same boot promise. */
+  /** Registers a connection listener even while disposed, mirroring `addStatusListener`. */
+  addConnectionListener(listener: () => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  /** Starts once per lifecycle; a call after disposal restarts one fresh bridge connection. */
   start(): Promise<void> {
-    if (this.disposed) return Promise.resolve();
+    if (this.disposed) {
+      this.disposed = false;
+      this.startPromise = null;
+      this.connecting = false;
+      this.retryDelayMs = INITIAL_CONNECTION_RETRY_MS;
+      this.generation += 1;
+      this.currentStatus = DESKTOP_UNAVAILABLE_STATUS;
+    }
     if (this.startPromise === null) this.startPromise = this.boot();
     return this.startPromise;
   }
@@ -134,10 +174,13 @@ export class DesktopBootstrap {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.generation += 1;
+    this.connecting = false;
+    this.startPromise = null;
     this.clearRetryTimer();
     this.releaseStatusListener();
-    const host = this.host;
-    this.host = null;
+    const host = this.sharedHost;
+    this.sharedHost = null;
     if (host !== null) {
       try {
         host.dispose();
@@ -145,8 +188,8 @@ export class DesktopBootstrap {
         // Disposal is one-way; a failed close must not keep the bootstrap alive.
       }
     }
-    const connection = this.connection;
-    this.connection = null;
+    const connection = this.#connection;
+    this.#connection = null;
     if (connection !== null) {
       try {
         connection.dispose();
@@ -154,46 +197,56 @@ export class DesktopBootstrap {
         // Best-effort session teardown; window teardown also releases bridge sessions.
       }
     }
-    this.token = null;
+    this.#token = null;
     this.listeners.clear();
+    this.connectionListeners.clear();
     this.currentStatus = DESKTOP_UNAVAILABLE_STATUS;
   }
 
   private async boot(): Promise<void> {
+    const generation = this.generation;
     const api = this.api;
     if (api === null) {
       this.setStatus(DESKTOP_UNAVAILABLE_STATUS);
       return;
     }
-    this.setStatus({
-      bridgeAvailable: true,
-      daemon: { state: 'starting', ownership: 'none' },
-      transport: 'connecting',
-      reason: null,
-    });
+    this.setStatus(DESKTOP_STARTING_STATUS);
+    const statusVersion = this.statusVersion;
     try {
       this.unsubscribeStatus = api.subscribe((event) => this.handleBridgeEvent(event));
     } catch {
       this.failBridge();
       return;
     }
-    if (this.disposed) {
+    if (!this.isCurrent(generation)) {
       this.releaseStatusListener();
       return;
     }
 
     try {
       const initialStatus = await api.invoke(DESKTOP_BRIDGE_COMMANDS.statusGet);
-      if (!this.disposed && isDesktopStatus(initialStatus)) this.applyDaemonStatus(initialStatus);
+      // A bridge status event received while statusGet was in flight is newer than the snapshot.
+      if (
+        this.isCurrent(generation) &&
+        this.statusVersion === statusVersion &&
+        isDesktopStatus(initialStatus)
+      ) {
+        this.applyDaemonStatus(initialStatus);
+      }
     } catch {
       // The daemon may still be starting; connection setup and status events report failures.
     }
-    if (this.disposed) return;
+    if (!this.isCurrent(generation)) return;
     await this.connectBridge(api);
   }
 
+  private isCurrent(generation: number): boolean {
+    return !this.disposed && generation === this.generation;
+  }
+
   private async connectBridge(api: OphinionDesktopApi): Promise<void> {
-    if (this.disposed || this.connecting || this.connection !== null) return;
+    if (this.disposed || this.connecting || this.#connection !== null) return;
+    const generation = this.generation;
     this.clearRetryTimer();
     this.connecting = true;
     try {
@@ -201,47 +254,52 @@ export class DesktopBootstrap {
       try {
         connection = await createDesktopBridgeConnection(api);
       } catch {
-        if (!this.disposed) this.failConnection();
+        if (this.isCurrent(generation)) this.failConnection();
         return;
       }
-      if (this.disposed) {
+      if (!this.isCurrent(generation)) {
         connection.dispose();
         return;
       }
-      this.connection = connection;
-      this.token = connection.token;
+      this.#connection = connection;
+      this.#token = connection.token;
+      let host: WebSocketSyncHost | null = null;
       try {
-        const host = new WebSocketSyncHost({
+        host = new WebSocketSyncHost({
           desktopBridge: connection.channel,
           token: connection.token,
           clientId: 'ophinion-app',
           onStatusChange: (status) => {
-            if (!this.disposed) this.updateTransport(status);
+            if (host === null || this.sharedHost !== host || !this.isCurrent(generation)) return;
+            this.updateTransport(status);
           },
           onError: () => {
             // The host maps failures to transport status; never surface raw errors in shell copy.
           },
         });
-        this.host = host;
+        this.sharedHost = host;
         this.retryDelayMs = INITIAL_CONNECTION_RETRY_MS;
-        if (
+        const daemon =
           this.currentStatus.daemon.state === 'errored' &&
           this.currentStatus.daemon.reason === DESKTOP_DAEMON_UNAVAILABLE_REASON
-        ) {
-          this.applyDaemonStatus({
-            state: 'starting',
-            ownership: this.currentStatus.daemon.ownership,
-          });
-        }
-        this.updateTransport(host.status);
+            ? { state: 'starting' as const, ownership: this.currentStatus.daemon.ownership }
+            : this.currentStatus.daemon;
+        this.setStatus({
+          bridgeAvailable: true,
+          daemon,
+          transport: host.status,
+          reason: deriveReason(daemon, host.status),
+        });
+        this.notifyConnectionListeners();
       } catch {
-        this.connection = null;
-        this.token = null;
+        this.sharedHost = null;
+        this.#connection = null;
+        this.#token = null;
         connection.dispose();
-        if (!this.disposed) this.failConnection();
+        if (this.isCurrent(generation)) this.failConnection();
       }
     } finally {
-      this.connecting = false;
+      if (generation === this.generation) this.connecting = false;
     }
   }
 
@@ -251,15 +309,16 @@ export class DesktopBootstrap {
     if (!('status' in event)) return;
     const status = event.status;
     if (!isDesktopStatus(status)) return;
+    this.statusVersion += 1;
     this.applyDaemonStatus(status);
-    if (status.state === 'running' && this.connection === null) {
+    if (status.state === 'running' && this.#connection === null) {
       const api = this.api;
       if (api !== null) void this.connectBridge(api);
     }
   }
 
   private applyDaemonStatus(status: DesktopStatus): void {
-    const secrets = this.token === null ? [] : [this.token];
+    const secrets = this.#token === null ? [] : [this.#token];
     let reason = status.reason === undefined ? null : sanitizeDesktopReason(status.reason, secrets);
     if (reason === null && typeof status.reason === 'string' && status.reason.trim().length > 0) {
       if (status.state === 'errored') reason = DESKTOP_DAEMON_UNAVAILABLE_REASON;
@@ -351,6 +410,18 @@ export class DesktopBootstrap {
         listener(next);
       } catch {
         // A broken status observer must not break the connection bootstrap.
+      }
+    }
+    this.notifyConnectionListeners();
+  }
+
+  private notifyConnectionListeners(): void {
+    if (this.disposed) return;
+    for (const listener of Array.from(this.connectionListeners)) {
+      try {
+        listener();
+      } catch {
+        // A broken connection observer must not break the connection bootstrap.
       }
     }
   }

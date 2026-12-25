@@ -227,7 +227,7 @@ for (const width of [420, 900]) {
     );
     const list = page.getByRole('listbox', { name: 'Model' });
     await expect(list).toBeInViewport({ ratio: 1 });
-    const privateDetails = /private-provider|ECONNREFUSED|token=|\/home\/|Local preview/;
+    const privateDetails = /ECONNREFUSED|token=|\/home\//;
     await expect(page.getByText(privateDetails)).toHaveCount(0);
     await expect(page.getByRole('option', { name: privateDetails })).toHaveCount(0);
     await list.getByRole('option', { name: 'Tutor model' }).click();

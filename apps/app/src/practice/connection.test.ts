@@ -7,9 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { autorun } from 'mobx';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import type { WebSocketLike } from '@ophinion/client/transport';
+import { WebSocketSyncHost, type WebSocketLike } from '@ophinion/client/transport';
 import type { LearningConceptView, LearningPlanItem } from '@ophinion/protocol/learning/descriptor';
 import { createDaemonRuntime, type DaemonRuntime } from '@ophinion/daemon/runtime';
+import type {
+  SharedConnectionStatus,
+  SharedDaemonState,
+  SharedHostSource,
+} from '../learning/connection-source';
 import {
   isUncertainWriteError,
   PracticeConnection,
@@ -195,6 +200,63 @@ class TestSocketFabric {
     const socket = this.sockets.at(-1);
     if (socket === undefined) throw new Error('No WebSocket was opened');
     return socket;
+  }
+}
+
+class SharedSourceFake implements SharedHostSource {
+  isDesktop = true;
+  host: WebSocketSyncHost | null = null;
+  status: SharedConnectionStatus = {
+    bridgeAvailable: true,
+    daemon: { state: 'starting' },
+    transport: 'connecting',
+    reason: null,
+  };
+  private readonly listeners = new Set<() => void>();
+
+  addConnectionListener(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  setStatus(patch: {
+    readonly bridgeAvailable?: boolean;
+    readonly daemon?: { readonly state: SharedDaemonState };
+    readonly transport?: SharedConnectionStatus['transport'];
+    readonly reason?: string | null;
+  }): void {
+    this.status = {
+      bridgeAvailable: patch.bridgeAvailable ?? this.status.bridgeAvailable,
+      daemon: patch.daemon ?? this.status.daemon,
+      transport: patch.transport ?? this.status.transport,
+      reason: patch.reason !== undefined ? patch.reason : this.status.reason,
+    };
+    this.emit();
+  }
+
+  attachHost(host: WebSocketSyncHost): void {
+    this.host = host;
+    this.status = {
+      bridgeAvailable: true,
+      daemon: { state: 'running' },
+      transport: host.status,
+      reason: null,
+    };
+    host.addStatusListener((transport) => {
+      this.status = {
+        ...this.status,
+        transport,
+        reason: transport === 'closed' ? 'The local daemon connection was closed.' : null,
+      };
+      this.emit();
+    });
+    this.emit();
+  }
+
+  private emit(): void {
+    for (const listener of Array.from(this.listeners)) listener();
   }
 }
 
@@ -1044,4 +1106,279 @@ describe('PracticeConnection', () => {
     expect(connection.plan).toEqual([]);
     await waitFor(() => daemon.runtime.learning.conceptView('a') === null, 4000);
   }, 20_000);
+
+  describe('PracticeConnection shared desktop host', () => {
+    test('does not auto-connect without a desktop bridge and keeps the explicit connection path', async () => {
+      const secret = 'explicit-fallback-token';
+      const daemon = await startDaemon(secret);
+      const fabric = new TestSocketFabric();
+      fabric.install();
+      const source = new SharedSourceFake();
+      source.isDesktop = false;
+      const connection = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => connection.dispose());
+      connection.startShared();
+      expect(connection.isDesktop).toBe(false);
+      expect(connection.status).toBe('disconnected');
+      expect(fabric.sockets).toHaveLength(0);
+
+      connection.connect(daemon.url, secret);
+      await waitFor(() => connection.status === 'ready');
+      expect(fabric.sockets).toHaveLength(1);
+      await connection.createConcept({ id: 'explicit', title: 'Explicit concept' });
+      await connection.refresh();
+      expect(connection.graph.map((concept) => concept.id)).toEqual(['explicit']);
+      const socket = fabric.last;
+      connection.dispose();
+      expect(socket.closed).toBe(true);
+      expect(connection.status).toBe('disconnected');
+    });
+    test('borrows a shell host without disposing it and reattaches on a new learning session', async () => {
+      const secret = 'shared-desktop-secret';
+      const daemon = await startDaemon(secret);
+      const fabric = new TestSocketFabric();
+      fabric.install();
+      const source = new SharedSourceFake();
+      const connection = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => connection.dispose());
+      expect(connection.isDesktop).toBe(true);
+      expect(connection.status).toBe('connecting');
+      connection.startShared();
+      expect(connection.status).toBe('connecting');
+      expect(connection.error).toBeNull();
+
+      const host = new WebSocketSyncHost({
+        url: daemon.url,
+        token: secret,
+        clientId: 'shared-desktop-test',
+      });
+      cleanups.push(() => host.dispose());
+      source.attachHost(host);
+      await waitFor(() => connection.status === 'ready');
+
+      await connection.createConcept({ id: 'shared', title: 'Shared concept' });
+      await connection.refresh();
+      expect(connection.graph.map((concept) => concept.id)).toEqual(['shared']);
+      expect(fabric.sockets).toHaveLength(1);
+      expect(JSON.stringify(connection.graph)).not.toContain(secret);
+      expect(JSON.stringify(connection.plan)).not.toContain(secret);
+      expect('token' in host).toBe(false);
+      expect(Object.getOwnPropertyNames(host)).not.toContain('token');
+      expect(JSON.stringify({ status: host.status })).not.toContain(secret);
+
+      const socket = fabric.last;
+      connection.dispose();
+      expect(connection.status).toBe('disconnected');
+      expect(connection.graph).toEqual([]);
+      expect(host.status).toBe('connected');
+      expect(socket.closed).toBe(false);
+      expect(fabric.sockets).toHaveLength(1);
+
+      // A StrictMode cleanup followed by setup reattaches the same instance to the same host.
+      connection.startShared();
+      connection.startShared();
+      await waitFor(() => connection.status === 'ready');
+      expect(connection.graph.map((concept) => concept.id)).toEqual(['shared']);
+      expect(fabric.sockets).toHaveLength(1);
+      connection.dispose();
+      expect(host.status).toBe('connected');
+
+      const second = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => second.dispose());
+      second.startShared();
+      await waitFor(() => second.status === 'ready');
+      expect(second.graph.map((concept) => concept.id)).toEqual(['shared']);
+      expect(fabric.sockets).toHaveLength(1);
+    });
+
+    test('maps an unstarted desktop shell source to connecting instead of unavailable', () => {
+      const source = new SharedSourceFake();
+      source.status = {
+        bridgeAvailable: false,
+        daemon: { state: 'stopped' },
+        transport: 'unavailable',
+        reason: 'The desktop bridge is not available.',
+      };
+      const connection = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => connection.dispose());
+      connection.startShared();
+      expect(connection.status).toBe('connecting');
+      expect(connection.error).toBeNull();
+    });
+
+    test('tears down an explicit session when a desktop source takes over', async () => {
+      const secret = 'shared-override-token';
+      const daemon = await startDaemon(secret);
+      const fabric = new TestSocketFabric();
+      fabric.install();
+      const source = new SharedSourceFake();
+      const connection = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => connection.dispose());
+      connection.connect(daemon.url, secret);
+      await waitFor(() => connection.status === 'ready');
+      const socket = fabric.last;
+      expect(socket.closed).toBe(false);
+
+      connection.startShared();
+      expect(socket.closed).toBe(true);
+      expect(connection.status).toBe('connecting');
+      expect(connection.graph).toEqual([]);
+      expect(connection.plan).toEqual([]);
+    });
+
+    test('maps starting, unavailable, reconnecting and recovered desktop states', async () => {
+      const daemon = await startDaemon('desktop-state-token');
+      const fabric = new TestSocketFabric();
+      fabric.install();
+      const source = new SharedSourceFake();
+      const connection = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => connection.dispose());
+      connection.startShared();
+      expect(connection.status).toBe('connecting');
+      expect(connection.error).toBeNull();
+
+      const host = new WebSocketSyncHost({
+        url: daemon.url,
+        token: 'desktop-state-token',
+        clientId: 'desktop-state-test',
+      });
+      cleanups.push(() => host.dispose());
+      source.attachHost(host);
+      await waitFor(() => connection.status === 'ready');
+
+      source.setStatus({
+        daemon: { state: 'stopped' },
+        transport: 'connected',
+        reason: 'The local daemon is stopped.',
+      });
+      expect(connection.status).toBe('error');
+      expect(connection.error).toBe('The local daemon is stopped.');
+
+      source.setStatus({ daemon: { state: 'running' }, transport: 'connected', reason: null });
+      expect(connection.status).toBe('ready');
+
+      source.setStatus({ daemon: { state: 'running' }, transport: 'reconnecting', reason: null });
+      expect(connection.status).toBe('reconnecting');
+
+      source.setStatus({ daemon: { state: 'running' }, transport: 'connected', reason: null });
+      expect(connection.status).toBe('ready');
+
+      source.setStatus({ daemon: { state: 'starting' }, transport: 'connected', reason: null });
+      expect(connection.status).toBe('reconnecting');
+
+      source.setStatus({ daemon: { state: 'running' }, transport: 'connected', reason: null });
+      expect(connection.status).toBe('ready');
+    });
+
+    test('restores subscriptions and catches up confirmed data after a shared host reconnect', async () => {
+      const secret = 'shared-reconnect-token';
+      const daemon = await startDaemon(secret);
+      const fabric = new TestSocketFabric();
+      fabric.install();
+      const source = new SharedSourceFake();
+      const connection = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => connection.dispose());
+      connection.startShared();
+      const host = new WebSocketSyncHost({
+        url: daemon.url,
+        token: secret,
+        clientId: 'shared-reconnect-test',
+        backoff: { initialMs: 800, maxMs: 800 },
+      });
+      cleanups.push(() => host.dispose());
+      source.attachHost(host);
+      await waitFor(() => connection.status === 'ready');
+      await connection.createConcept({ id: 'c1', title: 'Concept one' });
+      await connection.refresh();
+      expect(connection.graph.map((concept) => concept.id)).toEqual(['c1']);
+
+      const writer = new PracticeConnection();
+      cleanups.push(() => writer.dispose());
+      writer.connect(daemon.url, secret);
+      await waitFor(() => writer.status === 'ready');
+      expect(fabric.sockets).toHaveLength(2);
+      const sharedSocket = fabric.sockets[0];
+      if (sharedSocket === undefined) throw new Error('Expected the shared host socket');
+      const socketsBefore = fabric.sockets.length;
+      sharedSocket.drop();
+      await waitFor(() => connection.status === 'reconnecting');
+
+      await writer.createConcept({ id: 'c2', title: 'Concept two' });
+      await writer.refresh();
+      await waitFor(() => connection.status === 'ready', 8000);
+      await waitFor(() => connection.graph.some((concept) => concept.id === 'c2'), 8000);
+      expect(fabric.sockets.length).toBeGreaterThan(socketsBefore);
+      expect(connection.graph.map((concept) => concept.id).sort()).toEqual(['c1', 'c2']);
+    }, 20_000);
+
+    test('settles a pending write as uncertain on learning disposal and does not resubmit it', async () => {
+      const secret = 'shared-uncertain-token';
+      const daemon = await startDaemon(secret);
+      const fabric = new TestSocketFabric();
+      fabric.install();
+      const source = new SharedSourceFake();
+      const connection = new PracticeConnection({ sharedHost: source });
+      cleanups.push(() => connection.dispose());
+      connection.startShared();
+      const host = new WebSocketSyncHost({
+        url: daemon.url,
+        token: secret,
+        clientId: 'shared-uncertain-test',
+      });
+      cleanups.push(() => host.dispose());
+      source.attachHost(host);
+      await waitFor(() => connection.status === 'ready');
+      await connection.createConcept({ id: 'c1', title: 'Concept one' });
+      await connection.refresh();
+
+      let dropped = false;
+      fabric.handler = (frame, socket) => {
+        if (!dropped && frame.type === 'learning.attempts.transaction.response') {
+          dropped = true;
+          socket.drop();
+          return { kind: 'drop' };
+        }
+        return undefined;
+      };
+      let outcome: unknown = null;
+      const pending = connection
+        .recordAttempt({
+          conceptId: 'c1',
+          mode: 'recall',
+          outcome: 'correct',
+          sessionId: 'shared-uncertain-session',
+          selfExplanation: 'Written before the shared connection dropped.',
+        })
+        .then(
+          () => {
+            outcome = 'accepted';
+          },
+          (error: unknown) => {
+            outcome = error;
+          },
+        );
+      await waitFor(() => connection.status === 'reconnecting');
+      expect(outcome).toBeNull();
+
+      connection.dispose();
+      await waitFor(() => outcome !== null, 4000);
+      await pending;
+      expect(outcome).toBeInstanceOf(PracticeWriteError);
+      expect((outcome as PracticeWriteError).kind).toBe('uncertain');
+      expect(isUncertainWriteError(outcome)).toBe(true);
+      expect((outcome as Error).message).not.toContain(secret);
+      expect(connection.status).toBe('disconnected');
+
+      // The borrowed host is still alive and reconnects on its own without replaying the disposed
+      // learning write.
+      await waitFor(() => host.status === 'connected', 8000);
+      const attemptRequests = fabric.sockets
+        .flatMap((socket) => socket.sentFrames)
+        .filter((frame) => frame.type === 'learning.attempts.transaction.request');
+      expect(attemptRequests).toHaveLength(1);
+      expect(attemptRequests[0]).toMatchObject({
+        intent: { kind: 'recordAttempt' },
+      });
+    }, 20_000);
+  });
 });

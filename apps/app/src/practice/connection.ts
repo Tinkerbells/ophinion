@@ -23,6 +23,7 @@ import type {
 import { learningGraph, learningPlan } from '@ophinion/protocol/learning/descriptor';
 import type { SyncErrorEnvelope } from '@ophinion/protocol/sync/descriptor';
 import { actionBound, makeObservable, observableRef, runInAction } from 'mobx';
+import type { SharedHostSource } from '../learning/connection-source';
 
 export type PracticeConnectionStatus =
   'disconnected' | 'connecting' | 'ready' | 'reconnecting' | 'error';
@@ -74,6 +75,8 @@ const UNCERTAIN_WRITE_ERROR =
   'The connection closed before the daemon confirmed the save. Refresh and check your progress before trying again.';
 const REFRESH_ERROR = 'Could not refresh learning data. Try again.';
 const CLOSED_BEFORE_CONFIRMATION_ERROR = 'Connection closed before the operation completed.';
+const DESKTOP_DAEMON_UNAVAILABLE_ERROR = 'The local daemon is not available.';
+const DESKTOP_CONNECTION_UNAVAILABLE_ERROR = 'The desktop daemon connection is not available.';
 export const PENDING_DISCONNECT_ERROR = 'Wait for the pending save to finish before disconnecting.';
 export const PENDING_CONNECT_ERROR = 'Wait for the pending save to finish before reconnecting.';
 const MAX_ERROR_LENGTH = 240;
@@ -152,6 +155,8 @@ function validateConnection(endpoint: string, token: string): ValidationResult {
  */
 interface ConnectionSession {
   readonly host: WebSocketSyncHost;
+  readonly ownedHost: boolean;
+  readonly shared: boolean;
   readonly registry: SyncedStoreRegistry;
   readonly stores: LearningSyncStores;
   readonly client: LearningClient;
@@ -159,10 +164,16 @@ interface ConnectionSession {
   readonly unsubscribes: Array<() => void>;
   storesStarted: boolean;
   hostConnected: boolean;
+  hostStatus: WebSocketSyncHostStatus;
   everReady: boolean;
   fatalError: string | null;
   disposed: boolean;
   pendingWrites: number;
+}
+
+export interface PracticeConnectionOptions {
+  /** Borrowed shell-owned host source for desktop builds; omitted for explicit connections. */
+  readonly sharedHost?: SharedHostSource;
 }
 
 function safeText(value: string | null | undefined, token: string, fallback: string): string {
@@ -215,8 +226,13 @@ export class PracticeConnection {
   graph: readonly LearningConceptView[] = EMPTY_GRAPH;
   plan: readonly LearningPlanItem[] = EMPTY_PLAN;
   private session: ConnectionSession | null = null;
+  private readonly sharedSource: SharedHostSource | null;
+  private sharedActive = false;
+  private unsubscribeShared: (() => void) | null = null;
 
-  constructor() {
+  constructor(options: PracticeConnectionOptions = {}) {
+    this.sharedSource = options.sharedHost ?? null;
+    if (this.isDesktop) this.status = 'connecting';
     makeObservable(this, {
       status: observableRef,
       error: observableRef,
@@ -224,8 +240,14 @@ export class PracticeConnection {
       plan: observableRef,
       connect: actionBound,
       disconnect: actionBound,
+      startShared: actionBound,
       dispose: actionBound,
     });
+  }
+
+  /** True when this session borrows the shell-owned desktop bridge host. */
+  get isDesktop(): boolean {
+    return this.sharedSource?.isDesktop === true;
   }
 
   /** Replaces any active session; an invalid endpoint or blank token never opens a socket. */
@@ -233,6 +255,7 @@ export class PracticeConnection {
     if ((this.session?.pendingWrites ?? 0) > 0) {
       throw new Error(PENDING_CONNECT_ERROR);
     }
+    this.stopShared();
     this.teardownSession();
     const validation = validateConnection(endpoint, token);
     if (!validation.ok) {
@@ -270,6 +293,8 @@ export class PracticeConnection {
     });
     session = {
       host,
+      ownedHost: true,
+      shared: false,
       registry,
       stores,
       client,
@@ -277,6 +302,7 @@ export class PracticeConnection {
       unsubscribes: [],
       storesStarted: false,
       hostConnected: false,
+      hostStatus: host.status,
       everReady: false,
       fatalError: null,
       disposed: false,
@@ -294,6 +320,7 @@ export class PracticeConnection {
     if ((this.session?.pendingWrites ?? 0) > 0) {
       throw new Error(PENDING_DISCONNECT_ERROR);
     }
+    this.stopShared();
     this.teardownSession();
     this.resetObservables();
   }
@@ -303,8 +330,33 @@ export class PracticeConnection {
    * first connect, so a StrictMode effect cleanup and remount can reuse the instance.
    */
   dispose(): void {
+    this.stopShared();
     this.teardownSession();
     this.resetObservables();
+  }
+
+  /**
+   * Borrows the shell-owned desktop host without owning it. Idempotent and safe to call again
+   * after disposal, so a StrictMode effect cleanup and remount reuses the same host.
+   */
+  startShared(): void {
+    const source = this.sharedSource;
+    if (source === null || !source.isDesktop) return;
+    if (this.sharedActive) {
+      this.applySharedSource();
+      return;
+    }
+    this.sharedActive = true;
+    try {
+      this.unsubscribeShared = source.addConnectionListener(() => {
+        if (this.sharedActive) this.applySharedSource();
+      });
+    } catch {
+      this.sharedActive = false;
+      this.unsubscribeShared = null;
+      return;
+    }
+    this.applySharedSource();
   }
 
   /** Forces fresh authoritative reads of both graph and plan, even when the plan is unchanged. */
@@ -335,6 +387,168 @@ export class PracticeConnection {
   /** Resolves only after daemon acceptance; rejects with a safe Error on refusal or disposal. */
   recordAttempt(attempt: AttemptInput): Promise<void> {
     return this.runWrite((session) => session.client.recordAttempt(attempt));
+  }
+
+  private stopShared(): void {
+    this.sharedActive = false;
+    const unsubscribe = this.unsubscribeShared;
+    this.unsubscribeShared = null;
+    if (unsubscribe === null) return;
+    try {
+      unsubscribe();
+    } catch {
+      // The shell source is already detached when its cleanup throws.
+    }
+  }
+
+  private applySharedSource(): void {
+    if (!this.sharedActive) return;
+    const source = this.sharedSource;
+    if (source === null || !source.isDesktop) return;
+    const host = source.host;
+    const current = this.session;
+    if (current !== null && !(current.shared && current.host === host)) {
+      this.teardownSession(current);
+    }
+    if (host === null) {
+      this.applySharedWithoutHost(source);
+      return;
+    }
+    const existing = this.session;
+    if (existing !== null && existing.shared && existing.host === host) {
+      this.refreshSharedStatus(existing);
+      return;
+    }
+    this.attachSharedSession(host);
+  }
+
+  private applySharedWithoutHost(source: SharedHostSource): void {
+    const status = source.status;
+    let nextError: string | null = null;
+    let nextStatus: PracticeConnectionStatus = 'connecting';
+    // Before the shell boot publishes its first status the bridge exists but has not subscribed
+    // yet; that is still a starting connection, not an unavailable one.
+    const starting = !status.bridgeAvailable || status.daemon.state === 'starting';
+    const daemonUnavailable =
+      status.daemon.state === 'stopped' || status.daemon.state === 'errored';
+    const transportUnavailable =
+      status.transport === 'closed' || status.transport === 'unavailable';
+    if (!starting) {
+      if (daemonUnavailable || transportUnavailable) {
+        nextError = status.reason ?? DESKTOP_DAEMON_UNAVAILABLE_ERROR;
+        nextStatus = 'error';
+      } else if (status.transport === 'reconnecting') {
+        nextError = status.reason ?? UNREACHABLE_ERROR;
+        nextStatus = 'error';
+      }
+    }
+    this.updateObservables(() => {
+      if (!this.sharedActive) return;
+      this.graph = EMPTY_GRAPH;
+      this.plan = EMPTY_PLAN;
+      this.status = nextStatus;
+      this.error = nextError;
+    });
+  }
+
+  private attachSharedSession(host: WebSocketSyncHost): void {
+    let session: ConnectionSession | null = null;
+    const unsubscribeHost = host.addStatusListener((status) => {
+      if (session !== null) this.handleHostStatus(session, status);
+    });
+    const registry = new SyncedStoreRegistry({ host, onError: () => undefined });
+    const stores = openLearningStores(registry);
+    const client = createLearningClient({
+      host,
+      clientId: 'practice',
+      registry,
+    });
+    session = {
+      host,
+      ownedHost: false,
+      shared: true,
+      registry,
+      stores,
+      client,
+      token: '',
+      unsubscribes: [unsubscribeHost],
+      storesStarted: false,
+      hostConnected: false,
+      hostStatus: host.status,
+      everReady: false,
+      fatalError: null,
+      disposed: false,
+      pendingWrites: 0,
+    };
+    this.session = session;
+    this.handleHostStatus(session, host.status);
+    if (this.session === session && !session.disposed) this.refreshSharedStatus(session);
+  }
+
+  private effectiveSharedTransport(
+    session: ConnectionSession,
+    source: SharedHostSource,
+  ): WebSocketSyncHostStatus | 'unavailable' {
+    const transport = source.status.transport;
+    if (transport === 'unavailable') return 'unavailable';
+    if (session.hostStatus === 'closed') return 'closed';
+    if (session.hostStatus === 'reconnecting') return 'reconnecting';
+    return transport;
+  }
+
+  private sharedCanSetStatus(session: ConnectionSession): boolean {
+    const source = this.sharedSource;
+    if (source === null || !source.isDesktop) return false;
+    if (source.status.daemon.state !== 'running') return false;
+    const transport = this.effectiveSharedTransport(session, source);
+    return session.hostStatus === 'connected' && transport === 'connected';
+  }
+
+  private refreshSharedStatus(session: ConnectionSession): void {
+    if (this.session !== session || session.disposed || !session.shared) return;
+    const source = this.sharedSource;
+    if (source === null || !source.isDesktop) return;
+    const status = source.status;
+    if (!status.bridgeAvailable || status.daemon.state === 'starting') {
+      this.setSharedIdle(session);
+      return;
+    }
+    if (status.daemon.state === 'stopped' || status.daemon.state === 'errored') {
+      this.setSharedStatus(session, 'error', status.reason ?? DESKTOP_DAEMON_UNAVAILABLE_ERROR);
+      return;
+    }
+    const transport = this.effectiveSharedTransport(session, source);
+    if (transport === 'connected' && session.hostStatus === 'connected') {
+      this.applyStoreState(session);
+      return;
+    }
+    if (transport === 'connected' || transport === 'connecting') {
+      this.setSharedIdle(session);
+      return;
+    }
+    if (transport === 'reconnecting' && session.everReady) {
+      this.setSharedStatus(session, 'reconnecting', null);
+      return;
+    }
+    const fallback =
+      transport === 'reconnecting' ? UNREACHABLE_ERROR : DESKTOP_CONNECTION_UNAVAILABLE_ERROR;
+    this.setSharedStatus(session, 'error', status.reason ?? fallback);
+  }
+
+  private setSharedIdle(session: ConnectionSession): void {
+    this.setSharedStatus(session, session.everReady ? 'reconnecting' : 'connecting', null);
+  }
+
+  private setSharedStatus(
+    session: ConnectionSession,
+    status: PracticeConnectionStatus,
+    error: string | null,
+  ): void {
+    this.updateObservables(() => {
+      if (this.session !== session || session.disposed) return;
+      if (this.status !== status) this.status = status;
+      if (this.error !== error) this.error = error;
+    });
   }
 
   private async runRefresh(): Promise<void> {
@@ -430,44 +644,49 @@ export class PracticeConnection {
 
   private handleHostStatus(session: ConnectionSession, status: WebSocketSyncHostStatus): void {
     if (this.session !== session || session.disposed) return;
-    switch (status) {
-      case 'connecting':
-        return;
-      case 'connected':
-        session.hostConnected = true;
-        session.registry.connected();
-        session.client.connected();
-        if (this.session !== session || session.disposed) return;
-        this.startStores(session);
-        this.applyStoreState(session);
-        return;
-      case 'reconnecting':
-        session.hostConnected = false;
-        session.registry.disconnected();
-        session.client.disconnected();
-        if (this.session !== session || session.disposed) return;
-        if (session.everReady) {
-          this.updateObservables(() => {
-            this.status = 'reconnecting';
-            this.error = null;
-          });
-        } else if (session.fatalError === null) {
-          this.updateObservables(() => {
-            this.status = 'error';
-            this.error = UNREACHABLE_ERROR;
-          });
-        }
-        return;
-      case 'closed':
-        session.hostConnected = false;
-        session.registry.disconnected();
-        session.client.disconnected();
-        if (this.session !== session || session.disposed) return;
-        this.updateObservables(() => {
-          this.status = 'error';
-          this.error = session.fatalError ?? CLOSED_ERROR;
-        });
-        return;
+    session.hostStatus = status;
+    if (status === 'connecting') {
+      if (session.shared) this.refreshSharedStatus(session);
+      return;
+    }
+    const connected = status === 'connected';
+    if (connected) {
+      session.hostConnected = true;
+      session.registry.connected();
+      session.client.connected();
+    } else {
+      session.hostConnected = false;
+      session.registry.disconnected();
+      session.client.disconnected();
+    }
+    if (this.session !== session || session.disposed) return;
+    if (session.shared) {
+      if (connected) this.startStores(session);
+      this.refreshSharedStatus(session);
+      return;
+    }
+    if (connected) {
+      this.startStores(session);
+      this.applyStoreState(session);
+      return;
+    }
+    if (status === 'closed') {
+      this.updateObservables(() => {
+        this.status = 'error';
+        this.error = session.fatalError ?? CLOSED_ERROR;
+      });
+      return;
+    }
+    if (session.everReady) {
+      this.updateObservables(() => {
+        this.status = 'reconnecting';
+        this.error = null;
+      });
+    } else if (session.fatalError === null) {
+      this.updateObservables(() => {
+        this.status = 'error';
+        this.error = UNREACHABLE_ERROR;
+      });
     }
   }
 
@@ -546,6 +765,7 @@ export class PracticeConnection {
       if (this.graph !== graph) this.graph = graph;
       if (this.plan !== plan) this.plan = plan;
       if (!session.hostConnected || session.disposed || this.session !== session) return;
+      if (session.shared && !this.sharedCanSetStatus(session)) return;
       if (failure !== null) {
         if (fatalEnvelope !== undefined && fatalEnvelope !== null) {
           this.status = 'error';
@@ -615,10 +835,12 @@ export class PracticeConnection {
     } catch {
       // Teardown continues to close the transport.
     }
-    try {
-      session.host.dispose();
-    } catch {
-      // The transport is already closed or closing.
+    if (session.ownedHost) {
+      try {
+        session.host.dispose();
+      } catch {
+        // The transport is already closed or closing.
+      }
     }
   }
 }

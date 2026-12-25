@@ -5,17 +5,27 @@ import { observer } from 'mobx-react-lite';
 import {
   Alert,
   Button,
+  EmptyState,
   Field,
   Inline,
+  LoadingState,
   Pane,
   Stack,
   StatusBadge,
   Text,
-  type StatusBadgeTone,
 } from '@ophinion/ui';
 import type { PracticeConnectionStatus } from '../practice/connection';
+import { connectionPresentation, desktopConnectionPresentation } from './connection-presentation';
+
+export {
+  connectionPresentation,
+  desktopConnectionPresentation,
+  type ConnectionPresentation,
+  type DesktopConnectionView,
+} from './connection-presentation';
 
 export interface ConnectionPanelModel {
+  readonly desktop: boolean;
   readonly connectionStatus: PracticeConnectionStatus;
   readonly connectionError: string | null;
   readonly connectError: string | null;
@@ -26,26 +36,6 @@ export interface ConnectionPanelModel {
   setEndpointDraft(value: string): void;
   setTokenDraft(value: string): void;
   connect(): void;
-}
-
-export interface ConnectionPresentation {
-  readonly label: string;
-  readonly tone: StatusBadgeTone | undefined;
-}
-
-export function connectionPresentation(status: PracticeConnectionStatus): ConnectionPresentation {
-  switch (status) {
-    case 'connecting':
-      return { label: 'Connecting', tone: 'warning' };
-    case 'ready':
-      return { label: 'Connected', tone: 'success' };
-    case 'reconnecting':
-      return { label: 'Reconnecting', tone: 'warning' };
-    case 'error':
-      return { label: 'Connection failed', tone: 'danger' };
-    default:
-      return { label: 'Disconnected', tone: undefined };
-  }
 }
 
 export interface ConnectionPanelProps {
@@ -62,6 +52,38 @@ export const ConnectionPanel = observer(function ConnectionPanel({
   const badge = connectionPresentation(model.connectionStatus);
   const busy = model.connecting || model.connectionStatus === 'connecting';
   const failure = model.connectError ?? model.connectionError;
+
+  if (model.desktop) {
+    const view = desktopConnectionPresentation(model.connectionStatus, failure);
+    return (
+      <Pane scroll>
+        <Stack gap={5}>
+          <Stack gap={2}>
+            <Text variant="title" focusOnMount={focusHeading}>
+              Desktop daemon connection
+            </Text>
+            <Inline gap={2}>
+              <StatusBadge label={badge.label} tone={badge.tone} />
+            </Inline>
+            <Text muted measure>
+              {description}
+            </Text>
+          </Stack>
+          {view.loadingLabel !== null ? <LoadingState label={view.loadingLabel} /> : null}
+          {view.alertTitle !== null && view.alertMessage !== null ? (
+            <Alert title={view.alertTitle} message={view.alertMessage} />
+          ) : null}
+          {view.emptyTitle !== null && view.emptyMessage !== null ? (
+            <EmptyState title={view.emptyTitle} message={view.emptyMessage} />
+          ) : null}
+          <Text variant="caption" muted>
+            The desktop host connects this window automatically. The connection stays open until the
+            window closes.
+          </Text>
+        </Stack>
+      </Pane>
+    );
+  }
 
   return (
     <Pane scroll>

@@ -230,6 +230,11 @@ export class PracticeModel {
     return this.connection.status;
   }
 
+  /** True when learning pages borrow the shell-owned desktop bridge connection. */
+  get desktop(): boolean {
+    return this.connection.isDesktop === true;
+  }
+
   get connectionError(): string | null {
     return this.connection.error;
   }

@@ -675,9 +675,10 @@ export const PlacementScreen = observer(function PlacementScreen() {
   const shell = useShellModel();
   const connected = model.connectionStatus === 'ready' || model.connectionStatus === 'reconnecting';
   const showDisconnect =
-    model.connectionStatus === 'connecting' ||
-    model.connectionStatus === 'ready' ||
-    model.connectionStatus === 'reconnecting';
+    !model.desktop &&
+    (model.connectionStatus === 'connecting' ||
+      model.connectionStatus === 'ready' ||
+      model.connectionStatus === 'reconnecting');
   const seenConnectedRef = useRef(false);
 
   useEffect(() => {

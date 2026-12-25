@@ -26,7 +26,12 @@ import {
   runInAction,
 } from 'mobx';
 import { DESKTOP_UNAVAILABLE_STATUS, type DesktopShellStatus } from './desktop-bootstrap';
-import { UnavailableWorkspaceSource, type WorkspaceSource } from './workspace-source';
+import {
+  UnavailableWorkspaceSource,
+  workspaceSendReason,
+  type WorkspaceReply,
+  type WorkspaceSource,
+} from './workspace-source';
 
 export type SessionsStatus = 'idle' | 'loading' | 'ready' | 'error';
 export type SessionLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -52,12 +57,15 @@ export const SHELL_MODEL_NOT_CONFIGURED_REASON =
 interface SubmissionPayload {
   readonly text: string;
   readonly attachments: readonly ComposerAttachment[];
+  /** Captured when a turn fails so retry resubmits the same model selection. */
+  readonly selection?: ModelSelection;
 }
 
 interface PendingSend extends SubmissionPayload {
   readonly controller: AbortController;
   readonly revision: number;
   readonly retryingRetained: boolean;
+  readonly selection: ModelSelection;
 }
 
 interface SessionEntry {
@@ -123,8 +131,10 @@ export class ShellModel {
   // Accepted submissions move from pending ownership to the session transcript.
   private readonly acceptedAttachments = new Map<string, ReadonlyMap<string, ComposerAttachment>>();
   private localSessionCounter = 0;
+  private localMessageCounter = 0;
   private homeSubmitting = false;
   private disposed = false;
+  private modelCatalogFromLlm = true;
 
   constructor(source: WorkspaceSource = new UnavailableWorkspaceSource()) {
     this.source = source;
@@ -191,11 +201,22 @@ export class ShellModel {
       closeContext: actionBound,
       requestModelSelection: actionBound,
       dispose: actionBound,
+      useExternalModelCatalog: actionBound,
     });
   }
 
   get isDisposed(): boolean {
     return this.disposed;
+  }
+
+  /** Revives the model after a StrictMode effect cleanup; idle when already running. */
+  start(): void {
+    this.disposed = false;
+  }
+
+  /** False when an injected fixture/story source owns the catalog instead of the LLM model. */
+  get usesLlmModelCatalog(): boolean {
+    return this.modelCatalogFromLlm;
   }
 
   get sidebarSessions(): readonly ShellSessionSummary[] {
@@ -492,11 +513,13 @@ export class ShellModel {
       await this.submitHome();
       return;
     }
-    if (this.isBusy(id) || this.modelReason(id) !== null) return;
     const entry = this.entryFor(id);
-    if (entry.failedSubmission !== null) {
-      if (entry.failedSubmission.text.trim().length === 0) return;
-      await this.dispatchSend(id, entry.failedSubmission, 'retained');
+    const retained = entry.failedSubmission;
+    const selection = retained?.selection ?? this.modelSelectionFor(id);
+    if (this.isBusy(id) || this.modelReasonForSelection(selection) !== null) return;
+    if (retained !== null) {
+      if (retained.text.trim().length === 0) return;
+      await this.dispatchSend(id, retained, 'retained');
       return;
     }
     const content = this.draftFor(id);
@@ -514,9 +537,10 @@ export class ShellModel {
   retryDisabledReasonFor(sessionId: string): string | null {
     if (this.retryTargetFor(sessionId) === null) return null;
     if (this.isBusy(sessionId)) return SHELL_BUSY_REASON;
-    const modelReason = this.modelReason(sessionId);
-    if (modelReason !== null) return modelReason;
     const entry = this.entryFor(sessionId);
+    const selection = entry.failedSubmission?.selection ?? this.modelSelectionFor(sessionId);
+    const modelReason = this.modelReasonForSelection(selection);
+    if (modelReason !== null) return modelReason;
     if (entry.failedSubmission !== null) {
       return entry.failedSubmission.text.trim().length === 0 ? SHELL_EMPTY_DRAFT_REASON : null;
     }
@@ -540,6 +564,7 @@ export class ShellModel {
           failedSubmission: entry.failedSubmission ?? {
             text: pending.text,
             attachments: pending.attachments,
+            selection: pending.selection,
           },
           restoredFailure: false,
         });
@@ -561,6 +586,12 @@ export class ShellModel {
 
   updateModelCatalog(options: readonly ModelOption[]): void {
     this.modelCatalog = options;
+  }
+
+  /** Adopts a fixture/story catalog; the shared LLM model no longer overwrites it. */
+  useExternalModelCatalog(options: readonly ModelOption[]): void {
+    this.modelCatalogFromLlm = false;
+    this.updateModelCatalog(options);
   }
 
   selectModel(sessionId: string, selection: ModelSelection): void {
@@ -660,14 +691,16 @@ export class ShellModel {
     );
   }
 
-  private recordSendFailure(id: string, pending: PendingSend): void {
+  private recordSendFailure(id: string, pending: PendingSend, error: unknown): void {
+    const reason = workspaceSendReason(error, SHELL_SEND_ERROR);
     runInAction(() => {
       if (pending.retryingRetained) {
         this.patchSession(id, {
-          sendError: SHELL_SEND_ERROR,
+          sendError: reason,
           failedSubmission: {
             text: pending.text,
             attachments: pending.attachments,
+            selection: pending.selection,
           },
           restoredFailure: false,
         });
@@ -678,17 +711,18 @@ export class ShellModel {
         this.setAttachmentsValue(id, pending.attachments);
         this.bumpDraftRevision(id);
         this.patchSession(id, {
-          sendError: SHELL_SEND_ERROR,
+          sendError: reason,
           failedSubmission: null,
           restoredFailure: true,
         });
         return;
       }
       this.patchSession(id, {
-        sendError: SHELL_SEND_ERROR,
+        sendError: reason,
         failedSubmission: {
           text: pending.text,
           attachments: pending.attachments,
+          selection: pending.selection,
         },
         restoredFailure: false,
       });
@@ -821,6 +855,7 @@ export class ShellModel {
     id: string,
     payload: SubmissionPayload,
     mode: 'consume' | 'retained',
+    selection: ModelSelection,
   ): PendingSend {
     let revision = this.draftRevision(id);
     let previousAttachments: readonly ComposerAttachment[] = EMPTY_ATTACHMENTS;
@@ -837,6 +872,7 @@ export class ShellModel {
     const pending: PendingSend = {
       text: payload.text,
       attachments: [...payload.attachments],
+      selection,
       controller,
       revision,
       retryingRetained: mode === 'retained',
@@ -857,7 +893,6 @@ export class ShellModel {
     this.sendControllers.delete(id);
     this.pendingSends.delete(id);
     if (succeeded && pending.attachments.length > 0) {
-      // WorkspaceSource.sendMessage returns void and the transcript belongs to the source.
       // Accepted attachments belong to that session's transcript until it is replaced.
       // Record ownership before notifying observers so a reaction cannot dispose them unowned.
       const accepted = new Map(this.acceptedAttachments.get(id) ?? []);
@@ -871,40 +906,77 @@ export class ShellModel {
     });
   }
 
+  private nextMessageId(existing: readonly ShellMessage[]): string {
+    let id: string;
+    do {
+      this.localMessageCounter += 1;
+      id = `local-message-${this.localMessageCounter}`;
+    } while (existing.some((message) => message.id === id));
+    return id;
+  }
+
   private async dispatchSend(
     id: string,
     payload: SubmissionPayload,
     mode: 'consume' | 'retained',
   ): Promise<void> {
     if (this.disposed) return;
-    const model = this.usableModelFor(id);
+    const requestedSelection = payload.selection ?? this.modelSelectionFor(id);
+    const model = this.usableModelForSelection(requestedSelection);
     if (model === null || this.isBusy(id)) return;
-    const level = this.modelSelectionFor(id).reasoningLevel;
+    const level = requestedSelection.reasoningLevel;
     const levels = model.reasoningLevels;
     const reasoningLevel = level && levels?.includes(level) ? level : levels?.[0];
-    const pending = this.startPendingSend(id, payload, mode);
+    const selection: ModelSelection =
+      reasoningLevel !== undefined ? { modelId: model.id, reasoningLevel } : { modelId: model.id };
+    const history = this.entryFor(id).messages;
+    const pending = this.startPendingSend(id, payload, mode, selection);
     let outcome: 'success' | 'failure' | null = null;
     try {
-      await this.source.sendMessage(
+      const reply: WorkspaceReply | void = await this.source.sendMessage(
         id,
         pending.text,
-        { modelId: model.id, reasoningLevel },
+        selection,
         pending.controller.signal,
         pending.attachments.length > 0 ? pending.attachments : undefined,
+        history,
       );
       if (!this.isCurrentSend(id, pending.controller)) return;
       outcome = 'success';
       runInAction(() => {
-        this.patchSession(id, {
+        const patch: {
+          messages?: readonly ShellMessage[];
+          sendError: string | null;
+          failedSubmission: SubmissionPayload | null;
+          restoredFailure: boolean;
+        } = {
           sendError: null,
           failedSubmission: null,
           restoredFailure: false,
-        });
+        };
+        if (reply !== undefined) {
+          const messages = this.entryFor(id).messages;
+          const learnerId = this.nextMessageId(messages);
+          const learnerMessage: ShellMessage = {
+            id: learnerId,
+            role: 'learner',
+            text: pending.text,
+            ...(pending.attachments.length > 0 ? { attachments: pending.attachments } : {}),
+          };
+          const withLearner = [...messages, learnerMessage];
+          const assistantMessage: ShellMessage = {
+            id: this.nextMessageId(withLearner),
+            role: 'assistant',
+            text: reply.text,
+          };
+          patch.messages = [...withLearner, assistantMessage];
+        }
+        this.patchSession(id, patch);
       });
-    } catch {
+    } catch (error) {
       if (!this.isCurrentSend(id, pending.controller)) return;
       outcome = 'failure';
-      this.recordSendFailure(id, pending);
+      this.recordSendFailure(id, pending, error);
     } finally {
       this.finishPendingSend(id, pending, outcome === 'success');
     }

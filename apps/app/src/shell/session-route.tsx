@@ -20,6 +20,7 @@ import {
 } from '@ophinion/ui';
 import { metrics } from '@ophinion/ui/tokens';
 import { SHELL_SESSION_ERROR, SHELL_SESSIONS_ERROR } from './model';
+import { useLlmModel } from '../llm/provider';
 import { useShellModel } from './context';
 
 export interface SessionRouteProps {
@@ -32,6 +33,7 @@ const WorkspaceModelSelector = observer(function WorkspaceModelSelector({
   sessionId: string | null;
 }) {
   const model = useShellModel();
+  const llm = useLlmModel();
   const router = useRouter();
   return (
     <ModelSelector
@@ -44,6 +46,7 @@ const WorkspaceModelSelector = observer(function WorkspaceModelSelector({
       busy={model.activeBusy}
       openSignal={model.modelMenuRequest}
       contextUsedTokens={sessionId === null ? undefined : model.contextUsedTokensFor(sessionId)}
+      onOpenPicker={() => void llm.openCatalog()}
     />
   );
 });

@@ -1,12 +1,23 @@
-// New file (not derived from Paseo): app-local MobX shell model context.
+// New file (not derived from Paseo): app-local MobX shell model context and LLM wiring.
 
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { reaction } from 'mobx';
 
+import { createAsyncKeyValueStorage } from '../llm/async-storage';
+import { DaemonChatWorkspaceSource } from '../llm/chat-source';
+import { createLlmConnectionModel } from '../llm/model';
+import { LlmModelProvider } from '../llm/provider';
+import type { SharedHostSource } from '../learning/connection-source';
 import { DesktopBootstrap } from './desktop-bootstrap';
 import { ShellModel } from './model';
 import type { WorkspaceSource } from './workspace-source';
 
-const ShellContext = createContext<ShellModel | null>(null);
+interface ShellContextValue {
+  readonly model: ShellModel;
+  readonly desktop: SharedHostSource;
+}
+
+const ShellContext = createContext<ShellContextValue | null>(null);
 
 export interface ShellProviderProps {
   children: ReactNode;
@@ -15,27 +26,59 @@ export interface ShellProviderProps {
 }
 
 export function ShellProvider({ children, source, desktop: providedDesktop }: ShellProviderProps) {
-  const [model] = useState(() => new ShellModel(source));
   const [desktop] = useState(() => providedDesktop ?? new DesktopBootstrap());
+  const [llm] = useState(() =>
+    createLlmConnectionModel(desktop, {
+      storage: createAsyncKeyValueStorage(),
+    }),
+  );
+  const [model] = useState(
+    () => new ShellModel(source ?? new DaemonChatWorkspaceSource(llm.model)),
+  );
+
+  const value = useMemo(() => ({ model, desktop }), [model, desktop]);
 
   useEffect(() => {
+    model.start();
     model.setDesktopStatus(desktop.status);
     const removeStatusListener = desktop.addStatusListener((status) => {
       model.setDesktopStatus(status);
     });
     void desktop.start();
+    llm.model.start();
+    const stopCatalog = reaction(
+      () => llm.model.modelOptions,
+      (options) => {
+        if (model.usesLlmModelCatalog) model.updateModelCatalog(options);
+      },
+      { fireImmediately: true },
+    );
     return () => {
+      stopCatalog();
       removeStatusListener();
+      llm.model.dispose();
       desktop.dispose();
       model.dispose();
     };
-  }, [model, desktop]);
+  }, [model, desktop, llm]);
 
-  return <ShellContext.Provider value={model}>{children}</ShellContext.Provider>;
+  return (
+    <ShellContext.Provider value={value}>
+      <LlmModelProvider model={llm.model}>{children}</LlmModelProvider>
+    </ShellContext.Provider>
+  );
 }
 
 export function useShellModel(): ShellModel {
-  const model = useContext(ShellContext);
-  if (model === null) throw new Error('useShellModel must be used inside ShellProvider');
-  return model;
+  const context = useContext(ShellContext);
+  if (context === null) throw new Error('useShellModel must be used inside ShellProvider');
+  return context.model;
+}
+
+export function useShellDesktopConnection(): SharedHostSource {
+  const context = useContext(ShellContext);
+  if (context === null) {
+    throw new Error('useShellDesktopConnection must be used inside ShellProvider');
+  }
+  return context.desktop;
 }
