@@ -188,11 +188,12 @@ function resolveOmpMode(config: OmpAdapterConfig): OmpMode {
 }
 
 function ompCapabilities(config: OmpAdapterConfig): ProviderCapabilities {
-  // Both the JSONL no_tools path and workspace rpc/headless paths emit text deltas; hidden
-  // thinking blocks stay hidden in both paths, so no reasoningStream capability is advertised.
+  // Both the JSONL no_tools path and workspace rpc/headless paths emit text and displayable
+  // reasoning deltas (thinking_delta) separately.
   return {
     structuredOutput: false,
     streaming: true,
+    reasoningStream: true,
     vision: false,
     toolCalling: false,
     harnessTools: true,
@@ -593,7 +594,19 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
           const stream = isRecord(event.assistantMessageEvent)
             ? event.assistantMessageEvent
             : undefined;
-          if (stream === undefined || stream.type !== 'text_delta') return;
+          if (stream === undefined) return;
+          if (stream.type === 'thinking_delta') {
+            const reasoning = firstString(stream, 'delta') ?? '';
+            if (reasoning.length === 0) return;
+            const delta = boundOutputDelta(reasoning);
+            collector.push({
+              type: 'reasoning',
+              delta: delta.delta,
+              ...(delta.truncated ? { truncated: true } : {}),
+            });
+            return;
+          }
+          if (stream.type !== 'text_delta') return;
           const text = firstString(stream, 'delta') ?? '';
           if (text.length === 0) return;
           currentAssistantHadTextDelta = true;
@@ -729,6 +742,15 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         ...(delta.truncated ? { truncated: true } : {}),
       });
     };
+    const pushReasoning = (reasoning: string): void => {
+      if (reasoning.length === 0) return;
+      const delta = boundOutputDelta(reasoning);
+      collector.push({
+        type: 'reasoning',
+        delta: delta.delta,
+        ...(delta.truncated ? { truncated: true } : {}),
+      });
+    };
     const onEvent = (event: JsonObject, control: HarnessStreamControl): void | Promise<void> => {
       const type = firstString(event, 'type') ?? '';
       if (type === 'output' || type === 'text_delta' || type === 'assistant_delta') {
@@ -741,10 +763,13 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         return;
       }
       if (type === 'message_update') {
-        // Only displayable text deltas are exposed; thinking_delta stays hidden.
         const stream = isRecord(event.assistantMessageEvent)
           ? event.assistantMessageEvent
           : undefined;
+        if (stream?.type === 'thinking_delta') {
+          pushReasoning(firstString(stream, 'delta') ?? '');
+          return;
+        }
         if (stream?.type !== 'text_delta') return;
         const text = firstString(stream, 'delta') ?? '';
         if (text.length > 0) {

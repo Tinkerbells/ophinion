@@ -579,7 +579,7 @@ describe('harness adapter contract', () => {
     const expected = {
       'claude-code': { streaming: true, reasoningStream: true },
       codex: { streaming: false, reasoningStream: false },
-      omp: { streaming: true, reasoningStream: false },
+      omp: { streaming: true, reasoningStream: true },
       pi: { streaming: true, reasoningStream: true },
       acp: { streaming: true, reasoningStream: true },
     } as const;

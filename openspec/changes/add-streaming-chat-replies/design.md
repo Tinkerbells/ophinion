@@ -27,7 +27,7 @@ Keep the existing provider seam and widen it instead of introducing a second pro
   - Anthropic SSE: emit `thinking_delta` blocks as reasoning and keep `text_delta` as text; ignore signatures and redacted blocks as non-displayable.
   - OpenAI-compatible SSE: read reasoning content fields (`reasoning_content` / `reasoning`) when present in a delta; keep `content` as text.
   - Ollama NDJSON: read `message.thinking` when present; keep `message.content` as text.
-- Harness adapters: add reasoning to the canonical event union and forward `output`/reasoning events live from the collector. `claude-code` passes `--include-partial-messages` and consumes `stream_event` `content_block_delta` (`text_delta`, `thinking_delta`); `pi` and `acp` map their thought/text deltas when present; `codex exec --json` stays final-only because it emits completed items, not deltas; `omp` keeps its current hidden-reasoning policy and exposes text deltas only until a separate opt-in changes that contract. Every adapter's advertised capabilities must match what its invocation really streams.
+- Harness adapters: add reasoning to the canonical event union and forward `output`/reasoning events live from the collector. `claude-code` passes `--include-partial-messages` and consumes `stream_event` `content_block_delta` (`text_delta`, `thinking_delta`); `pi` and `acp` map their thought/text deltas when present; `omp` maps `message_update` `thinking_delta` to reasoning events and advertises `reasoningStream` while keeping terminal text free of thinking; `codex exec --json` stays final-only because it emits completed items, not deltas. Every adapter's advertised capabilities must match what its invocation really streams.
 
 Presentation may smooth real arrivals (see UI decision), but MUST NOT advance text that has not arrived. A final-only provider shows the complete answer when the task succeeds.
 
@@ -125,7 +125,7 @@ No Paseo or T3 Code branding, logos, assets, state models (including Effect/Atom
 
 ## Risks / Trade-offs
 
-- **Unsupported or hidden reasoning** → Adapters advertise capabilities honestly; `codex exec` stays final-only, `omp` hidden reasoning stays hidden, and the reasoning block is absent when no displayable reasoning arrives. The provider matrix is covered by adapter tests.
+- **Unsupported or hidden reasoning** → Adapters advertise capabilities honestly; `codex exec` stays final-only and the reasoning block is absent when no displayable reasoning arrives. The provider matrix is covered by adapter tests.
 - **Reasoning leakage** → Live reasoning is transient, redacted, never persisted, logged, copied or sent back as conversation history. Capability gating and the existing secret-redaction pass cover provider output; tests assert absence from task records, logs and copied text.
 - **Daemon/WebSocket load** → Coalescing, bounded buffers, snapshot recovery and release on terminal/cancel keep update rate and memory bounded; a slow subscriber cannot block task execution.
 - **Terminal mismatch** (tool loop, structured repair, retry, fallback) → Segment identity resets accumulated live text per provider call and the authoritative terminal result replaces it before success; tests cover each reset path.

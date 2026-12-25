@@ -170,7 +170,7 @@ describe('omp adapter', () => {
       HarnessInvocationError,
     );
     expect(createOmpAdapter().capabilities().streaming).toBe(true);
-    expect(createOmpAdapter().capabilities()).not.toHaveProperty('reasoningStream');
+    expect(createOmpAdapter().capabilities().reasoningStream).toBe(true);
   });
 
   test('probes status/auth and gates MCP capability on version', async () => {
@@ -478,7 +478,7 @@ function emitActualTurn(
 }
 
 describe('omp workspace rpc streaming', () => {
-  test('streams text deltas, suppresses duplicate full-message text and hides reasoning', async () => {
+  test('streams text and reasoning deltas, suppressing duplicate full-message text', async () => {
     const port = new FakePort();
     port.onSpawn = (record) => {
       queueMicrotask(() => {
@@ -518,7 +518,7 @@ describe('omp workspace rpc streaming', () => {
     };
     const adapter = createOmpAdapter({ mode: 'rpc' });
     expect(adapter.capabilities().streaming).toBe(true);
-    expect(adapter.capabilities()).not.toHaveProperty('reasoningStream');
+    expect(adapter.capabilities().reasoningStream).toBe(true);
     const result = await adapter.run(
       { ...baseTask, preapproved: [], mcpEndpoint: undefined },
       { port },
@@ -536,8 +536,10 @@ describe('omp workspace rpc streaming', () => {
       { type: 'output', delta: 'po' },
       { type: 'output', delta: 'ng' },
     ]);
-    expect(result.events.some((event) => event.type === 'reasoning')).toBe(false);
-    expect(JSON.stringify(result.events)).not.toContain('hidden');
+    expect(result.events.filter((event) => event.type === 'reasoning')).toEqual([
+      { type: 'reasoning', delta: 'hidden reasoning' },
+    ]);
+    expect(result.final?.text).not.toContain('hidden');
   });
 });
 
@@ -626,7 +628,7 @@ describe('omp no_tools CLI compatibility', () => {
     expect(() => extraArgs.buildInvocation(task)).toThrow(HarnessInvocationError);
   });
 
-  test('parses actual headless JSONL final text, usage and ignores hidden reasoning', async () => {
+  test('parses actual headless JSONL final text, usage and streams reasoning separately', async () => {
     const port = new FakePort();
     const assistant = actualAssistantMessage('pong', { thinking: 'hidden reasoning' });
     port.onSpawn = (record) => {
@@ -665,12 +667,18 @@ describe('omp no_tools CLI compatibility', () => {
     expect(events).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ type: 'output', delta: 'pong' }),
+        expect.objectContaining({ type: 'reasoning', delta: 'hidden reasoning' }),
         expect.objectContaining({ type: 'usage' }),
         expect.objectContaining({ type: 'final', text: 'pong' }),
       ]),
     );
-    expect(events.filter((event) => event.type === 'output')).toHaveLength(1);
-    expect(JSON.stringify(events)).not.toContain('hidden');
+    expect(events.filter((event) => event.type === 'output')).toEqual([
+      { type: 'output', delta: 'pong' },
+    ]);
+    expect(events.filter((event) => event.type === 'reasoning')).toEqual([
+      { type: 'reasoning', delta: 'hidden reasoning' },
+    ]);
+    expect(result.final?.text).toBe('pong');
     expect(port.spawns[1]!.child.stdin.writes.join('')).toBe('Check my understanding');
   });
 
@@ -720,7 +728,10 @@ describe('omp no_tools CLI compatibility', () => {
     expect(result.ok).toBe(true);
     expect(result.final?.text).toBe('pong');
     expect(result.usage.inputTokens).toBe(125);
-    expect(JSON.stringify(result.events)).not.toContain('hidden');
+    expect(result.events).toEqual(
+      expect.arrayContaining([{ type: 'reasoning', delta: 'hidden reasoning' }]),
+    );
+    expect(result.final?.text).not.toContain('hidden');
     expect(port.spawns[1]!.child.stdin.ended).toBe(true);
 
     const errorPort = new FakePort();
