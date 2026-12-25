@@ -200,13 +200,13 @@ Persisted session data and storage MUST NOT contain reasoning, transient live st
 
 ### Requirement: Crash-safe versioned session store
 
-The session store SHALL be versioned and crash-safe. An interrupted append MUST leave the previous committed transcript readable and repair an incomplete trailing record without inventing content. A store or session that cannot be read or has an unsupported future version MUST fail safely without overwriting data.
+The session store SHALL be versioned and crash-safe. An interrupted commit MUST roll back without inventing content, leave the previous committed transcript readable, and preserve committed turns across restarts. A store or session that cannot be read or has an unsupported future version MUST fail safely without overwriting data.
 
-#### Scenario: Truncated trailing record is repaired
+#### Scenario: Interrupted commit is discarded
 
-- **GIVEN** the daemon stops while writing a trailing transcript record
+- **GIVEN** the daemon stops while committing a turn to the session store
 - **WHEN** it starts again
-- **THEN** all earlier committed records are readable and the incomplete trailing record is discarded without fabricating a message
+- **THEN** all earlier committed turns are readable and the incomplete turn is absent without fabricating a message
 
 #### Scenario: Future store version is refused safely
 
@@ -216,6 +216,6 @@ The session store SHALL be versioned and crash-safe. An interrupted append MUST 
 
 #### Scenario: Unreadable session reports a safe error
 
-- **GIVEN** one saved session record is corrupt
+- **GIVEN** one saved session record is malformed
 - **WHEN** the client opens that session
 - **THEN** the workspace shows a safe load failure instead of an empty saved transcript, while other sessions remain usable

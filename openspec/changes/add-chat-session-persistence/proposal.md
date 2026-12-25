@@ -27,7 +27,7 @@ Chat sessions and transcripts currently live only in app memory, so restarting t
 
 ## Impact
 
-Affects the LLM protocol schemas and sync resources, daemon session storage and LLM task/session coordination, client LLM stream bindings, the app workspace source and shell model, shared sidebar/transcript UI controls and copy, browser and daemon tests, and `docs/design.md`. The change adds a versioned local session store under the daemon LLM data directory; there is no previously persisted chat data to migrate. Provider configuration and secret storage stay unchanged.
+Affects the LLM protocol schemas and sync resources, daemon session storage and LLM task/session coordination, client LLM stream bindings, the app workspace source and shell model, shared sidebar/transcript UI controls and copy, browser and daemon tests, and `docs/design.md`. It depends on `add-daemon-database` landing first and registers a `chat-sessions` schema module in the shared `daemon.db`; there is no previously persisted chat data to migrate. Provider configuration and secret storage stay unchanged.
 
 Paseo at commit `64a9667510e356448b472657ece0254f2af563a1` is the behavioral reference for daemon-owned agent records, append-only timeline history, paged fetch and catch-up, durable fork checkpoints and delete semantics. Upstream paths and the adaptation boundary are recorded in `design.md`. No Paseo source is copied by this plan; if implementation adapts Paseo files, it MUST carry the Apache-2.0 modification header and add them to `THIRD_PARTY_NOTICES.md`.
 

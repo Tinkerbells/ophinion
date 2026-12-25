@@ -88,6 +88,11 @@ transaction; disabling a plugin never leaves the core inconsistent.
 - **The journal is the source of truth.** Attempts, feedback, graph edits, and user answers are
   append-only events. Everything else (mastery, queue, plan, statistics) is derived and recomputable
   from the journal.
+- **New daemon-owned state has one transactional database.** Daemon state other than the learning
+  journal and existing LLM files (starting with persisted chat sessions) lives in a shared local
+  SQLite database at `<dataDir>/daemon.db` with named schema modules, forward-only migrations,
+  owner-only files, write-ahead logging, full-sync durability and pre-upgrade backups. Existing
+  learning and LLM stores are not migrated by this layer.
 - **One writer — the daemon.** A client sends an intent (transaction), the daemon validates
   and records it. This removes distributed consistency and cache races.
 - **The cache is not a separate layer but derived state in daemon memory.** No invalidation needed:
@@ -202,6 +207,11 @@ the loop is available without network and whether recorded attempts are lost.
   starting and refuses to work on a newer version than it knows. Backup export records its format
   and data-schema version; another binary refuses backups from a newer format or schema before
   touching its store.
+- The shared daemon database records each schema module's version and minimum-reader version and
+  refuses to open a database changed by a newer daemon before writing to it. Before applying
+  pending migrations to an existing database it writes and verifies a pre-upgrade backup beside
+  the database; a failed backup aborts the migration. A brand-new empty database initializes
+  without a backup, and existing learning/LLM store backups remain separate.
 - Before a forward migration the daemon preserves the pre-upgrade raw snapshot and journal
   untouched, and a pre-migration backup can be exported for restore into a clean directory.
 - A broken upgrade rolls back to the pre-migration snapshot and untouched journal with the previous
