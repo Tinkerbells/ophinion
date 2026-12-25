@@ -229,7 +229,7 @@ export async function removeConceptFromDaemon(
         requestId: 'helper-hello',
         clientId: 'practice-browser-helper',
         token,
-        protocolVersion: 1,
+        protocolVersion: 2,
       }),
     );
   });
