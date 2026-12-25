@@ -168,6 +168,13 @@
       "source": "ibelick/skills",
       "sourceType": "github"
     },
+    "data-structures": {
+      "commit": "ab13efe6c7ce56e8d576a3b7e42b90d408b68375",
+      "computedHash": "b282b82ea24ab3c0f57d82b36836f3546b055552927cdb7953d0e2abbbd098c6",
+      "skillPath": "skills/data-structures/SKILL.md",
+      "source": "metarhia/metaskills",
+      "sourceType": "github"
+    },
     "device-frames": {
       "commit": "301548b627b2415413756e85203f1cd1d47b77b4",
       "computedHash": "fb373ad850c221c406bd44eb1126a2cacabc8a48741f18264e7f9f8d73be1499",
@@ -180,6 +187,13 @@
       "computedHash": "04a0079d8c7ffa2223872da7ec4422608ceefa5e07b714355ed9b7000c028b3d",
       "skillPath": "skills/emil-design-eng/SKILL.md",
       "source": "emilkowalski/skills",
+      "sourceType": "github"
+    },
+    "error-handling": {
+      "commit": "ab13efe6c7ce56e8d576a3b7e42b90d408b68375",
+      "computedHash": "c74a21042ea283e023242a72a83eb6e83a25b80cdade903625694cc160dba45e",
+      "skillPath": "skills/error-handling/SKILL.md",
+      "source": "metarhia/metaskills",
       "sourceType": "github"
     },
     "explain-interface": {
@@ -287,6 +301,13 @@
       "source": "emilkowalski/skills",
       "sourceType": "github"
     },
+    "js-data-structures": {
+      "commit": "ab13efe6c7ce56e8d576a3b7e42b90d408b68375",
+      "computedHash": "ad44bad83dfc5d76de21d6c0ee7e2296b92a356d49dbe8818388610577ae18c8",
+      "skillPath": "skills/js-data-structures/SKILL.md",
+      "source": "metarhia/metaskills",
+      "sourceType": "github"
+    },
     "learn-taste": {
       "commit": "82d613b20ae1ef6e8c1951232d8f8edabf784f95",
       "computedHash": "0aab0d9315aa10e211c3a43b66d8bf5924257777767e483773f2409576ccab83",
@@ -320,6 +341,13 @@
       "computedHash": "b8eca0ce8c383c942935963a91444bf35be8cf5e853eabf5f92e34ad0cba07c6",
       "skillPath": "skills/prototype/SKILL.md",
       "source": "emilkowalski/skills",
+      "sourceType": "github"
+    },
+    "refactoring-guru-techniques": {
+      "commit": "0856c5419acb6f71610fb449a75ca5b6e395154b",
+      "computedHash": "0ef640bf753bfe04666dd794095dac97521e14b7f97beaf8d7a1f5d7df0ce4fc",
+      "skillPath": "SKILL.md",
+      "source": "gztchan/refactoring-guru-skill",
       "sourceType": "github"
     },
     "refine-taste": {
