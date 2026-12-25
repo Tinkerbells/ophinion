@@ -864,6 +864,45 @@ describe('ShellModel chat turns', () => {
     ).toEqual(['Answer', 'Second answer']);
   });
 
+  test('keeps reasoning activity monotonic across answer text and interleaved updates', async () => {
+    const source = new ReplySource();
+    source.hold = true;
+    const frames = manualFrames();
+    const shell = new ShellModel(source, { scheduleFrame: frames.schedule });
+    shell.updateModelCatalog([MODEL_A]);
+    const session = shell.newSession();
+    shell.setDraft(session, 'Reasoning order');
+    const sending = shell.send();
+    const observer = source.sent[0]?.observer;
+
+    observer?.onUpdate(turnUpdate({ seq: 1, text: '', reasoning: 'Thought' }));
+    frames.flushAll();
+    const messageId = shell.activeStreamingMessage?.id ?? '';
+    expect(shell.activeStreamingMessage?.reasoningActive).toBe(true);
+    expect(shell.isReasoningExpanded(messageId)).toBe(true);
+
+    observer?.onUpdate(turnUpdate({ seq: 2, text: 'Answer starts', reasoning: 'Thought' }));
+    frames.flushAll();
+    expect(shell.activeStreamingMessage?.reasoningActive).toBeUndefined();
+    expect(shell.isReasoningExpanded(messageId)).toBe(true);
+
+    observer?.onUpdate(turnUpdate({ seq: 3, text: '', reasoning: 'Thought later' }));
+    frames.flushAll();
+    expect(shell.activeStreamingMessage?.reasoningActive).toBeUndefined();
+    expect(shell.activeStreamingMessage?.reasoning).toBe('Thought later');
+
+    source.resolveNext('Final answer');
+    await sending;
+    expect(shell.isReasoningExpanded(messageId)).toBe(false);
+    expect(shell.messagesFor(session)[1]).toMatchObject({
+      id: messageId,
+      text: 'Final answer',
+      reasoning: 'Thought later',
+      status: 'completed',
+    });
+    expect(shell.messagesFor(session)[1]?.reasoningActive).toBeUndefined();
+  });
+
   test('preserves transcripts and drafts across session switches without persistence', async () => {
     const source = new ReplySource();
     const shell = new ShellModel(source);

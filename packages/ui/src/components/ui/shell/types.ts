@@ -12,6 +12,12 @@ export interface ShellMessage {
   readonly attachments?: readonly ComposerAttachment[];
   /** Displayable reasoning kept separate from answer text, copy and history. */
   readonly reasoning?: string;
+  /**
+   * True only while reasoning is actively streaming before answer text starts. Once answer text
+   * arrives or the turn settles this is absent, keeping the coarse Thinking/Reasoning label
+   * monotonic even if a provider interleaves later reasoning deltas.
+   */
+  readonly reasoningActive?: boolean;
   /** Assistant turn state; absent on settled final-only or loaded history messages. */
   readonly status?: ShellMessageStatus;
 }

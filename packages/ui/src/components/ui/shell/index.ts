@@ -5,6 +5,7 @@ export * from './composer-input';
 export * from './layout';
 export * from './model-picker';
 export * from './model-selector';
+export * from './reasoning-block';
 export * from './reasoning-label';
 export * from './registry';
 export * from './safe-reason';

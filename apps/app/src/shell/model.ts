@@ -76,6 +76,8 @@ interface StreamingTurn {
   reasoning: string;
   truncated: boolean;
   hasContent: boolean;
+  /** Sticky once answer text arrives so reasoning labels never flap on interleaved deltas. */
+  answerStarted: boolean;
   pendingUpdate: WorkspaceTurnUpdate | null;
   cancelFrame: (() => void) | null;
   stopped: boolean;
@@ -149,6 +151,7 @@ function createStreamingTurn(): StreamingTurn {
     reasoning: '',
     truncated: false,
     hasContent: false,
+    answerStarted: false,
     pendingUpdate: null,
     cancelFrame: null,
     stopped: false,
@@ -192,6 +195,8 @@ export class ShellModel {
   private readonly source: WorkspaceSource;
   private readonly scheduleFrame: (callback: () => void) => () => void;
   private readonly reasoningExpansion = observable.map<string, boolean>();
+  /** Ids currently shown as an in-progress streaming message; O(1) default expansion lookup. */
+  private readonly streamingMessageIds = new Set<string>();
   private readonly localSessionIds = new Set<string>();
   private readonly sendControllers = new Map<string, AbortController>();
   private readonly pendingSends = new Map<string, PendingSend>();
@@ -582,7 +587,7 @@ export class ShellModel {
   isReasoningExpanded(messageId: string): boolean {
     const explicit = this.reasoningExpansion.get(messageId);
     if (explicit !== undefined) return explicit;
-    return this.findMessage(messageId)?.status === 'streaming';
+    return this.streamingMessageIds.has(messageId);
   }
 
   setReasoningExpanded(messageId: string, expanded: boolean): void {
@@ -772,6 +777,7 @@ export class ShellModel {
     this.acceptedAttachments.clear();
     this.sessionAttachments.clear();
     this.reasoningExpansion.clear();
+    this.streamingMessageIds.clear();
     this.homeAttachments = EMPTY_ATTACHMENTS;
     for (const id of this.sessionData.keys()) {
       this.patchSession(id, {
@@ -1176,6 +1182,7 @@ export class ShellModel {
     stream.reasoning = update.reasoning;
     stream.truncated = update.truncated;
     stream.hasContent = update.text.length > 0 || update.reasoning.length > 0;
+    if (update.text.length > 0) stream.answerStarted = true;
     if (stream.hasContent && stream.messageId === null) {
       stream.messageId = this.nextMessageId(this.entryFor(id).messages);
     }
@@ -1191,6 +1198,7 @@ export class ShellModel {
     stream.reasoning = update.reasoning;
     stream.truncated = update.truncated;
     stream.hasContent = update.text.length > 0 || update.reasoning.length > 0;
+    if (update.text.length > 0) stream.answerStarted = true;
   }
 
   private scheduleTurnFlush(id: string, pending: PendingSend): void {
@@ -1213,6 +1221,7 @@ export class ShellModel {
       if (!this.isCurrentSend(id, pending.controller)) return;
       if (stream.finished || stream.stopped) return;
       if (update.text.length === 0 && update.reasoning.length === 0) {
+        if (stream.messageId !== null) this.streamingMessageIds.delete(stream.messageId);
         this.patchSession(id, { streamingMessage: null });
         return;
       }
@@ -1223,8 +1232,10 @@ export class ShellModel {
         role: 'assistant',
         text: update.text,
         ...(update.reasoning.length > 0 ? { reasoning: update.reasoning } : {}),
+        ...(update.reasoning.length > 0 && !stream.answerStarted ? { reasoningActive: true } : {}),
         status: 'streaming',
       };
+      this.streamingMessageIds.add(messageId);
       this.patchSession(id, { streamingMessage: message });
     });
   }
@@ -1240,6 +1251,7 @@ export class ShellModel {
     stream.pendingUpdate = null;
     stream.finished = true;
     stream.stopped = stopped;
+    if (stream.messageId !== null) this.streamingMessageIds.delete(stream.messageId);
   }
 
   private stopPendingTurn(id: string, pending: PendingSend): readonly ShellMessage[] | null {
@@ -1271,14 +1283,5 @@ export class ShellModel {
       });
     }
     return history;
-  }
-
-  private findMessage(messageId: string): ShellMessage | undefined {
-    for (const entry of this.sessionData.values()) {
-      if (entry.streamingMessage?.id === messageId) return entry.streamingMessage;
-      const found = entry.messages.find((message) => message.id === messageId);
-      if (found !== undefined) return found;
-    }
-    return undefined;
   }
 }

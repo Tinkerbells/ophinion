@@ -1,6 +1,6 @@
 // New file (not derived from Paseo): shared route for the session workspace and session links.
 
-import { useEffect, type ReactNode } from 'react';
+import { useCallback, useEffect, type ReactNode } from 'react';
 import { observer } from 'mobx-react-lite';
 import { useRouter } from 'expo-router';
 import PanelRight from 'lucide-react-native/icons/panel-right';
@@ -98,19 +98,34 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
   const router = useRouter();
   const openers = useShellOpeners();
   const colors = useTheme();
+  const messages = model.activeSessionMessages;
+  const streamingMessage = model.activeStreamingMessage;
+  // Read expansion entries during the observer render so toggling a disclosure re-renders.
+  for (const message of messages) {
+    if (message.reasoning !== undefined) model.isReasoningExpanded(message.id);
+  }
+  if (streamingMessage?.reasoning !== undefined) {
+    model.isReasoningExpanded(streamingMessage.id);
+  }
   const send = () => {
     if (model.activeSessionId === id) void model.send();
   };
-  const forkFromMessage = (messageId: string) => {
-    const forkId = model.forkSession(id, messageId);
-    if (forkId === null) return;
-    router.navigate(`/sessions/${forkId}`);
-  };
+  const forkFromMessage = useCallback(
+    (messageId: string) => {
+      const forkId = model.forkSession(id, messageId);
+      if (forkId === null) return;
+      router.navigate(`/sessions/${forkId}`);
+    },
+    [id, model, router],
+  );
   return (
     <SessionWorkspace
       title={model.activeSessionTitle ?? 'New session'}
-      messages={model.activeSessionMessages}
+      messages={messages}
       pendingMessage={model.activePendingMessage}
+      streamingMessage={streamingMessage}
+      isReasoningExpanded={(messageId) => model.isReasoningExpanded(messageId)}
+      onToggleReasoningExpanded={model.toggleReasoningExpanded}
       actions={
         <IconButton
           ref={openers?.context}

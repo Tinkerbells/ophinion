@@ -54,6 +54,8 @@ Adapted locations:
 - `apps/app/src/shell/model-settings/provider-detail.tsx` (provider detail header, status/diagnostic sections, controls and removal confirmation adapted from `packages/app/src/provider-settings/internal/provider-detail.tsx`, `provider-detail-page.tsx`, `provider-detail-sheet.tsx`, `provider-notice.tsx` and `provider-refresh.tsx`)
 - `apps/app/src/shell/model-settings/model-browser.tsx` (provider-grouped searchable model list adapted from `packages/app/src/provider-selection/model-catalog.ts` and `provider-selection.ts`)
 - `apps/app/src/shell/model-settings/default-route-form.tsx` (default provider/model selection and save validation adapted from `packages/app/src/provider-settings/internal/provider-detail.tsx` and `provider-refresh.tsx`)
+- `packages/ui/src/components/ui/shell/text-reveal.ts` (paced reveal step, frame cadence, whole-first-sight, grapheme-safe boundary clamping, trailing-cluster withholding and completion snap adapted from `packages/app/src/agent-stream/text-reveal.ts`; markdown parsing and closing-fence withholding removed for the plain-text transcript)
+- `packages/ui/src/components/ui/shell/use-revealed-text.ts` (frame-clock reveal binding adapted from `packages/app/src/hooks/use-revealed-text.ts`; reduced-motion and missing-`requestAnimationFrame` whole rendering and segment-prefix resets added)
 
 Every adapted file carries an Apache-2.0 copyright and modification notice. Paseo's
 third-party components are not copied into this repository. No Paseo names, logos,

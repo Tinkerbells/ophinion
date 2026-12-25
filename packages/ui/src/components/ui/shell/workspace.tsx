@@ -19,7 +19,7 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   ScrollView,
@@ -37,13 +37,15 @@ import { useReducedMotion } from '../../../motion';
 import { useTheme } from '../../../theme';
 import { metrics, shellMetrics, spacing, typography } from '../../../tokens';
 import { IconButton } from '../controls/button';
-import { EmptyState } from '../feedback';
-import { Text } from '../layout';
+import { EmptyState, StatusBadge } from '../feedback';
+import { Inline, Text } from '../layout';
 import { Composer } from './composer';
 import type { ComposerAttachment } from './composer-attachments';
 import type { ComposerRetryTarget } from './composer';
 import { CONVERSATION_MAX_WIDTH, resolveConversationColumnWidth } from './layout';
 import { MessageActions } from './message-actions';
+import { ReasoningBlock } from './reasoning-block';
+import { useRevealedText } from './use-revealed-text';
 import { useShellConversationWidth, useShellOpeners } from './shell-frame';
 import {
   createReadingAnchor,
@@ -159,6 +161,8 @@ export function ShellTopBar({ title, sidebarOpen, onToggleSidebar, actions }: Sh
 interface TranscriptMessageProps {
   readonly message: ShellMessage;
   readonly pending?: boolean;
+  readonly reasoningExpanded?: boolean;
+  readonly onToggleReasoning?: (messageId: string, expanded: boolean) => void;
   readonly onForkMessage?: (messageId: string) => void;
   readonly onRowLayout?: (id: string, event: LayoutChangeEvent) => void;
 }
@@ -185,47 +189,113 @@ function MessageAttachments({ attachments }: MessageAttachmentsProps) {
   );
 }
 
-function TranscriptMessage({
+function transcriptAccessibilityLabel(message: ShellMessage): string {
+  const label = ROLE_LABELS[message.role];
+  const textLabel = message.text.length > 0 ? `${label}: ${message.text}` : label;
+  const attachments = message.attachments ?? [];
+  if (attachments.length === 0) return textLabel;
+  const names = attachments.map((attachment) => attachment.name).join(', ');
+  return `${textLabel}. Attachments: ${names}`;
+}
+
+interface MessageBodyProps {
+  readonly message: ShellMessage;
+  readonly text: string;
+  readonly reasoningExpanded: boolean;
+  readonly onToggleReasoning?: (messageId: string, expanded: boolean) => void;
+}
+
+function MessageBody({ message, text, reasoningExpanded, onToggleReasoning }: MessageBodyProps) {
+  const attachments = message.attachments ?? [];
+  if (message.role === 'learner') {
+    return (
+      <View className="max-w-full break-words rounded-xl bg-messageUser p-4">
+        <View className="gap-2">
+          <MessageAttachments attachments={attachments} />
+          <Text variant="body">{text}</Text>
+        </View>
+      </View>
+    );
+  }
+  const reasoning = message.reasoning ?? '';
+  // ShellModel sets reasoningActive only while reasoning streams before answer text. The label
+  // transitions once from Thinking to Reasoning and never flaps on interleaved reasoning.
+  const reasoningStreaming = message.reasoningActive === true;
+  return (
+    <View className="max-w-full items-start gap-2">
+      <MessageAttachments attachments={attachments} />
+      {reasoning.length > 0 ? (
+        <ReasoningBlock
+          messageId={message.id}
+          reasoning={reasoning}
+          streaming={reasoningStreaming}
+          expanded={reasoningExpanded}
+          onToggle={(messageId) => onToggleReasoning?.(messageId, reasoningExpanded)}
+        />
+      ) : null}
+      {text.length > 0 ? (
+        <View className="max-w-full" testID={`message-answer-${message.id}`}>
+          <Text variant="body" measure>
+            {text}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+interface MessageFooterProps {
+  readonly message: ShellMessage;
+  readonly settled: boolean;
+  readonly onForkMessage?: (messageId: string) => void;
+}
+
+function MessageFooter({ message, settled, onForkMessage }: MessageFooterProps) {
+  if (!settled) return null;
+  const showActions =
+    message.text.trim().length > 0 || (message.role === 'assistant' && onForkMessage !== undefined);
+  if (message.status !== 'stopped' && !showActions) return null;
+  return (
+    <Inline gap={2}>
+      {message.status === 'stopped' ? <StatusBadge label="Stopped" /> : null}
+      {showActions ? <MessageActions message={message} onForkMessage={onForkMessage} /> : null}
+    </Inline>
+  );
+}
+
+const TranscriptMessage = memo(function TranscriptMessage({
   message,
   pending = false,
+  reasoningExpanded = false,
+  onToggleReasoning,
   onForkMessage,
   onRowLayout,
 }: TranscriptMessageProps) {
   const learner = message.role === 'learner';
-  const label = ROLE_LABELS[message.role];
-  const attachments = message.attachments ?? [];
-  const attachmentNames = attachments.map((attachment) => attachment.name).join(', ');
-  const accessibilityLabel =
-    attachments.length === 0
-      ? `${label}: ${message.text}`
-      : `${label}: ${message.text}. Attachments: ${attachmentNames}`;
+  const streaming = message.status === 'streaming';
+  const revealedText = useRevealedText(message.text, streaming ? 'streaming' : 'complete');
 
   return (
     <View
       role="article"
-      accessibilityLabel={accessibilityLabel}
+      accessibilityLabel={transcriptAccessibilityLabel(message)}
       className={learner ? 'max-w-full items-end gap-1' : 'max-w-full items-start gap-1'}
       onLayout={onRowLayout ? (event) => onRowLayout(message.id, event) : undefined}
     >
-      {learner ? (
-        <View className="max-w-full break-words rounded-xl bg-messageUser p-4">
-          <View className="gap-2">
-            <MessageAttachments attachments={attachments} />
-            <Text variant="body">{message.text}</Text>
-          </View>
-        </View>
-      ) : (
-        <View className="max-w-full items-start gap-2">
-          <MessageAttachments attachments={attachments} />
-          <Text variant="body" measure>
-            {message.text}
-          </Text>
-        </View>
-      )}
-      {pending ? null : <MessageActions message={message} onForkMessage={onForkMessage} />}
+      <MessageBody
+        message={message}
+        text={revealedText}
+        reasoningExpanded={reasoningExpanded}
+        onToggleReasoning={onToggleReasoning}
+      />
+      <MessageFooter
+        message={message}
+        settled={!pending && !streaming}
+        onForkMessage={onForkMessage}
+      />
     </View>
   );
-}
+});
 
 function WorkingIndicator() {
   const colors = useTheme();
@@ -258,6 +328,12 @@ export interface SessionWorkspaceProps {
   messages: readonly ShellMessage[];
   /** Learner turn shown while its reply is still being generated. */
   pendingMessage?: ShellMessage | null;
+  /** In-progress assistant turn rendered after the pending learner turn. */
+  streamingMessage?: ShellMessage | null;
+  /** Reads reasoning disclosure state keyed by message id; defaults to streaming-expanded. */
+  isReasoningExpanded?: (messageId: string) => boolean;
+  /** Toggles reasoning disclosure state keyed by message id. */
+  onToggleReasoningExpanded?: (messageId: string) => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   actions?: ReactNode;
@@ -285,6 +361,9 @@ export function SessionWorkspace({
   title,
   messages,
   pendingMessage = null,
+  streamingMessage = null,
+  isReasoningExpanded,
+  onToggleReasoningExpanded,
   sidebarOpen,
   onToggleSidebar,
   actions,
@@ -316,6 +395,9 @@ export function SessionWorkspace({
       : { width: '100%' as const, maxWidth: CONVERSATION_MAX_WIDTH };
   const transcriptRef = useRef<ScrollView>(null);
   const [anchor] = useState<ReadingAnchor>(createReadingAnchor);
+  const [localReasoningExpansion, setLocalReasoningExpansion] = useState<
+    ReadonlyMap<string, boolean>
+  >(() => new Map());
   const rowsRef = useRef(new Map<string, { readonly y: number; readonly height: number }>());
   const rowsCacheRef = useRef<readonly TranscriptRow[]>([]);
   const columnTopRef = useRef(0);
@@ -326,10 +408,17 @@ export function SessionWorkspace({
   const suppressScrollRef = useRef(false);
   const suppressFrameRef = useRef<number | null>(null);
   const reconcileFrameRef = useRef<number | null>(null);
+  const disclosureHoldRef = useRef<{
+    readonly id: string;
+    readonly offset: number;
+    remainingFrames: number;
+  } | null>(null);
+  const reconcileRef = useRef<() => void>(() => undefined);
   const previousMessagesRef = useRef(messages);
-  const empty = messages.length === 0 && pendingMessage === null && !busy;
+  const empty =
+    messages.length === 0 && pendingMessage === null && streamingMessage === null && !busy;
 
-  function refreshRows(): readonly TranscriptRow[] {
+  const refreshRows = useCallback((): readonly TranscriptRow[] => {
     const columnTop = columnTopRef.current;
     rowsCacheRef.current = Array.from(rowsRef.current, ([id, row]) => ({
       id,
@@ -337,33 +426,72 @@ export function SessionWorkspace({
       height: row.height,
     })).sort((left, right) => left.top - right.top);
     return rowsCacheRef.current;
-  }
+  }, []);
 
-  function releaseSuppression() {
+  const releaseSuppression = useCallback(() => {
     if (suppressFrameRef.current !== null) cancelAnimationFrame(suppressFrameRef.current);
     suppressFrameRef.current = requestAnimationFrame(() => {
       suppressFrameRef.current = null;
       suppressScrollRef.current = false;
     });
-  }
+  }, []);
 
-  function applyScroll(y: number) {
-    const next = Math.max(0, y);
-    suppressScrollRef.current = true;
-    scrollTopRef.current = next;
-    transcriptRef.current?.scrollTo({ y: next, animated: false });
-    releaseSuppression();
-  }
+  const applyScroll = useCallback(
+    (y: number) => {
+      const next = Math.max(0, y);
+      suppressScrollRef.current = true;
+      scrollTopRef.current = next;
+      transcriptRef.current?.scrollTo({ y: next, animated: false });
+      releaseSuppression();
+    },
+    [releaseSuppression],
+  );
 
-  function applyScrollToEnd() {
+  const applyScrollToEnd = useCallback(() => {
     suppressScrollRef.current = true;
     scrollTopRef.current = Math.max(0, contentHeightRef.current - viewportHeightRef.current);
     transcriptRef.current?.scrollToEnd({ animated: false });
     releaseSuppression();
-  }
+  }, [releaseSuppression]);
 
-  function reconcile() {
+  const scheduleReconcile = useCallback(() => {
+    if (reconcileFrameRef.current !== null) return;
+    reconcileFrameRef.current = requestAnimationFrame(() => reconcileRef.current());
+  }, []);
+
+  const applyDisclosureHold = useCallback((): boolean => {
+    const hold = disclosureHoldRef.current;
+    if (hold === null) return false;
+    const row = rowsCacheRef.current.find((candidate) => candidate.id === hold.id);
+    if (row !== undefined) {
+      const maxScroll = Math.max(0, contentHeightRef.current - viewportHeightRef.current);
+      const target = Math.min(maxScroll, Math.max(0, row.top + hold.offset));
+      if (Math.abs(target - scrollTopRef.current) > 0.5) applyScroll(target);
+      else scrollTopRef.current = target;
+    }
+    hold.remainingFrames -= 1;
+    if (hold.remainingFrames > 0) {
+      scheduleReconcile();
+      return true;
+    }
+    disclosureHoldRef.current = null;
+    const near = isNearBottom(
+      distanceFromBottom({
+        contentHeight: contentHeightRef.current,
+        viewportHeight: viewportHeightRef.current,
+        scrollTop: scrollTopRef.current,
+      }),
+      FOLLOW_BOTTOM_THRESHOLD,
+    );
+    followingRef.current = near;
+    if (near) anchor.reset();
+    else anchor.scroll(rowsCacheRef.current, scrollTopRef.current);
+    return true;
+  }, [anchor, applyScroll, scheduleReconcile]);
+
+  const reconcile = useCallback(() => {
     reconcileFrameRef.current = null;
+    if (applyDisclosureHold()) return;
     if (followingRef.current) {
       applyScrollToEnd();
       return;
@@ -374,53 +502,98 @@ export function SessionWorkspace({
       return;
     }
     scrollTopRef.current = corrected;
-  }
+  }, [anchor, applyDisclosureHold, applyScroll, applyScrollToEnd]);
+  reconcileRef.current = reconcile;
 
-  function scheduleReconcile() {
-    if (reconcileFrameRef.current !== null) return;
-    reconcileFrameRef.current = requestAnimationFrame(reconcile);
-  }
+  const handleRowLayout = useCallback(
+    (id: string, event: LayoutChangeEvent) => {
+      const { y, height } = event.nativeEvent.layout;
+      const previous = rowsRef.current.get(id);
+      if (previous !== undefined && previous.y === y && previous.height === height) return;
+      rowsRef.current.set(id, { y, height });
+      refreshRows();
+      const hold = disclosureHoldRef.current;
+      if (hold !== null) hold.remainingFrames = Math.max(hold.remainingFrames, 2);
+      scheduleReconcile();
+    },
+    [refreshRows, scheduleReconcile],
+  );
 
-  function handleRowLayout(id: string, event: LayoutChangeEvent) {
-    const { y, height } = event.nativeEvent.layout;
-    const previous = rowsRef.current.get(id);
-    if (previous !== undefined && previous.y === y && previous.height === height) return;
-    rowsRef.current.set(id, { y, height });
-    refreshRows();
-    scheduleReconcile();
-  }
+  const handleColumnLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const { y } = event.nativeEvent.layout;
+      if (columnTopRef.current === y) return;
+      columnTopRef.current = y;
+      refreshRows();
+      scheduleReconcile();
+    },
+    [refreshRows, scheduleReconcile],
+  );
 
-  function handleColumnLayout(event: LayoutChangeEvent) {
-    const { y } = event.nativeEvent.layout;
-    if (columnTopRef.current === y) return;
-    columnTopRef.current = y;
-    refreshRows();
-    scheduleReconcile();
-  }
+  const handleScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+      contentHeightRef.current = contentSize.height;
+      viewportHeightRef.current = layoutMeasurement.height;
+      const offset = contentOffset.y;
+      // Ignore only our own scroll. A reader can move away before the next animation frame.
+      if (suppressScrollRef.current && Math.abs(offset - scrollTopRef.current) <= 0.5) return;
+      disclosureHoldRef.current = null;
+      scrollTopRef.current = offset;
+      const distance = distanceFromBottom({
+        contentHeight: contentSize.height,
+        viewportHeight: layoutMeasurement.height,
+        scrollTop: offset,
+      });
+      const near = isNearBottom(distance, FOLLOW_BOTTOM_THRESHOLD);
+      followingRef.current = near;
+      if (near) anchor.reset();
+      else anchor.scroll(rowsCacheRef.current, offset);
+    },
+    [anchor],
+  );
 
-  function handleScroll(event: NativeSyntheticEvent<NativeScrollEvent>) {
-    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-    contentHeightRef.current = contentSize.height;
-    viewportHeightRef.current = layoutMeasurement.height;
-    const offset = contentOffset.y;
-    // Ignore only our own scroll. A reader can move away before the next animation frame.
-    if (suppressScrollRef.current && Math.abs(offset - scrollTopRef.current) <= 0.5) return;
-    scrollTopRef.current = offset;
-    const distance = distanceFromBottom({
-      contentHeight: contentSize.height,
-      viewportHeight: layoutMeasurement.height,
-      scrollTop: offset,
-    });
-    const near = isNearBottom(distance, FOLLOW_BOTTOM_THRESHOLD);
-    followingRef.current = near;
-    if (near) anchor.reset();
-    else anchor.scroll(rowsCacheRef.current, offset);
-  }
+  const handleContentSizeChange = useCallback(
+    (_width: number, height: number) => {
+      contentHeightRef.current = height;
+      const hold = disclosureHoldRef.current;
+      if (hold !== null) hold.remainingFrames = Math.max(hold.remainingFrames, 2);
+      if (followingRef.current) applyScrollToEnd();
+      else scheduleReconcile();
+    },
+    [applyScrollToEnd, scheduleReconcile],
+  );
 
-  function handleContentSizeChange(_width: number, height: number) {
-    contentHeightRef.current = height;
-    if (followingRef.current) applyScrollToEnd();
-    else scheduleReconcile();
+  const handleToggleReasoning = useCallback(
+    (messageId: string, expanded: boolean) => {
+      const row = rowsRef.current.get(messageId);
+      if (row !== undefined) {
+        disclosureHoldRef.current = {
+          id: messageId,
+          offset: scrollTopRef.current - (columnTopRef.current + row.y),
+          remainingFrames: 3,
+        };
+        followingRef.current = false;
+      }
+      if (onToggleReasoningExpanded !== undefined) {
+        onToggleReasoningExpanded(messageId);
+      } else {
+        setLocalReasoningExpansion((previous) => {
+          const next = new Map(previous);
+          next.set(messageId, !expanded);
+          return next;
+        });
+      }
+      scheduleReconcile();
+    },
+    [onToggleReasoningExpanded, scheduleReconcile],
+  );
+
+  function reasoningExpandedFor(message: ShellMessage): boolean {
+    if (isReasoningExpanded !== undefined) return isReasoningExpanded(message.id);
+    const explicit = localReasoningExpansion.get(message.id);
+    if (explicit !== undefined) return explicit;
+    return message.status === 'streaming';
   }
 
   useEffect(() => {
@@ -436,7 +609,20 @@ export function SessionWorkspace({
     }
     if (pruned) refreshRows();
     scheduleReconcile();
-  }, [messages]);
+  }, [messages, refreshRows, scheduleReconcile]);
+
+  useEffect(() => {
+    if (pendingMessage !== null || streamingMessage !== null) return;
+    const ids = new Set(messages.map((message) => message.id));
+    let pruned = false;
+    for (const id of rowsRef.current.keys()) {
+      if (!ids.has(id)) {
+        rowsRef.current.delete(id);
+        pruned = true;
+      }
+    }
+    if (pruned) refreshRows();
+  }, [messages, pendingMessage, streamingMessage, refreshRows]);
 
   useEffect(
     () => () => {
@@ -446,6 +632,7 @@ export function SessionWorkspace({
       if (suppressFrameRef.current !== null) {
         cancelAnimationFrame(suppressFrameRef.current);
       }
+      disclosureHoldRef.current = null;
     },
     [],
   );
@@ -460,6 +647,7 @@ export function SessionWorkspace({
       />
       <ScrollView
         ref={transcriptRef}
+        testID="transcript-scroller"
         className="flex-1"
         contentContainerStyle={TRANSCRIPT_CONTENT_STYLE}
         keyboardShouldPersistTaps="handled"
@@ -483,14 +671,31 @@ export function SessionWorkspace({
                 <TranscriptMessage
                   key={message.id}
                   message={message}
+                  reasoningExpanded={reasoningExpandedFor(message)}
+                  onToggleReasoning={handleToggleReasoning}
                   onForkMessage={onForkMessage}
                   onRowLayout={handleRowLayout}
                 />
               ))}
               {pendingMessage === null ? null : (
-                <TranscriptMessage key={pendingMessage.id} message={pendingMessage} pending />
+                <TranscriptMessage
+                  key={pendingMessage.id}
+                  message={pendingMessage}
+                  pending
+                  onRowLayout={handleRowLayout}
+                />
               )}
-              {busy ? <WorkingIndicator /> : null}
+              {streamingMessage === null ? null : (
+                <TranscriptMessage
+                  key={streamingMessage.id}
+                  message={streamingMessage}
+                  reasoningExpanded={reasoningExpandedFor(streamingMessage)}
+                  onToggleReasoning={handleToggleReasoning}
+                  onForkMessage={onForkMessage}
+                  onRowLayout={handleRowLayout}
+                />
+              )}
+              {busy && streamingMessage === null ? <WorkingIndicator /> : null}
             </>
           )}
         </View>
