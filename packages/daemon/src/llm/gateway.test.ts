@@ -522,6 +522,191 @@ describe('LlmGateway submission and lifecycle', () => {
     }
   });
 
+  test('routes explicit task routes to the named provider and captures the resolved route', async () => {
+    const defaultProvider = makeClient(async () => response('default-reply'));
+    const explicitProvider = makeClient(async (request) => {
+      expect(request.model).toBe('org/model:latest');
+      return response('explicit-reply');
+    });
+    const env = await setupEnvironment({
+      client: defaultProvider.client,
+      extraProviders: [{ id: 'p2', type: 'test-fallback', models: [{ id: 'org/model:latest' }] }],
+      clients: { p2: explicitProvider.client },
+    });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          idempotencyKey: 'explicit-route',
+          route: { configId: 'p2', model: 'org/model:latest' },
+        }),
+      );
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('explicit-reply');
+      expect(record.routeSnapshot).toMatchObject({
+        configId: 'p2',
+        providerType: 'test-fallback',
+        model: 'org/model:latest',
+        fallbacks: [],
+      });
+      expect(record.request.route).toEqual({ configId: 'p2', model: 'org/model:latest' });
+      expect(explicitProvider.requests).toHaveLength(1);
+      expect(defaultProvider.requests).toHaveLength(0);
+
+      const fallback = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ idempotencyKey: 'default-route' }),
+      );
+      await waitFor(() => env.taskStore.get(fallback.taskId)?.status === 'succeeded');
+      const fallbackRecord = await env.gateway.getTask('caller', fallback.taskId);
+      expect(fallbackRecord.result?.text).toBe('default-reply');
+      expect(fallbackRecord.routeSnapshot).toMatchObject({
+        configId: 'p1',
+        model: 'model-a',
+      });
+      expect(fallbackRecord.request.route).toBeUndefined();
+      expect(defaultProvider.requests).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('rejects invalid explicit task routes before provider calls', async () => {
+    const healthy = makeClient(async () => response('should-not-run'));
+    const env = await setupEnvironment({
+      client: healthy.client,
+      extraProviders: [
+        { id: 'p2', type: 'test-disabled', models: [{ id: 'model-b' }] },
+        {
+          id: 'p3',
+          type: 'test-no-vision',
+          models: [{ id: 'model-c' }],
+          capabilities: { ...CAPS, vision: false },
+        },
+        {
+          id: 'p4',
+          type: 'test-no-tools',
+          models: [{ id: 'model-d' }],
+          capabilities: { ...CAPS, toolCalling: false },
+        },
+      ],
+    });
+    try {
+      const before = env.taskStore.recordCount;
+      const base = { idempotencyKey: 'bad-route' };
+      const invalidRequests: Array<{ patch: Partial<TaskSubmitRequest>; code: string }> = [
+        {
+          patch: { route: { configId: 'missing', model: 'model-a' } },
+          code: 'provider_not_configured',
+        },
+        { patch: { route: { configId: 'p2', model: 'model-a' } }, code: 'no_compatible_provider' },
+        {
+          patch: { route: { configId: 'p2', model: 'unknown-model' } },
+          code: 'no_compatible_provider',
+        },
+        {
+          patch: {
+            route: { configId: 'p3', model: 'model-c' },
+            requiredCapabilities: { vision: true },
+          },
+          code: 'no_compatible_provider',
+        },
+        { patch: { route: { configId: 'p4', model: 'model-d' } }, code: 'no_compatible_provider' },
+        { patch: { route: { configId: 'p1' } as never }, code: 'invalid_request' },
+      ];
+      for (const [index, entry] of invalidRequests.entries()) {
+        await expect(
+          env.gateway.submitTask(
+            'caller',
+            submitRequest({
+              ...base,
+              idempotencyKey: `${base.idempotencyKey}-${index}`,
+              ...entry.patch,
+            }),
+          ),
+        ).rejects.toMatchObject({ code: entry.code });
+      }
+      const p2 = env.registry.getConfig('p2');
+      expect(p2).not.toBeNull();
+      if (p2 !== null) env.registry.upsertConfig({ ...p2, enabled: false });
+      await expect(
+        env.gateway.submitTask(
+          'caller',
+          submitRequest({ route: { configId: 'p2', model: 'model-b' } }),
+        ),
+      ).rejects.toMatchObject({ code: 'provider_not_configured' });
+
+      env.grants.setCallerGrants('caller-no-tools', ['llm.generate']);
+      await expect(
+        env.gateway.submitTask(
+          'caller-no-tools',
+          submitRequest({
+            route: { configId: 'p1', model: 'model-a' },
+            tools: { web: true },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'unauthorized' });
+      expect(healthy.requests).toHaveLength(0);
+      expect(env.taskStore.recordCount).toBe(before);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('keeps an explicit task route when routing changes while the task runs', async () => {
+    const held = new Deferred<ProviderResponse>();
+    const explicitProvider = makeClient(() => held.promise);
+    const defaultProvider = makeClient(async () => response('new-default-reply'));
+    const env = await setupEnvironment({
+      client: defaultProvider.client,
+      extraProviders: [{ id: 'p2', type: 'test-fallback', models: [{ id: 'model-b' }] }],
+      clients: { p2: explicitProvider.client },
+    });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({
+          idempotencyKey: 'route-captured',
+          route: { configId: 'p2', model: 'model-b' },
+        }),
+      );
+      await waitFor(
+        () =>
+          explicitProvider.requests.length === 1 &&
+          env.taskStore.get(submitted.taskId)?.status === 'running',
+        'explicit route dispatch',
+      );
+      env.routing.defaultRoute = {
+        configId: 'p1',
+        model: 'model-a',
+        toolPolicy: toolPolicy({ coreTools: true }),
+      };
+      env.routing.purposes = {};
+      held.resolve(response('captured-reply'));
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('captured-reply');
+      expect(record.routeSnapshot).toMatchObject({
+        configId: 'p2',
+        model: 'model-b',
+      });
+      expect(defaultProvider.requests).toHaveLength(0);
+
+      const next = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ idempotencyKey: 'route-after-change' }),
+      );
+      await waitFor(() => env.taskStore.get(next.taskId)?.status === 'succeeded');
+      const nextRecord = await env.gateway.getTask('caller', next.taskId);
+      expect(nextRecord.result?.text).toBe('new-default-reply');
+      expect(nextRecord.routeSnapshot).toMatchObject({ configId: 'p1', model: 'model-a' });
+      expect(defaultProvider.requests).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   test('serializes concurrent duplicate submissions by idempotency key', async () => {
     const provider = makeClient(async () => response('concurrent-ok'));
     const env = await setupEnvironment({ client: provider.client });

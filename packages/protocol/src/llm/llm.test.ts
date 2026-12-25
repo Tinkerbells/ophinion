@@ -12,6 +12,8 @@ import {
   JsonSchemaSchema,
   ProviderConfigSchema,
   ProviderConfigSnapshotSchema,
+  ProviderModelCurationSchema,
+  ProviderTypeMetadataSchema,
   RouteSchema,
   TaskRecordSchema,
   TaskSubmitRequestSchema,
@@ -138,6 +140,76 @@ describe('LLM schemas', () => {
     });
     expect(snapshot.secretPresence).toEqual({ apiKey: true });
     expect(JSON.stringify(snapshot)).not.toContain('sk-secret');
+
+    const curation = {
+      manual: [
+        {
+          id: 'manual-model',
+          label: 'Manual',
+          contextWindow: 8192,
+          pricing: { inputPerMillion: 1 },
+        },
+      ],
+      hidden: ['hidden-model'],
+    };
+    expect(ProviderModelCurationSchema.parse(curation)).toEqual(curation);
+    expect(ProviderConfigSchema.parse({ ...providerConfig, models: curation }).models).toEqual(
+      curation,
+    );
+    expect(ProviderConfigSnapshotSchema.parse({ ...snapshot, models: curation }).models).toEqual(
+      curation,
+    );
+    expect(() =>
+      ProviderModelCurationSchema.parse({
+        manual: [{ id: 'manual-model', thinkingOptions: ['   '] }],
+        hidden: [],
+      }),
+    ).toThrow();
+    expect(() =>
+      ProviderTypeMetadataSchema.parse({
+        type: 'omp',
+        label: 'Oh My Pi',
+        configFields: [
+          {
+            kind: 'select',
+            key: 'mode',
+            label: 'Mode',
+            options: [{ value: '', label: 'Empty' }],
+          },
+        ],
+      }),
+    ).toThrow();
+    expect(() =>
+      ProviderTypeMetadataSchema.parse({
+        type: 'omp',
+        label: 'Oh My Pi',
+        configFields: [
+          {
+            kind: 'toggle',
+            key: 'enabled',
+            label: 'Enabled',
+            visibleWhen: { field: '   ', equals: true },
+          },
+        ],
+      }),
+    ).toThrow();
+    expect(
+      ProviderTypeMetadataSchema.parse({
+        type: 'omp',
+        label: 'Oh My Pi',
+        configFields: [
+          {
+            kind: 'select',
+            key: 'mode',
+            label: 'Run mode',
+            options: [{ value: 'headless', label: 'Headless' }],
+            defaultValue: 'headless',
+            required: false,
+            visibleWhen: { field: 'command', equals: 'omp' },
+          },
+        ],
+      }),
+    ).toMatchObject({ type: 'omp', configFields: [{ kind: 'select', key: 'mode' }] });
   });
 
   test('tool policy, tool definition and result validate bounded wires', () => {
@@ -178,6 +250,14 @@ describe('LLM schemas', () => {
     expect(() =>
       TaskSubmitRequestSchema.parse({ ...taskRequest, requiredCapabilities: { unknown: true } }),
     ).not.toThrow();
+    const route = { configId: 'provider-1', model: 'org/model:latest' };
+    expect(TaskSubmitRequestSchema.parse({ ...taskRequest, route }).route).toEqual(route);
+    expect(() =>
+      TaskSubmitRequestSchema.parse({ ...taskRequest, route: { configId: 'p' } }),
+    ).toThrow();
+    expect(() =>
+      TaskSubmitRequestSchema.parse({ ...taskRequest, route: { configId: 'p', model: '  ' } }),
+    ).toThrow();
   });
 
   test('JSON schema and route fallbacks stay within bounds', () => {

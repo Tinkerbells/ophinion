@@ -689,6 +689,164 @@ describe('omp no_tools CLI compatibility', () => {
     expect(unauth.error?.retryable).toBe(false);
   });
 
+  test('discovers models from omp models JSON with bounded metadata and no prompt or tool invocation', async () => {
+    const port = new FakePort();
+    const modelsJson = JSON.stringify({
+      models: [
+        {
+          provider: 'provider-a',
+          id: 'model-1',
+          selector: 'provider-a/model-1',
+          label: 'Model One',
+          contextWindow: 8192,
+          maxOutputTokens: 2048,
+          supportsTools: false,
+          supportsVision: true,
+          supportsStructuredOutput: false,
+          thinkingOptions: ['low', 'high'],
+        },
+        { provider: 'provider-a', id: 'model-1', selector: 'provider-a/model-1' },
+        { provider: 'provider-b', id: 'model-2' },
+        { id: 'bare-model', name: 'Bare Model' },
+        { provider: 'missing-id' },
+      ],
+    });
+    port.onSpawn = (record) => {
+      queueMicrotask(() => {
+        if (record.args.includes('--version')) {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+          return;
+        }
+        record.child.stdout.emit(`${modelsJson}\n`);
+        record.child.exit(0, null);
+      });
+    };
+    const result = await createOmpAdapter({ model: 'provider-a/model-1' }).probe({ port });
+    expect(result.status).toEqual({ state: 'ready' });
+    expect(result.models).toEqual([
+      {
+        id: 'provider-a/model-1',
+        label: 'Model One',
+        supportsTools: false,
+        contextWindow: 8192,
+        maxOutputTokens: 2048,
+        supportsStructuredOutput: false,
+        supportsVision: true,
+        thinkingOptions: ['low', 'high'],
+      },
+      { id: 'provider-b/model-2', label: 'provider-b/model-2', supportsTools: true },
+      { id: 'bare-model', label: 'Bare Model', supportsTools: true },
+    ]);
+    expect(port.spawns.map((record) => record.args)).toEqual([
+      ['--version'],
+      ['models', '--json', '--no-extensions'],
+    ]);
+    for (const spawn of port.spawns) expect(spawn.child.stdin.writes).toEqual([]);
+  });
+
+  test('bounds omp probe discovery on timeout and oversized output', async () => {
+    const timeoutPort = new FakePort();
+    timeoutPort.onSpawn = (record) => {
+      if (record.args.includes('--version')) {
+        queueMicrotask(() => {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+        });
+      }
+    };
+    const timedOut = await createOmpAdapter().probe({
+      port: timeoutPort,
+      timeoutMs: 20,
+      killGraceMs: 1,
+    });
+    expect(timedOut.status.state).toBe('unreachable');
+    expect(timedOut.status.diagnostic).toContain('timed out');
+    expect(timedOut.models).toBeUndefined();
+    expect(timeoutPort.kills.length).toBeGreaterThan(0);
+
+    const oversizedPort = new FakePort();
+    oversizedPort.onSpawn = (record) => {
+      queueMicrotask(() => {
+        if (record.args.includes('--version')) {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+          return;
+        }
+        record.child.stdout.emit(`{"models":[{"provider":"x","id":"${'a'.repeat(300_000)}"}]}\n`);
+        record.child.exit(0, null);
+      });
+    };
+    const oversized = await createOmpAdapter().probe({ port: oversizedPort });
+    expect(oversized.status.state).toBe('unauthenticated');
+    expect(oversized.models).toBeUndefined();
+    expect(JSON.stringify(oversized)).not.toContain('aaaaaaaaaa');
+  });
+
+  test('rejects unusable or truncated model listings and skips blank thinking options', async () => {
+    const unusablePort = new FakePort();
+    unusablePort.onSpawn = (record) => {
+      queueMicrotask(() => {
+        if (record.args.includes('--version')) {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+          return;
+        }
+        record.child.stdout.emit('{"models":[{"provider":"only-provider"},{"id":""}]}\n');
+        record.child.exit(0, null);
+      });
+    };
+    const unusable = await createOmpAdapter().probe({ port: unusablePort });
+    expect(unusable.status.state).toBe('unauthenticated');
+    expect(unusable.models).toBeUndefined();
+
+    const truncatedPort = new FakePort();
+    truncatedPort.onSpawn = (record) => {
+      queueMicrotask(() => {
+        if (record.args.includes('--version')) {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+          return;
+        }
+        record.child.stdout.emit(
+          `${' '.repeat(300_000)}${JSON.stringify({
+            models: [{ provider: 'provider-a', id: 'model-1' }],
+          })}\n`,
+        );
+        record.child.exit(0, null);
+      });
+    };
+    const truncated = await createOmpAdapter().probe({ port: truncatedPort });
+    expect(truncated.status.state).toBe('unauthenticated');
+    expect(truncated.models).toBeUndefined();
+
+    const thinkingPort = new FakePort();
+    thinkingPort.onSpawn = (record) => {
+      queueMicrotask(() => {
+        if (record.args.includes('--version')) {
+          record.child.stdout.emit('omp/19.8.14\n');
+          record.child.exit(0, null);
+          return;
+        }
+        record.child.stdout.emit(
+          `${JSON.stringify({
+            models: [
+              {
+                provider: 'provider-a',
+                id: 'model-1',
+                thinkingOptions: ['   ', 'high'],
+              },
+            ],
+          })}\n`,
+        );
+        record.child.exit(0, null);
+      });
+    };
+    const thinking = await createOmpAdapter().probe({ port: thinkingPort });
+    expect(thinking.status.state).toBe('ready');
+    expect(thinking.models?.[0]?.thinkingOptions).toEqual(['high']);
+  });
+
   test('probes installed omp auth through model catalog JSON', async () => {
     const makePort = (modelsJson: string): FakePort => {
       const port = new FakePort();

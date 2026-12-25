@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import type { TaskRecord } from '@ophinion/protocol/llm';
 import {
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_WELCOME_TYPE,
@@ -403,6 +404,30 @@ describe('runtime auth, origin, frames and timeouts', () => {
     expect(errorOf(preAuthError).code).toBe('unauthorized');
     expect(payloadOf(preAuthError).requestId).toBe('pre-1');
     await preAuth.waitClosed();
+  });
+
+  test('exposes a stable daemon identity across restart, endpoint changes and token rotation', async () => {
+    const dataDir = await makeDataDir();
+    const first = await startRuntime({ dataDir, token: 'identity-token-a' });
+    const clientA = await connectClient(first.url);
+    const welcomeA = await authenticate(clientA, 'identity-token-a');
+    const daemonId = welcomeA.payload.daemonId;
+    expect(typeof daemonId).toBe('string');
+    expect(daemonId).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+    const rawIdentity = await readFile(join(dataDir, 'runtime', 'identity.json'), 'utf8');
+    expect(rawIdentity).not.toContain(dataDir);
+    expect(rawIdentity).not.toContain('identity-token-a');
+    await first.runtime.stop();
+
+    const second = await startRuntime({
+      dataDir,
+      token: 'identity-token-b',
+      endpoint: join(dataDir, 'custom.sock'),
+    });
+    const clientB = await connectClient(second.url);
+    const welcomeB = await authenticate(clientB, 'identity-token-b');
+    expect(welcomeB.payload.daemonId).toBe(daemonId);
+    await second.runtime.stop();
   });
 
   test('rejects disallowed browser origins and honors explicit allowlists', async () => {
@@ -1359,6 +1384,150 @@ describe('runtime routing and lifecycle', () => {
     expect((payloadOf(malformedSettings).error as { code: string }).code).toBe('invalid_request');
   });
 
+  test('submits, queries and cancels tasks through llm settings with local caller grants', async () => {
+    const provider = await startLogTestProviderServer('settings-chat-reply');
+    const hanging = await startHangingProviderServer('hang/model');
+    try {
+      const { runtime, url } = await startRuntime();
+      const client = await connectClient(url);
+      await authenticate(client);
+      const sendSettings = (requestId: string, action: string, args: unknown) =>
+        sendLlmSettings(client, requestId, action, args);
+      await configureLogTestProvider(client, 'cfg-chat', provider.baseUrl);
+      const hangConfig = await sendSettings('hang-config', 'setProviderConfig', {
+        config: {
+          id: 'cfg-hang',
+          type: 'openai-compatible',
+          label: 'Hang Provider',
+          enabled: true,
+          settings: { baseUrl: hanging.baseUrl, model: 'hang/model' },
+          tools: { enabled: false, disabledTools: [] },
+        },
+      });
+      expect(hangConfig.error).toBeNull();
+      const hangCatalog = await sendSettings('hang-catalog', 'refreshCatalog', {
+        configId: 'cfg-hang',
+      });
+      expect(hangCatalog.error).toBeNull();
+
+      const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+      const submit = (idempotencyKey: string, patch: Record<string, unknown> = {}) => ({
+        idempotencyKey,
+        purpose: 'chat',
+        messages: [{ role: 'user', content: 'hello runtime' }],
+        budget: { maxWallMs: 60_000 },
+        deadlineAt,
+        route: { configId: 'cfg-chat', model: 'log-model' },
+        ...patch,
+      });
+
+      const denied = await sendSettings('submit-denied', 'submitTask', submit('denied-key'));
+      expect(denied.error).toMatchObject({ code: 'unauthorized' });
+      expect(runtime.llm.taskStore.recordCount).toBe(0);
+
+      const granted = await sendSettings('grant-local', 'setGrant', {
+        target: 'caller',
+        callerId: 'local',
+        grants: ['llm.generate'],
+      });
+      expect(granted.error).toBeNull();
+
+      const malformed = await sendSettings('submit-malformed', 'submitTask', {
+        idempotencyKey: 'malformed-key',
+        purpose: 'chat',
+        budget: { maxWallMs: 60_000 },
+        deadlineAt,
+      });
+      expect(malformed.error).toMatchObject({ code: 'invalid_request' });
+      const missingProvider = await sendSettings(
+        'submit-missing',
+        'submitTask',
+        submit('missing-key', { route: { configId: 'missing', model: 'log-model' } }),
+      );
+      expect(missingProvider.error).toMatchObject({ code: 'provider_not_configured' });
+      const toolsDenied = await sendSettings(
+        'submit-tools',
+        'submitTask',
+        submit('tools-key', { tools: { web: true } }),
+      );
+      expect(toolsDenied.error).toMatchObject({ code: 'unauthorized' });
+      expect(runtime.llm.taskStore.recordCount).toBe(0);
+
+      const acceptedPayload = await sendSettings('submit-ok', 'submitTask', submit('submit-key'));
+      expect(acceptedPayload.error).toBeNull();
+      const accepted = acceptedPayload.result as {
+        taskId: string;
+        status: string;
+        deduplicated: boolean;
+      };
+      expect(accepted).toMatchObject({ status: 'queued', deduplicated: false });
+      const duplicatePayload = await sendSettings('submit-dup', 'submitTask', submit('submit-key'));
+      expect(duplicatePayload.result).toMatchObject({
+        taskId: accepted.taskId,
+        deduplicated: true,
+      });
+      let task: TaskRecord | undefined;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const taskPayload = await sendSettings(`get-task-${attempt}`, 'getTask', {
+          taskId: accepted.taskId,
+        });
+        expect(taskPayload.error).toBeNull();
+        task = (taskPayload.result as { task: TaskRecord }).task;
+        if (task.status === 'succeeded' || task.status === 'failed') break;
+        await delay(10);
+      }
+      expect(task?.status).toBe('succeeded');
+      expect(task?.result?.text).toBe('settings-chat-reply');
+      expect(task?.routeSnapshot).toMatchObject({ configId: 'cfg-chat', model: 'log-model' });
+      expect(task?.request.route).toEqual({ configId: 'cfg-chat', model: 'log-model' });
+      expect(runtime.llm.taskStore.recordCount).toBe(1);
+
+      const hangAcceptedPayload = await sendSettings(
+        'submit-hang',
+        'submitTask',
+        submit('hang-key', { route: { configId: 'cfg-hang', model: 'hang/model' } }),
+      );
+      expect(hangAcceptedPayload.error).toBeNull();
+      const hangTaskId = (hangAcceptedPayload.result as { taskId: string }).taskId;
+      await Promise.race([
+        hanging.requested,
+        delay(2_000).then(() => {
+          throw new Error('Hanging provider was not called');
+        }),
+      ]);
+      const cancelledPayload = await sendSettings('cancel-hang', 'cancelTask', {
+        taskId: hangTaskId,
+      });
+      expect(cancelledPayload.error).toBeNull();
+      expect(cancelledPayload.result).toMatchObject({
+        taskId: hangTaskId,
+        status: 'cancelled',
+        cancelled: true,
+      });
+      await Promise.race([
+        hanging.aborted,
+        delay(2_000).then(() => {
+          throw new Error('Cancelled provider request was not aborted');
+        }),
+      ]);
+      let cancelledTask: TaskRecord | undefined;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const taskPayload = await sendSettings(`get-cancelled-${attempt}`, 'getTask', {
+          taskId: hangTaskId,
+        });
+        cancelledTask = (taskPayload.result as { task: TaskRecord }).task;
+        if (cancelledTask.status === 'cancelled' && cancelledTask.error !== null) break;
+        await delay(10);
+      }
+      expect(cancelledTask?.status).toBe('cancelled');
+      expect(cancelledTask?.result).toBeNull();
+      expect(cancelledTask?.error).toMatchObject({ code: 'llm_cancelled' });
+    } finally {
+      await hanging.close();
+      await provider.close();
+    }
+  });
+
   test('streams llm recovery snapshot and live degradation and recovery after storage restore', async () => {
     const { runtime, url } = await startRuntime({
       storageRecovery: { initialDelayMs: 10, maxDelayMs: 40, multiplier: 2 },
@@ -1993,18 +2162,79 @@ async function startLogTestProviderServer(responseText: string): Promise<{
   };
 }
 
+async function startHangingProviderServer(modelId: string): Promise<{
+  baseUrl: string;
+  requested: Promise<void>;
+  aborted: Promise<void>;
+  close: () => Promise<void>;
+}> {
+  const requestedGate = deferred<void>();
+  const abortedGate = deferred<void>();
+  let abortedOnce = false;
+  const server = createServer((request, response) => {
+    if (request.method === 'GET' && request.url?.endsWith('/models')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ data: [{ id: modelId, name: modelId }] }));
+      return;
+    }
+    if (request.method === 'POST' && request.url?.endsWith('/chat/completions')) {
+      request.resume();
+      request.once('end', () => {
+        requestedGate.resolve(undefined);
+        const onClosed = (): void => {
+          if (abortedOnce) return;
+          abortedOnce = true;
+          abortedGate.resolve(undefined);
+        };
+        request.socket.once('close', onClosed);
+        response.once('close', onClosed);
+      });
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  const listening = deferred<void>();
+  server.once('error', (error) => listening.reject(error));
+  server.listen(0, '127.0.0.1', () => listening.resolve(undefined));
+  await listening.promise;
+  const address = server.address();
+  if (typeof address !== 'object' || address === null) {
+    throw new Error('Hanging test provider server did not bind a port');
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    requested: requestedGate.promise,
+    aborted: abortedGate.promise,
+    close: () => {
+      const closed = deferred<void>();
+      server.close((error) => (error ? closed.reject(error) : closed.resolve(undefined)));
+      return closed.promise;
+    },
+  };
+}
+
+async function sendLlmSettings(
+  client: TestClient,
+  requestId: string,
+  action: string,
+  args: unknown,
+): Promise<Record<string, unknown>> {
+  client.send({ type: 'llm.settings.request', requestId, action, args });
+  const message = await client.next(
+    (candidate) =>
+      candidate.type === 'llm.settings.response' && payloadOf(candidate).requestId === requestId,
+  );
+  return payloadOf(message);
+}
+
 async function configureLogTestProvider(
   client: TestClient,
   configId: string,
   baseUrl: string,
 ): Promise<void> {
   const sendSettings = async (requestId: string, action: string, args: unknown) => {
-    client.send({ type: 'llm.settings.request', requestId, action, args });
-    const message = await client.next(
-      (candidate) =>
-        candidate.type === 'llm.settings.response' && payloadOf(candidate).requestId === requestId,
-    );
-    expect(payloadOf(message).error).toBeNull();
+    expect((await sendLlmSettings(client, requestId, action, args)).error).toBeNull();
   };
   await sendSettings(`${configId}-config`, 'setProviderConfig', {
     config: {
@@ -2884,6 +3114,81 @@ describe('recovery integration across subprocess, transport and storage boundari
         owners: 0,
         journalSeq: 1,
         concepts: 1,
+      });
+    }
+  });
+});
+
+describe('runtime LLM provider secret resolution', () => {
+  test('resolves stored provider secrets for built-in status probes and catalog refresh', async () => {
+    const secret = 'runtime-provider-secret-value';
+    const expectedAuthorization = `Bearer ${secret}`;
+    const authorizations: Array<string | undefined> = [];
+    const server = createServer((request, response) => {
+      authorizations.push(request.headers.authorization);
+      if (request.headers.authorization !== expectedAuthorization) {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'authentication required' }));
+        return;
+      }
+      if (request.method === 'GET' && request.url?.endsWith('/models')) {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ data: [{ id: 'secret-model', name: 'Secret Model' }] }));
+        return;
+      }
+      response.writeHead(404);
+      response.end();
+    });
+    const listening = deferred<void>();
+    server.once('error', (error) => listening.reject(error));
+    server.listen(0, '127.0.0.1', () => listening.resolve(undefined));
+    await listening.promise;
+    const address = server.address();
+    if (typeof address !== 'object' || address === null) {
+      throw new Error('Auth test provider server did not bind a port');
+    }
+    const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    try {
+      const { url } = await startRuntime();
+      const client = await connectClient(url);
+      await authenticate(client);
+      const sendSettings = (requestId: string, action: string, args: unknown) =>
+        sendLlmSettings(client, requestId, action, args);
+      const configured = await sendSettings('provider-auth-config', 'setProviderConfig', {
+        config: {
+          id: 'auth-provider',
+          type: 'openai-compatible',
+          label: 'Auth Provider',
+          enabled: true,
+          settings: { baseUrl, model: 'secret-model' },
+          tools: { enabled: false, disabledTools: [] },
+        },
+      });
+      expect(configured.error).toBeNull();
+      const secretSaved = await sendSettings('provider-auth-secret', 'setSecret', {
+        target: 'provider',
+        id: 'auth-provider',
+        key: 'apiKey',
+        value: secret,
+      });
+      expect(secretSaved.error).toBeNull();
+      const refreshed = await sendSettings('provider-auth-refresh', 'refreshCatalog', {
+        configId: 'auth-provider',
+      });
+      expect(refreshed.error).toBeNull();
+      expect(refreshed).toMatchObject({
+        result: {
+          snapshot: {
+            status: { state: 'ready' },
+            catalog: { models: [{ id: 'secret-model' }] },
+          },
+        },
+      });
+      expect(JSON.stringify(refreshed)).not.toContain(secret);
+      expect(authorizations).toContain(expectedAuthorization);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
       });
     }
   });

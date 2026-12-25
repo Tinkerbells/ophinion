@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   RUNTIME_CLIENT_ID_MAX_LENGTH,
   RUNTIME_CONNECTION_ID_MAX_LENGTH,
+  RUNTIME_DAEMON_ID_MAX_LENGTH,
   RUNTIME_ERROR_TYPE,
   RUNTIME_HELLO_TYPE,
   RUNTIME_PING_TYPE,
@@ -54,6 +55,7 @@ export const RuntimeWelcomePayloadSchema = z.object({
   protocolVersion: protocolVersion(),
   serverVersion: serverVersion(),
   connectionId: connectionId(),
+  daemonId: z.string().min(1).max(RUNTIME_DAEMON_ID_MAX_LENGTH).optional(),
 });
 
 export const RuntimeWelcomeSchema = z.object({

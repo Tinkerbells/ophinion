@@ -13,8 +13,11 @@ import {
   DaemonInstanceError,
   acquireInstanceLock,
   createInstanceIdentity,
+  daemonIdentityPath,
   instanceLockPath,
   instanceRecordPath,
+  loadOrCreateDaemonIdentity,
+  parseDaemonIdentityRecord,
   parseRuntimeInstanceRecord,
   publishInstanceRecord,
   releaseInstanceLock,
@@ -249,6 +252,81 @@ describe('runtime instance lock and record', () => {
     ]) {
       expect(isRecord(invalid) || invalid === null || Array.isArray(invalid)).toBe(true);
       expect(parseRuntimeInstanceRecord(invalid), JSON.stringify(invalid)).toBeUndefined();
+    }
+  });
+});
+
+describe('daemon instance identity', () => {
+  test('persists a stable non-secret identity once across restart, endpoint and token changes', async () => {
+    const dataDir = await makeDataDir();
+    const first = await loadOrCreateDaemonIdentity(dataDir);
+    expect(first).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+    const identityPath = daemonIdentityPath(dataDir);
+    expect((await stat(identityPath)).mode & 0o777).toBe(0o600);
+    const raw = await readFile(identityPath, 'utf8');
+    expect(raw).not.toContain(dataDir);
+    expect(raw).not.toContain('token');
+    expect(JSON.parse(raw)).toEqual({ version: 1, identity: first });
+
+    await writeFile(join(dataDir, 'runtime', 'token'), 'rotated-token-value', { mode: 0o600 });
+    await publishInstanceRecord(dataDir, {
+      pid: process.pid + 1,
+      startedAt: '2026-12-25T12:00:00.000Z',
+      endpoint: { kind: 'unix', path: join(dataDir, 'other.sock') },
+      serverVersion: '0.0.1',
+      desktopManaged: false,
+    });
+    expect(await loadOrCreateDaemonIdentity(dataDir)).toBe(first);
+    expect(JSON.parse(await readFile(identityPath, 'utf8'))).toEqual({
+      version: 1,
+      identity: first,
+    });
+
+    const errors: string[] = [];
+    await writeFile(identityPath, 'not-json\n', { mode: 0o600 });
+    const recovered = await loadOrCreateDaemonIdentity(dataDir, (_error, context) => {
+      errors.push(context);
+    });
+    expect(recovered).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+    expect(recovered).not.toBe(first);
+    expect(errors).toContain('identity:parse');
+    expect(JSON.parse(await readFile(identityPath, 'utf8'))).toEqual({
+      version: 1,
+      identity: recovered,
+    });
+
+    await writeFile(identityPath, JSON.stringify({ version: 1, identity: 'a'.repeat(2000) }), {
+      mode: 0o600,
+    });
+    const oversizedErrors: string[] = [];
+    const oversizedRecovered = await loadOrCreateDaemonIdentity(dataDir, (_error, context) => {
+      oversizedErrors.push(context);
+    });
+    expect(oversizedRecovered).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+    expect(oversizedErrors).toContain('identity:parse');
+
+    await rm(identityPath);
+    const recreated = await loadOrCreateDaemonIdentity(dataDir);
+    expect(recreated).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+    expect(parseDaemonIdentityRecord(JSON.parse(await readFile(identityPath, 'utf8')))).toBe(
+      recreated,
+    );
+  });
+
+  test('validates persisted identity records strictly', () => {
+    const valid = { version: 1, identity: 'abcdefghijklmnopqrstuv' };
+    expect(parseDaemonIdentityRecord(valid)).toBe(valid.identity);
+    for (const invalid of [
+      null,
+      [],
+      { version: 2, identity: valid.identity },
+      { version: 1, identity: 'short' },
+      { version: 1, identity: `${'a'.repeat(128)}x` },
+      { version: 1, identity: 'has space in value' },
+      { ...valid, extra: 'field' },
+      { version: 1, identity: 42 },
+    ]) {
+      expect(parseDaemonIdentityRecord(invalid)).toBeUndefined();
     }
   });
 });

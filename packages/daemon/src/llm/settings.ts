@@ -1,9 +1,10 @@
 // Daemon LLM settings request handlers. Wire contract:
 //   request type  `llm.settings.request`  payload `{ requestId, action, args }`
 //   response type `llm.settings.response` payload `{ requestId, action, result, error }`
-// Actions: setProviderConfig, removeProviderConfig, setSecret, clearSecret, testProvider,
-// refreshCatalog, setMcpServer, testMcpServer, refreshMcpCatalog, setToolsEnabled, setToolGroup,
-// setRouting, setGrant, setConsent, setWebConfig, respondToPermission, getTask, cancelTask.
+// Actions: setProviderConfig, setProviderModels, getProviderTypes, removeProviderConfig, setSecret,
+// clearSecret, testProvider, refreshCatalog, setMcpServer, testMcpServer, refreshMcpCatalog,
+// setToolsEnabled, setToolGroup, setRouting, setGrant, setConsent, setWebConfig,
+// respondToPermission, submitTask, getTask, cancelTask.
 // Secrets are write-only; results, errors, logs and sync projections carry presence booleans only.
 
 import {
@@ -35,9 +36,13 @@ import {
   type ProviderCatalog,
   type ProviderConfig,
   type ProviderConfigSnapshot,
+  type ProviderModelCuration,
+  type ProviderTypesResult,
   type RoutingConfig,
   type TaskRecord,
   type TaskStatus,
+  type TaskSubmitRequest,
+  type TaskSubmitResponse,
   type ToolDefinition,
   type ToolGrants,
   type ToolGroup,
@@ -51,7 +56,12 @@ import { GatewayError, boundedDiagnostic, type SafeLogger } from './errors.js';
 import { GrantStore, GrantStoreError, type ConsentName, type ConsentSettings } from './grants.js';
 import { McpOperationError, type McpServerEntry } from './mcp.js';
 import { PermissionEngine } from './permissions.js';
-import { ProviderRegistry, ProviderRegistryError, parseProviderConfigValue } from './registry.js';
+import {
+  MAX_PROVIDER_REGISTRATIONS,
+  ProviderRegistry,
+  ProviderRegistryError,
+  parseProviderConfigValue,
+} from './registry.js';
 import { validateRoutingConfig, type RoutingEnvironment } from './routing.js';
 import { SecretStore, SecretStoreError, mcpSecretKey, providerSecretKey } from './secrets.js';
 import type { LlmSyncProjections } from './sync-projection.js';
@@ -60,9 +70,13 @@ import type { TaskStore } from './task-store.js';
 
 export const LLM_SETTINGS_REQUEST_TYPE = 'llm.settings.request';
 export const LLM_SETTINGS_RESPONSE_TYPE = 'llm.settings.response';
+/** Caller identity used by authenticated local runtime clients on the command surface. */
+export const LOCAL_RUNTIME_CALLER_ID = 'local';
 
 export const LLM_SETTINGS_ACTIONS = [
   'setProviderConfig',
+  'setProviderModels',
+  'getProviderTypes',
   'removeProviderConfig',
   'setSecret',
   'clearSecret',
@@ -78,6 +92,7 @@ export const LLM_SETTINGS_ACTIONS = [
   'setConsent',
   'setWebConfig',
   'respondToPermission',
+  'submitTask',
   'getTask',
   'cancelTask',
 ] as const;
@@ -85,6 +100,8 @@ export type LlmSettingsAction = (typeof LLM_SETTINGS_ACTIONS)[number];
 
 const ADMIN_ONLY_SETTINGS_ACTIONS: Readonly<Record<LlmSettingsAction, boolean>> = {
   setProviderConfig: true,
+  setProviderModels: true,
+  getProviderTypes: false,
   removeProviderConfig: true,
   setSecret: true,
   clearSecret: true,
@@ -100,6 +117,7 @@ const ADMIN_ONLY_SETTINGS_ACTIONS: Readonly<Record<LlmSettingsAction, boolean>> 
   setConsent: true,
   setWebConfig: true,
   respondToPermission: false,
+  submitTask: true,
   getTask: false,
   cancelTask: false,
 };
@@ -119,6 +137,8 @@ export interface LlmSettingsRequestBase<A extends LlmSettingsAction, Args> {
 
 export type LlmSettingsRequest =
   | LlmSettingsRequestBase<'setProviderConfig', { config: ProviderConfig }>
+  | LlmSettingsRequestBase<'setProviderModels', { configId: string; models: ProviderModelCuration }>
+  | LlmSettingsRequestBase<'getProviderTypes', { types?: string[] }>
   | LlmSettingsRequestBase<'removeProviderConfig', { configId: string }>
   | LlmSettingsRequestBase<
       'setSecret',
@@ -140,11 +160,14 @@ export type LlmSettingsRequest =
   | LlmSettingsRequestBase<'setConsent', { consent: ConsentName; enabled: boolean }>
   | LlmSettingsRequestBase<'setWebConfig', { update: WebConfigUpdate }>
   | LlmSettingsRequestBase<'respondToPermission', PermissionResponse>
+  | LlmSettingsRequestBase<'submitTask', TaskSubmitRequest>
   | LlmSettingsRequestBase<'getTask', { taskId: string }>
   | LlmSettingsRequestBase<'cancelTask', { taskId: string }>;
 
 export interface LlmSettingsResults {
   setProviderConfig: { snapshot: ProviderConfigSnapshot };
+  setProviderModels: { snapshot: ProviderConfigSnapshot };
+  getProviderTypes: ProviderTypesResult;
   removeProviderConfig: { configId: string; removed: true };
   setSecret: {
     target: LlmSettingsSecretTarget;
@@ -175,6 +198,7 @@ export interface LlmSettingsResults {
   setConsent: { consents: ConsentSettings };
   setWebConfig: { snapshot: WebConfigSnapshot };
   respondToPermission: { resolution: PermissionResolution };
+  submitTask: TaskSubmitResponse;
   getTask: { task: TaskRecord };
   cancelTask: { taskId: string; status: TaskStatus; cancelled: boolean };
 }
@@ -218,6 +242,10 @@ export interface LlmSettingsDeps {
   taskQueue?: Pick<TaskQueue, 'getTask' | 'cancel' | 'resolvePermission'>;
   taskStore?: Pick<TaskStore, 'get' | 'resolvePermission'>;
   cancelTask?: (taskId: string) => Promise<boolean> | boolean;
+  submitTask?: (
+    callerId: string,
+    request: TaskSubmitRequest,
+  ) => Promise<TaskSubmitResponse> | TaskSubmitResponse;
   onPermissionResolved?: (resolution: PermissionResolution) => void | Promise<void>;
   listToolDefinitions?: () => readonly ToolDefinition[] | Promise<readonly ToolDefinition[]>;
   webTools?: {
@@ -225,6 +253,8 @@ export interface LlmSettingsDeps {
   };
   reportError?: (error: unknown, context: string) => void;
   logger?: SafeLogger;
+  /** Stable non-secret daemon identity exposed alongside provider type metadata. */
+  daemonId?: string;
 }
 
 const INTERNAL_MESSAGE = 'The settings request could not be completed.';
@@ -338,6 +368,27 @@ function cloneMcpServer(server: McpServerConfig): McpServerConfig {
   return { ...base, transport: 'http', url: server.url, headerNames: [...server.headerNames] };
 }
 
+function cloneModelCuration(curation: ProviderModelCuration): ProviderModelCuration {
+  return {
+    manual: curation.manual.map((model) => ({
+      id: model.id,
+      ...(model.label !== undefined ? { label: model.label } : {}),
+      ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+      ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
+      ...(model.supportsTools !== undefined ? { supportsTools: model.supportsTools } : {}),
+      ...(model.supportsStructuredOutput !== undefined
+        ? { supportsStructuredOutput: model.supportsStructuredOutput }
+        : {}),
+      ...(model.supportsVision !== undefined ? { supportsVision: model.supportsVision } : {}),
+      ...(model.thinkingOptions !== undefined
+        ? { thinkingOptions: [...model.thinkingOptions] }
+        : {}),
+      ...(model.pricing !== undefined ? { pricing: { ...model.pricing } } : {}),
+    })),
+    hidden: [...curation.hidden],
+  };
+}
+
 function cloneCatalogModel(model: CatalogModel): CatalogModel {
   return {
     id: model.id,
@@ -388,6 +439,7 @@ function sanitizeProviderSnapshot(
       enabled: snapshot.tools.enabled,
       disabledTools: [...snapshot.tools.disabledTools],
     },
+    ...(snapshot.models !== undefined ? { models: cloneModelCuration(snapshot.models) } : {}),
     ...(snapshot.updatedAt !== undefined ? { updatedAt: snapshot.updatedAt } : {}),
     status: {
       state: snapshot.status.state,
@@ -714,6 +766,7 @@ async function mcpSecretEntry(
 async function buildProviderSnapshot(
   deps: LlmSettingsDeps,
   configId: string,
+  options?: { refreshCatalog?: boolean; probe?: boolean },
 ): Promise<ProviderConfigSnapshot> {
   let config = await deps.configStore.getProvider(configId);
   if (config === null) {
@@ -728,7 +781,7 @@ async function buildProviderSnapshot(
   }
   const fields = providerSecretFields(deps, config);
   const presence = await providerPresence(deps, configId, fields);
-  const snapshot = await deps.registry.getSnapshot(configId);
+  const snapshot = await deps.registry.getSnapshot(configId, options);
   return sanitizeProviderSnapshot(snapshot, fields, presence, (text) => deps.secrets.redact(text));
 }
 
@@ -780,8 +833,10 @@ async function buildMcpSnapshot(
 async function publishProviderSnapshot(
   deps: LlmSettingsDeps,
   configId: string,
+  options?: { refreshCatalog?: boolean; probe?: boolean },
 ): Promise<ProviderConfigSnapshot> {
-  const snapshot = await buildProviderSnapshot(deps, configId);
+  const snapshot = await buildProviderSnapshot(deps, configId, options);
+  await deps.registry.flushCache();
   await deps.projections.setProvider({}, snapshot);
   return snapshot;
 }
@@ -798,18 +853,13 @@ async function buildOfflineProviderSnapshot(
     }
     config = registered;
   }
+  if (deps.registry.getConfig(configId) === null) deps.registry.upsertConfig(config);
   const fields = providerSecretFields(deps, config);
   const presence = await providerPresence(deps, configId, fields);
-  const catalog = deps.registry.getCatalog(configId);
-  const capabilities = deps.registry.getCapabilities(configId, catalog);
+  const restored = await deps.registry.getSnapshot(configId, { probe: false });
   const consents = deps.grants.getConsents();
   const snapshot: ProviderConfigSnapshot = {
-    ...config,
-    status: config.enabled
-      ? { state: 'unreachable', diagnostic: 'Provider status has not been checked yet' }
-      : { state: 'disabled' },
-    capabilities,
-    catalog,
+    ...restored,
     consents: { hostTools: consents.host, network: consents.network },
     secretPresence: {},
   };
@@ -1006,8 +1056,19 @@ function assertTaskOwner(record: TaskRecord, context: LlmSettingsContext): void 
 async function validateAndSaveProvider(
   deps: LlmSettingsDeps,
   rawConfig: unknown,
+  options?: { probe?: boolean },
 ): Promise<ProviderConfigSnapshot> {
   const parsed = parseProviderConfigValue(rawConfig);
+  const previous = await deps.configStore.getProvider(parsed.id);
+  // Settings updates that do not address model curation keep the existing manual/hidden entries.
+  if (
+    parsed.models === undefined &&
+    previous !== null &&
+    previous.type === parsed.type &&
+    previous.models !== undefined
+  ) {
+    parsed.models = cloneModelCuration(previous.models);
+  }
   const registration = deps.registry.getType(parsed.type);
   const fields = registration
     ? registration.configFields.filter((field) => field.kind === 'secret').map((field) => field.key)
@@ -1024,7 +1085,6 @@ async function validateAndSaveProvider(
       { issues: validation.issues },
     );
   }
-  const previous = await deps.configStore.getProvider(parsed.id);
   const saved = await deps.configStore.upsertProvider(parsed);
   try {
     deps.registry.upsertConfig(saved);
@@ -1039,7 +1099,7 @@ async function validateAndSaveProvider(
     }
     throw error;
   }
-  return publishProviderSnapshot(deps, saved.id);
+  return publishProviderSnapshot(deps, saved.id, options);
 }
 
 async function setProviderSecret(
@@ -1531,6 +1591,35 @@ function parseSetGrantArgs(args: Record<string, unknown>): LlmSettingsSetGrantAr
   throw new GatewayError({ code: 'invalid_request', message: 'Unknown grant target' });
 }
 
+function parseProviderTypesFilter(args: Record<string, unknown>): string[] | undefined {
+  rejectUnknownKeys(args, ['types'], 'args');
+  if (args.types === undefined) return undefined;
+  if (!Array.isArray(args.types) || args.types.length > MAX_PROVIDER_REGISTRATIONS) {
+    throw new GatewayError({
+      code: 'invalid_request',
+      message: `types must be an array of at most ${MAX_PROVIDER_REGISTRATIONS} provider type ids`,
+    });
+  }
+  const types: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of args.types) {
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > LLM_ID_MAX_LENGTH ||
+      entry.trim().length === 0
+    ) {
+      throw new GatewayError({ code: 'invalid_request', message: 'types contains an invalid id' });
+    }
+    if (seen.has(entry)) {
+      throw new GatewayError({ code: 'invalid_request', message: 'types contains a duplicate id' });
+    }
+    seen.add(entry);
+    types.push(entry);
+  }
+  return types;
+}
+
 function parseWebUpdate(args: Record<string, unknown>): WebConfigUpdate {
   rejectUnknownKeys(args, ['update'], 'setWebConfig');
   if (!isRecord(args.update)) {
@@ -1737,6 +1826,50 @@ export class LlmSettingsRouter {
         const snapshot = await validateAndSaveProvider(this.deps, args.config);
         return { snapshot } satisfies LlmSettingsResults['setProviderConfig'];
       }
+      case 'setProviderModels': {
+        rejectUnknownKeys(args, ['configId', 'models'], 'args');
+        const configId = readString(args, 'configId', LLM_ID_MAX_LENGTH, 'configId');
+        if (!Object.hasOwn(args, 'models')) {
+          throw new GatewayError({ code: 'invalid_request', message: 'models is required' });
+        }
+        const registered = this.deps.registry.getConfig(configId);
+        const stored = await this.deps.configStore.getProvider(configId);
+        const config = stored ?? registered;
+        if (config === null) {
+          throw new GatewayError({
+            code: 'not_found',
+            message: `Provider ${configId} was not found`,
+          });
+        }
+        const next: ProviderConfig = {
+          id: config.id,
+          type: config.type,
+          label: config.label,
+          enabled: config.enabled,
+          settings: { ...config.settings },
+          tools: {
+            enabled: config.tools.enabled,
+            disabledTools: [...config.tools.disabledTools],
+          },
+          models: args.models as ProviderModelCuration,
+        };
+        const snapshot = await validateAndSaveProvider(this.deps, next, { probe: false });
+        return { snapshot } satisfies LlmSettingsResults['setProviderModels'];
+      }
+      case 'getProviderTypes': {
+        const filter = parseProviderTypesFilter(args);
+        const metadata = this.deps.registry.listTypeMetadata();
+        const types =
+          filter === undefined ? metadata : metadata.filter((entry) => filter.includes(entry.type));
+        const daemonId =
+          typeof this.deps.daemonId === 'string' && this.deps.daemonId.trim().length > 0
+            ? this.deps.daemonId
+            : undefined;
+        return {
+          types,
+          ...(daemonId !== undefined ? { daemonId } : {}),
+        } satisfies ProviderTypesResult;
+      }
       case 'removeProviderConfig': {
         rejectUnknownKeys(args, ['configId'], 'args');
         const configId = readString(args, 'configId', LLM_ID_MAX_LENGTH, 'configId');
@@ -1766,6 +1899,7 @@ export class LlmSettingsRouter {
           }
         }
         await this.deps.projections.removeProvider({}, configId);
+        await this.deps.registry.flushCache();
         return { configId, removed: true } satisfies LlmSettingsResults['removeProviderConfig'];
       }
       case 'setSecret': {
@@ -1798,15 +1932,15 @@ export class LlmSettingsRouter {
       case 'testProvider': {
         rejectUnknownKeys(args, ['configId'], 'args');
         const configId = readString(args, 'configId', LLM_ID_MAX_LENGTH, 'configId');
-        await this.deps.registry.getStatus(configId);
         const snapshot = await publishProviderSnapshot(this.deps, configId);
         return { snapshot } satisfies LlmSettingsResults['testProvider'];
       }
       case 'refreshCatalog': {
         rejectUnknownKeys(args, ['configId'], 'args');
         const configId = readString(args, 'configId', LLM_ID_MAX_LENGTH, 'configId');
-        await this.deps.registry.refreshCatalog(configId);
-        const snapshot = await publishProviderSnapshot(this.deps, configId);
+        const snapshot = await publishProviderSnapshot(this.deps, configId, {
+          refreshCatalog: true,
+        });
         return { snapshot } satisfies LlmSettingsResults['refreshCatalog'];
       }
       case 'setMcpServer': {
@@ -1915,6 +2049,37 @@ export class LlmSettingsRouter {
       case 'respondToPermission': {
         const response = parsePermissionResponse(args);
         return await applyPermissionResponse(this.deps, response, context);
+      }
+      case 'submitTask': {
+        if (!this.deps.submitTask) {
+          throw new GatewayError({
+            code: 'unsupported',
+            message: 'Task submission is not available on this daemon',
+          });
+        }
+        rejectUnknownKeys(
+          args,
+          [
+            'idempotencyKey',
+            'purpose',
+            'messages',
+            'responseSchema',
+            'requiredCapabilities',
+            'tools',
+            'toolPolicy',
+            'workspace',
+            'budget',
+            'deadlineAt',
+            'route',
+          ],
+          'args',
+        );
+        const request = args as unknown as TaskSubmitRequest;
+        const callerId =
+          typeof context.callerId === 'string' && context.callerId.length > 0
+            ? context.callerId
+            : LOCAL_RUNTIME_CALLER_ID;
+        return (await this.deps.submitTask(callerId, request)) satisfies TaskSubmitResponse;
       }
       case 'getTask': {
         rejectUnknownKeys(args, ['taskId'], 'args');

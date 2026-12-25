@@ -37,6 +37,7 @@ const FIELDS: ProviderConfigField[] = [
   { key: 'timeoutMs', label: 'Timeout', kind: 'number', min: 100, max: 60_000 },
   { key: 'stream', label: 'Stream', kind: 'toggle', defaultValue: false },
   { key: 'command', label: 'Command', kind: 'command' },
+  { key: 'model', label: 'Model', kind: 'text' },
   {
     key: 'extra',
     label: 'Extra',
@@ -157,6 +158,91 @@ function setup(
 }
 
 describe('ProviderRegistry registration', () => {
+  test('exposes read-only metadata matching validation and rejects malformed field definitions', () => {
+    const state = createState();
+    const registry = new ProviderRegistry();
+    const fields = [
+      { ...FIELDS[0], internal: 'must-not-leak' },
+      FIELDS[1],
+      FIELDS[2],
+      FIELDS[3],
+      FIELDS[4],
+      FIELDS[5],
+      FIELDS[6],
+      FIELDS[7],
+    ] as ProviderConfigField[];
+    registry.register(createRegistration(state, { fields }));
+    const metadata = registry.listTypeMetadata();
+    expect(metadata).toHaveLength(1);
+    expect(metadata[0]).toEqual({
+      type: 'test-provider',
+      label: 'Test Provider',
+      configFields: FIELDS,
+    });
+    expect(metadata[0]?.configFields).toEqual(registry.getType('test-provider')?.configFields);
+    expect(JSON.stringify(metadata)).not.toContain('must-not-leak');
+    expect(JSON.stringify(metadata)).not.toContain('createAdapter');
+    const selectField = metadata[0]?.configFields.find((field) => field.kind === 'select');
+    expect(selectField).toEqual(
+      expect.objectContaining({
+        key: 'region',
+        defaultValue: 'us',
+        options: [
+          { value: 'us', label: 'United States' },
+          { value: 'eu', label: 'Europe' },
+        ],
+      }),
+    );
+    const invalidSelect = registry.validateConfig(
+      makeConfig({ settings: { endpoint: 'x', region: 'mars' } }),
+    );
+    expect(invalidSelect.issues).toContainEqual(
+      expect.objectContaining({ field: 'settings.region', code: 'invalid_option' }),
+    );
+    const requiredIssueRegistry = new ProviderRegistry();
+    expect(() =>
+      requiredIssueRegistry.register({
+        ...createRegistration(createState(), { type: 'bad-required' }),
+        configFields: [
+          { ...FIELDS[0], required: 'yes' as unknown as boolean } as ProviderConfigField,
+        ],
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_request' }));
+    expect(() =>
+      requiredIssueRegistry.register({
+        ...createRegistration(createState(), { type: 'bad-visibility' }),
+        configFields: [
+          {
+            ...FIELDS[0],
+            visibleWhen: { field: 'stream', equals: 'x'.repeat(4097) },
+          } as ProviderConfigField,
+        ],
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_request' }));
+    expect(() =>
+      requiredIssueRegistry.register({
+        ...createRegistration(createState(), { type: 'blank-visibility' }),
+        configFields: [
+          {
+            ...FIELDS[0],
+            visibleWhen: { field: '   ', equals: true },
+          } as ProviderConfigField,
+        ],
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_request' }));
+    expect(() =>
+      requiredIssueRegistry.register({
+        ...createRegistration(createState(), { type: 'empty-option' }),
+        configFields: [
+          {
+            ...FIELDS[2],
+            options: [{ value: '', label: 'Empty' }],
+          } as ProviderConfigField,
+        ],
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_request' }));
+  });
+
   test('registers a test provider, rejects duplicate types and bounds registrations', () => {
     const state = createState();
     const { registry } = setup(state);
@@ -631,6 +717,90 @@ describe('Provider status and catalog hooks', () => {
       models: [],
       stale: true,
     });
+  });
+
+  test('merges discovered, manual and default models, excludes hidden ids and keeps the default available', async () => {
+    const state = createState({
+      catalog: {
+        models: [
+          { id: 'default-model', label: 'Default', supportsTools: true },
+          { id: 'model-b', label: 'Model B', supportsTools: true },
+          { id: 'model-hidden', label: 'Hidden', supportsTools: true },
+          { id: 'model-a', label: 'Model A', supportsTools: false },
+        ],
+      },
+    });
+    const { registry } = setup(state);
+    const curation = {
+      manual: [
+        {
+          id: 'manual-1',
+          label: 'Manual 1',
+          contextWindow: 8192,
+          supportsTools: false,
+          pricing: { inputPerMillion: 1.5 },
+        },
+        { id: 'model-a', label: 'Duplicate Manual' },
+      ],
+      hidden: ['model-hidden'],
+    };
+    const config = makeConfig({
+      settings: { endpoint: 'https://api.example.test', model: 'default-model' },
+      models: curation,
+    });
+    registry.upsertConfig(config);
+    const catalog = await registry.refreshCatalog('cfg-1');
+    expect(catalog.models.map((model) => model.id)).toEqual([
+      'default-model',
+      'model-b',
+      'model-a',
+      'manual-1',
+    ]);
+    expect(catalog.models.find((model) => model.id === 'manual-1')).toEqual({
+      id: 'manual-1',
+      label: 'Manual 1',
+      supportsTools: false,
+      contextWindow: 8192,
+      pricing: { inputPerMillion: 1.5 },
+    });
+
+    registry.upsertConfig({
+      ...config,
+      models: { manual: curation.manual, hidden: ['model-hidden', 'model-b'] },
+    });
+    expect(registry.getCatalog('cfg-1').models.map((model) => model.id)).toEqual([
+      'default-model',
+      'model-a',
+      'manual-1',
+    ]);
+    expect(state.calls.catalog).toBe(1);
+    registry.upsertConfig({
+      ...config,
+      models: { manual: curation.manual, hidden: ['model-hidden'] },
+    });
+    expect(registry.getCatalog('cfg-1').models.map((model) => model.id)).toContain('model-b');
+
+    expect(() =>
+      registry.upsertConfig({
+        ...config,
+        models: { manual: [], hidden: ['default-model'] },
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'provider_config_invalid' }));
+    expect(registry.getCatalog('cfg-1').models.map((model) => model.id)).toContain('model-b');
+    for (const models of [
+      { manual: [{ id: '   ' }], hidden: [] },
+      { manual: [{ id: 'dup' }, { id: 'dup' }], hidden: [] },
+      { manual: [{ id: 'bad', contextWindow: 0 }], hidden: [] },
+      { manual: [{ id: 'bad', thinkingOptions: ['x'.repeat(200)] }], hidden: [] },
+      { manual: [{ id: 'bad', unknown: true }], hidden: [] },
+      { manual: [], hidden: [''] },
+      { manual: [], hidden: ['model-hidden', 'model-hidden'] },
+    ]) {
+      expect(() =>
+        registry.upsertConfig({ ...config, models: models as unknown as typeof curation }),
+      ).toThrowError(expect.objectContaining({ code: 'provider_config_invalid' }));
+    }
+    expect(registry.getCatalog('cfg-1').models.map((model) => model.id)).toContain('model-b');
   });
 
   test('builds config snapshots with status, capabilities, catalog and secret presence', async () => {

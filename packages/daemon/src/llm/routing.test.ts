@@ -58,6 +58,7 @@ function provider(
     status?: ProviderConfigSnapshot['status'];
     capabilities?: Partial<ProviderCapabilities>;
     models?: CatalogModel[];
+    curation?: ProviderConfigSnapshot['models'];
     tools?: ProviderConfigSnapshot['tools'];
   } = {},
 ): ProviderConfigSnapshot {
@@ -68,6 +69,7 @@ function provider(
     enabled: patch.enabled ?? true,
     settings: {},
     tools: patch.tools ?? { enabled: true, disabledTools: [] },
+    ...(patch.curation !== undefined ? { models: patch.curation } : {}),
     status: patch.status ?? { state: 'ready' },
     capabilities: baseCapabilities(patch.capabilities),
     catalog: { models: patch.models ?? [baseModel()] },
@@ -590,6 +592,171 @@ describe('route resolution, matching and fallbacks', () => {
         workspaceId: 'shared/alice/id',
       });
     }
+  });
+
+  test('resolves explicit task routes with inherited route policy and no configured fallbacks', () => {
+    const state = makeState({
+      providers: new Map([
+        [
+          'openai',
+          provider('openai', {
+            models: [baseModel({ id: 'model-a' }), baseModel({ id: 'org/model:latest' })],
+          }),
+        ],
+        [
+          'anthropic',
+          provider('anthropic', { type: 'anthropic', models: [baseModel({ id: 'claude' })] }),
+        ],
+      ]),
+      groups: allGroups(),
+      consents: allowConsents(),
+      routeGrants: new Map([['default', { coreTools: true }]]),
+      config: {
+        defaultRoute: {
+          configId: 'openai',
+          model: 'model-a',
+          toolPolicy: policy({ coreTools: true }),
+          fallback: [{ configId: 'anthropic', model: 'claude' }],
+        },
+        purposes: { grading: { configId: 'anthropic', model: 'claude' } },
+      },
+    });
+    const env = makeEnv(state);
+    const explicit = resolveTaskRoute(
+      task({ route: { configId: 'openai', model: 'org/model:latest' } }),
+      {},
+      env,
+    );
+    expect(explicit.ok).toBe(true);
+    if (explicit.ok) {
+      expect(explicit.routeKey).toBe('default');
+      expect(explicit.snapshot).toMatchObject({
+        configId: 'openai',
+        model: 'org/model:latest',
+        fallbacks: [],
+        toolPolicy: { coreTools: true },
+      });
+    }
+
+    const purposeExplicit = resolveTaskRoute(
+      task({ purpose: 'grading', route: { configId: 'openai', model: 'org/model:latest' } }),
+      {},
+      env,
+    );
+    expect(purposeExplicit.ok).toBe(true);
+    if (purposeExplicit.ok) {
+      expect(purposeExplicit.routeKey).toBe('grading');
+      expect(purposeExplicit.snapshot).toMatchObject({
+        configId: 'openai',
+        model: 'org/model:latest',
+        fallbacks: [],
+        toolPolicy: { preapproved: [], unmatched: 'deny' },
+      });
+    }
+
+    const fallback = resolveTaskRoute(task(), {}, env);
+    expect(fallback.ok).toBe(true);
+    if (fallback.ok) {
+      expect(fallback.snapshot).toMatchObject({
+        configId: 'openai',
+        model: 'model-a',
+        fallbacks: [{ configId: 'anthropic', providerType: 'anthropic', model: 'claude' }],
+      });
+    }
+  });
+
+  test('rejects missing, disabled, incompatible or ungranted explicit task routes', () => {
+    const state = makeState({
+      providers: new Map([
+        ['openai', provider('openai')],
+        ['other', provider('other', { models: [baseModel({ id: 'model-b' })] })],
+        ['disabled', provider('disabled', { enabled: false })],
+        ['empty', provider('empty', { models: [] })],
+        ['limited', provider('limited', { capabilities: { vision: false } })],
+        ['no-tools', provider('no-tools', { tools: { enabled: false, disabledTools: [] } })],
+      ]),
+      routeGrants: new Map([['default', { web: true }]]),
+      config: {
+        defaultRoute: {
+          configId: 'openai',
+          model: 'model-a',
+          toolPolicy: policy({ web: true }),
+        },
+        purposes: {},
+      },
+    });
+    const env = makeEnv(state);
+    expect(
+      resolveTaskRoute(task({ route: { configId: 'missing', model: 'model-a' } }), {}, env),
+    ).toMatchObject({ ok: false, code: 'provider_not_configured' });
+    expect(
+      resolveTaskRoute(task({ route: { configId: 'disabled', model: 'model-a' } }), {}, env),
+    ).toMatchObject({ ok: false, code: 'provider_not_configured' });
+    expect(
+      resolveTaskRoute(task({ route: { configId: 'openai', model: 'model-b' } }), {}, env),
+    ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    expect(
+      resolveTaskRoute(task({ route: { configId: 'other', model: 'model-a' } }), {}, env),
+    ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    expect(
+      resolveTaskRoute(
+        task({
+          route: { configId: 'limited', model: 'model-a' },
+          requiredCapabilities: { vision: true },
+        }),
+        {},
+        env,
+      ),
+    ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    expect(
+      resolveTaskRoute(task({ route: { configId: 'no-tools', model: 'model-a' } }), {}, env),
+    ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    expect(
+      resolveTaskRoute(
+        task({ route: { configId: 'openai', model: 'model-a' }, tools: { web: true } }),
+        { callerGrants: ['llm.generate'] },
+        env,
+      ),
+    ).toMatchObject({ ok: false, code: 'unauthorized' });
+    expect(
+      resolveTaskRoute(
+        task({ route: { configId: 'openai', model: 'model-a' }, tools: { web: true } }),
+        { callerGrants: ['llm.generate', 'llm.tools'] },
+        env,
+      ).ok,
+    ).toBe(true);
+    const allowance = resolveTaskRoute(
+      task({ route: { configId: 'empty', model: 'custom/model' } }),
+      { callerGrants: ['llm.generate', 'llm.tools'] },
+      env,
+    );
+    expect(allowance.ok).toBe(true);
+    if (allowance.ok) expect(allowance.snapshot.model).toBe('custom/model');
+
+    const hiddenConfig: RoutingConfig = {
+      defaultRoute: { configId: 'hidden-provider', model: 'hidden-model' },
+      purposes: {},
+    };
+    const hiddenState = makeState({
+      providers: new Map([
+        [
+          'hidden-provider',
+          provider('hidden-provider', {
+            models: [],
+            curation: { manual: [], hidden: ['hidden-model'] },
+          }),
+        ],
+      ]),
+      config: hiddenConfig,
+    });
+    expect(
+      resolveTaskRoute(
+        task({ route: { configId: 'hidden-provider', model: 'hidden-model' } }),
+        {},
+        makeEnv(hiddenState),
+      ),
+    ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    expect(validateRoutingConfig(hiddenConfig, makeEnv(hiddenState)).ok).toBe(false);
   });
 
   test('failures map to provider_not_configured, no_compatible_provider and unauthorized', () => {

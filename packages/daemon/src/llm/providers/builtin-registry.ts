@@ -1,6 +1,7 @@
 // Built-in provider type registrations (HTTP model APIs and headless CLI/ACP harnesses).
 
 import type {
+  CatalogModel,
   ProviderCapabilities,
   ProviderCatalog,
   ProviderConfig,
@@ -14,7 +15,7 @@ import {
   type ProviderTypeRegistration,
 } from '../registry.js';
 import type { ErrorReporter } from '../secrets.js';
-import type { HarnessAdapter } from './harness-process.js';
+import type { HarnessAdapter, HarnessProbeDeps, HarnessProbeResult } from './harness-process.js';
 import { createClaudeCodeAdapter } from './claude-code.js';
 import { createCodexAdapter } from './codex.js';
 import { createOmpAdapter } from './omp.js';
@@ -23,10 +24,11 @@ import { createAcpAdapter } from './acp.js';
 import { createAnthropicAdapter } from './anthropic.js';
 import { createOllamaAdapter } from './ollama.js';
 import { createOpenAiCompatibleAdapter } from './openai-compatible.js';
-import type {
-  FetchLike,
-  ProviderAdapter as RuntimeProviderAdapter,
-  ProviderRuntimeDeps,
+import {
+  providerError,
+  type FetchLike,
+  type ProviderAdapter as RuntimeProviderAdapter,
+  type ProviderRuntimeDeps,
 } from './types.js';
 
 export interface BuiltinProviderDeps {
@@ -37,16 +39,26 @@ export interface BuiltinProviderDeps {
     field: string,
   ) => string | undefined | Promise<string | undefined>;
   reportError?: ErrorReporter;
+  /** Injected process seam for fake harness probes in tests. */
+  harnessProbeDeps?: HarnessProbeDeps;
 }
 
-const textField = (key: string, label: string, placeholder?: string): ProviderConfigField => ({
+const textField = (
+  key: string,
+  label: string,
+  placeholder?: string,
+): Extract<ProviderConfigField, { kind: 'text' }> => ({
   kind: 'text',
   key,
   label,
   ...(placeholder !== undefined ? { placeholder } : {}),
 });
 
-const commandField = (key: string, label: string, placeholder?: string): ProviderConfigField => ({
+const commandField = (
+  key: string,
+  label: string,
+  placeholder?: string,
+): Extract<ProviderConfigField, { kind: 'command' }> => ({
   kind: 'command',
   key,
   label,
@@ -161,21 +173,21 @@ function httpRegistration(options: {
 }
 
 const HTTP_FIELDS: readonly ProviderConfigField[] = [
-  textField('baseUrl', 'Base URL', 'https://api.example.com/v1'),
+  { ...textField('baseUrl', 'Base URL', 'https://api.example.com/v1'), required: true },
   secretField('apiKey', 'API key'),
   textField('model', 'Default model'),
   numberField('timeoutMs', 'Request timeout (ms)', 1000, 300_000, 30_000),
 ];
 
 const HARNESS_FIELDS: readonly ProviderConfigField[] = [
-  commandField('command', 'Executable'),
+  { ...commandField('command', 'Executable', 'omp'), required: true, defaultValue: 'omp' },
   textField('model', 'Default model'),
   numberField('timeoutMs', 'Task timeout (ms)', 1000, 3_600_000, 300_000),
   toggleField('hostConsent', 'Allow host permission tier'),
 ];
 
-function harnessFields(mode: boolean): readonly ProviderConfigField[] {
-  if (!mode) return HARNESS_FIELDS;
+function harnessFields(modeDefault?: 'headless' | 'rpc'): readonly ProviderConfigField[] {
+  if (modeDefault === undefined) return HARNESS_FIELDS;
   return [
     ...HARNESS_FIELDS,
     selectField(
@@ -185,7 +197,7 @@ function harnessFields(mode: boolean): readonly ProviderConfigField[] {
         { value: 'headless', label: 'Headless' },
         { value: 'rpc', label: 'RPC' },
       ],
-      'headless',
+      modeDefault,
     ),
   ];
 }
@@ -216,6 +228,40 @@ interface ProbeCacheEntry {
   fingerprint: string;
   capabilities: ProviderCapabilities;
   status: ProviderStatusInfo;
+  models?: CatalogModel[];
+}
+
+function cloneCatalogModel(model: CatalogModel): CatalogModel {
+  return {
+    id: model.id,
+    label: model.label,
+    supportsTools: model.supportsTools,
+    ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+    ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
+    ...(model.supportsStructuredOutput !== undefined
+      ? { supportsStructuredOutput: model.supportsStructuredOutput }
+      : {}),
+    ...(model.supportsVision !== undefined ? { supportsVision: model.supportsVision } : {}),
+    ...(model.thinkingOptions !== undefined ? { thinkingOptions: [...model.thinkingOptions] } : {}),
+    ...(model.pricing !== undefined ? { pricing: { ...model.pricing } } : {}),
+  };
+}
+
+function defaultHarnessCatalog(
+  current: ProviderConfig,
+  capabilities: ProviderCapabilities,
+): ProviderCatalog {
+  const model = readString(current, 'model');
+  if (!model) return { models: [] };
+  return {
+    models: [
+      {
+        id: model,
+        label: model,
+        supportsTools: capabilities.toolCalling || capabilities.harnessTools,
+      },
+    ],
+  };
 }
 
 function harnessRegistration(options: {
@@ -223,13 +269,33 @@ function harnessRegistration(options: {
   label: string;
   fields: readonly ProviderConfigField[];
   factory: (config: ProviderConfig) => HarnessAdapter;
+  supportsModelDiscovery?: boolean;
+  probeDeps?: HarnessProbeDeps;
 }): ProviderTypeRegistration {
   const cache = new Map<string, ProbeCacheEntry>();
-  const fingerprint = (config: ProviderConfig): string => JSON.stringify(config.settings);
+  const fingerprint = (config: ProviderConfig): string =>
+    JSON.stringify({ type: config.type, settings: config.settings });
   const adapterFor = (config: ProviderConfig): HarnessAdapter => options.factory(config);
   const cached = (config: ProviderConfig): ProbeCacheEntry | undefined => {
     const entry = cache.get(config.id);
     return entry !== undefined && entry.fingerprint === fingerprint(config) ? entry : undefined;
+  };
+  const store = (config: ProviderConfig, result: HarnessProbeResult): void => {
+    if (cache.size >= 256 && !cache.has(config.id)) {
+      const first = cache.keys().next().value;
+      if (first !== undefined) cache.delete(first);
+    }
+    cache.set(config.id, {
+      fingerprint: fingerprint(config),
+      capabilities: result.capabilities,
+      status: result.status,
+      ...(result.models !== undefined ? { models: result.models.map(cloneCatalogModel) } : {}),
+    });
+  };
+  const runProbe = async (config: ProviderConfig): Promise<HarnessProbeResult> => {
+    const result = await adapterFor(config).probe(options.probeDeps);
+    store(config, result);
+    return result;
   };
   return {
     type: options.type,
@@ -237,32 +303,46 @@ function harnessRegistration(options: {
     configFields: options.fields,
     createAdapter: (config) => ({
       capabilities: () => cached(config)?.capabilities ?? adapterFor(config).capabilities(),
-      status: async (current) => {
-        const result = await adapterFor(current).probe();
-        if (cache.size >= 256 && !cache.has(current.id)) {
-          const first = cache.keys().next().value;
-          if (first !== undefined) cache.delete(first);
-        }
-        cache.set(current.id, {
-          fingerprint: fingerprint(current),
-          capabilities: result.capabilities,
-          status: result.status,
-        });
-        return result.status;
-      },
-      listCatalog: async (current): Promise<ProviderCatalog> => {
-        const model = readString(current, 'model');
-        if (!model) return { models: [] };
-        const capabilities = cached(current)?.capabilities ?? adapterFor(current).capabilities();
+      probe: async (current) => {
+        const result = await runProbe(current);
         return {
-          models: [
-            {
-              id: model,
-              label: model,
-              supportsTools: capabilities.toolCalling || capabilities.harnessTools,
-            },
-          ],
+          status: result.status,
+          capabilities: result.capabilities,
+          ...(result.models !== undefined
+            ? { catalog: { models: result.models.map(cloneCatalogModel) } }
+            : {}),
         };
+      },
+      status: async (current) => (await runProbe(current)).status,
+      listCatalog: async (current, listOptions): Promise<ProviderCatalog> => {
+        if (!options.supportsModelDiscovery) {
+          const capabilities = cached(current)?.capabilities ?? adapterFor(current).capabilities();
+          return defaultHarnessCatalog(current, capabilities);
+        }
+        const entry = listOptions?.refresh ? undefined : cached(current);
+        if (entry !== undefined) {
+          if (entry.status.state !== 'ready') {
+            throw providerError(
+              'llm_unavailable',
+              entry.status.diagnostic ?? 'Harness model discovery failed',
+            );
+          }
+          if (entry.models !== undefined) {
+            return { models: entry.models.map(cloneCatalogModel) };
+          }
+          return defaultHarnessCatalog(current, entry.capabilities);
+        }
+        const result = await runProbe(current);
+        if (result.status.state !== 'ready') {
+          throw providerError(
+            'llm_unavailable',
+            result.status.diagnostic ?? 'Harness model discovery failed',
+          );
+        }
+        if (result.models !== undefined) {
+          return { models: result.models.map(cloneCatalogModel) };
+        }
+        return defaultHarnessCatalog(current, result.capabilities);
       },
     }),
   };
@@ -318,30 +398,36 @@ export function registerBuiltinProviderTypes(
       label: 'Claude Code',
       fields: HARNESS_FIELDS,
       factory: adapterForHarness,
+      ...(deps.harnessProbeDeps !== undefined ? { probeDeps: deps.harnessProbeDeps } : {}),
     }),
     harnessRegistration({
       type: 'codex',
       label: 'Codex',
       fields: HARNESS_FIELDS,
       factory: adapterForHarness,
+      ...(deps.harnessProbeDeps !== undefined ? { probeDeps: deps.harnessProbeDeps } : {}),
     }),
     harnessRegistration({
       type: 'omp',
       label: 'Oh My Pi',
-      fields: harnessFields(true),
+      fields: harnessFields('rpc'),
       factory: adapterForHarness,
+      supportsModelDiscovery: true,
+      ...(deps.harnessProbeDeps !== undefined ? { probeDeps: deps.harnessProbeDeps } : {}),
     }),
     harnessRegistration({
       type: 'pi',
       label: 'Pi',
-      fields: harnessFields(true),
+      fields: harnessFields('headless'),
       factory: adapterForHarness,
+      ...(deps.harnessProbeDeps !== undefined ? { probeDeps: deps.harnessProbeDeps } : {}),
     }),
     harnessRegistration({
       type: 'acp',
       label: 'Generic ACP',
       fields: HARNESS_FIELDS,
       factory: adapterForHarness,
+      ...(deps.harnessProbeDeps !== undefined ? { probeDeps: deps.harnessProbeDeps } : {}),
     }),
   ];
   for (const registration of registrations) {

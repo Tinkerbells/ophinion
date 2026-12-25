@@ -12,7 +12,7 @@ export interface FileSystemPort {
   writeFile(path: string, data: string, options: { mode?: number }): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
   chmod(path: string, mode: number): Promise<void>;
-  stat(path: string): Promise<{ mode: number }>;
+  stat(path: string): Promise<{ mode: number; size?: number }>;
   unlink(path: string): Promise<void>;
 }
 
@@ -29,7 +29,7 @@ export function createNodeFileSystem(): FileSystemPort {
     chmod: (path, mode) => chmod(path, mode),
     stat: async (path) => {
       const metadata = await stat(path);
-      return { mode: metadata.mode };
+      return { mode: metadata.mode, size: metadata.size };
     },
     unlink: (path) => unlink(path),
   };

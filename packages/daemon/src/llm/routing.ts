@@ -1571,6 +1571,12 @@ function selectCandidateModels(
   provider: ProviderConfigSnapshot,
   routeModel: string | undefined,
 ): { ok: true; models: CatalogModel[] } | RouteResolutionFailure {
+  if (routeModel !== undefined && provider.models?.hidden.includes(routeModel) === true) {
+    return failureResult(
+      'no_compatible_provider',
+      `Model ${routeModel} is hidden for provider ${provider.id}`,
+    );
+  }
   const models = provider.catalog?.models ?? [];
   if (routeModel === undefined) {
     if (models.length === 0) {
@@ -1784,6 +1790,15 @@ function validateNodeModel(
   path: string,
   issues: RouteValidationIssue[],
 ): boolean {
+  if (route.model !== undefined && provider.models?.hidden.includes(route.model) === true) {
+    addIssue(
+      issues,
+      `${path}.model`,
+      'no_compatible_provider',
+      `Model ${route.model} is hidden for provider ${route.configId}`,
+    );
+    return false;
+  }
   const models = provider.catalog?.models ?? [];
   if (route.model !== undefined && models.length > 0) {
     if (models.some((model) => model.id === route.model)) return true;
@@ -2075,6 +2090,44 @@ export function validateRoutingConfig(
   return issues.length > 0 ? { ok: false, errors: issues } : { ok: true };
 }
 
+function selectExplicitTaskRoute(
+  request: TaskRequest,
+  env: RoutingEnvironment,
+): { ok: true; route: Route; routeKey: string } | RouteResolutionFailure {
+  const explicit = request.route;
+  if (explicit === undefined) {
+    return failureResult('invalid_request', 'Explicit task route is required');
+  }
+  const config = env.getRoutingConfig();
+  let routeKey = 'default';
+  let baseRoute: Route | undefined;
+  if (config !== undefined) {
+    const purposes = config.purposes ?? {};
+    const hasPurpose =
+      typeof request.purpose === 'string' &&
+      request.purpose.length > 0 &&
+      Object.prototype.hasOwnProperty.call(purposes, request.purpose);
+    routeKey = hasPurpose && typeof request.purpose === 'string' ? request.purpose : 'default';
+    baseRoute = hasPurpose ? purposes[request.purpose as string] : config.defaultRoute;
+  }
+  const inheritedPolicy =
+    baseRoute !== undefined &&
+    baseRoute !== null &&
+    typeof baseRoute === 'object' &&
+    baseRoute.toolPolicy !== undefined
+      ? { toolPolicy: baseRoute.toolPolicy }
+      : {};
+  return {
+    ok: true,
+    route: {
+      configId: explicit.configId,
+      model: explicit.model,
+      ...inheritedPolicy,
+    },
+    routeKey,
+  };
+}
+
 function selectRouteForTask(
   config: RoutingConfig,
   purpose: string | undefined,
@@ -2206,7 +2259,9 @@ function evaluateRouteNode(
   }
   if (
     route.model !== undefined &&
-    (typeof route.model !== 'string' || route.model.length > LLM_MODEL_ID_MAX_LENGTH)
+    (typeof route.model !== 'string' ||
+      route.model.trim().length === 0 ||
+      route.model.length > LLM_MODEL_ID_MAX_LENGTH)
   ) {
     return failureResult('invalid_request', 'Route model is invalid');
   }
@@ -2299,13 +2354,18 @@ export function resolveTaskRoute(
   env: RoutingEnvironment,
 ): RouteResolutionResult {
   const config = env.getRoutingConfig();
-  if (config === undefined) {
-    return failureResult('provider_not_configured', 'No provider is configured');
+  let selected: { ok: true; route: Route; routeKey: string } | RouteResolutionFailure;
+  if (request.route !== undefined) {
+    selected = selectExplicitTaskRoute(request, env);
+  } else {
+    if (config === undefined) {
+      return failureResult('provider_not_configured', 'No provider is configured');
+    }
+    selected = selectRouteForTask(config, request.purpose);
   }
-  const selected = selectRouteForTask(config, request.purpose);
   if (!selected.ok) return selected;
   const { route, routeKey } = selected;
-  const tree = collectRouteTree(route, 'defaultRoute');
+  const tree = collectRouteTree(route, request.route !== undefined ? 'route' : 'defaultRoute');
   if (!tree.ok) return failureResult('invalid_request', tree.message);
   if (tree.tree.count > LLM_ROUTE_FALLBACK_MAX_COUNT + 1) {
     return failureResult(

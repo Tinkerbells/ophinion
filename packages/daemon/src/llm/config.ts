@@ -37,7 +37,8 @@ import {
   type FileSystemPort,
 } from './secrets.js';
 
-const CONFIG_FILE_VERSION = 1;
+const CONFIG_FILE_VERSION = 2;
+const PREVIOUS_CONFIG_FILE_VERSION = 1;
 const MAX_MCP_SERVERS = 64;
 const MAX_SECRET_PRESENCE_KEYS = 512;
 const MAX_URL_LENGTH = LLM_SETTINGS_STRING_MAX_LENGTH;
@@ -638,7 +639,7 @@ function parseDocument(text: string): LlmConfigDocument {
       throw new ConfigStoreError('invalid_file', `Configuration field ${key} is not supported`);
     }
   }
-  if (parsed.version !== CONFIG_FILE_VERSION) {
+  if (parsed.version !== CONFIG_FILE_VERSION && parsed.version !== PREVIOUS_CONFIG_FILE_VERSION) {
     throw new ConfigStoreError('invalid_file', 'Configuration file version is not supported');
   }
   const toolsProblem = validateToolGroupsSettings(parsed.tools);

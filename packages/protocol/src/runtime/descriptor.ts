@@ -38,6 +38,7 @@ export const RUNTIME_CLIENT_ID_MAX_LENGTH = 128;
 export const RUNTIME_CONNECTION_ID_MAX_LENGTH = 128;
 export const RUNTIME_SUBSCRIPTION_ID_MAX_LENGTH = 128;
 export const RUNTIME_SERVER_VERSION_MAX_LENGTH = 64;
+export const RUNTIME_DAEMON_ID_MAX_LENGTH = 128;
 export const RUNTIME_TOKEN_MAX_LENGTH = 512;
 export const RUNTIME_TIMESTAMP_MAX_LENGTH = 64;
 
@@ -58,6 +59,8 @@ export interface RuntimeWelcomePayload {
   protocolVersion: RuntimeProtocolVersion;
   serverVersion: string;
   connectionId: string;
+  /** Stable non-secret daemon identity for catalog cache scoping; absent on older daemons. */
+  daemonId?: string;
 }
 
 export interface RuntimeWelcomeResponse {

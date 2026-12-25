@@ -1,4 +1,8 @@
 import {
+  LLM_CATALOG_MAX_MODELS,
+  LLM_LABEL_MAX_LENGTH,
+  LLM_MODEL_ID_MAX_LENGTH,
+  type CatalogModel,
   type JsonObject,
   type JsonValue,
   type LlmErrorEnvelope,
@@ -59,6 +63,120 @@ const OMP_NO_TOOLS_ARGS = [
   '--no-rules',
   '--no-context-files',
 ] as const;
+function readOmpBoolean(
+  entry: Record<string, unknown>,
+  camelKey: string,
+  snakeKey: string,
+): boolean | undefined {
+  const camel = entry[camelKey];
+  if (typeof camel === 'boolean') return camel;
+  const snake = entry[snakeKey];
+  return typeof snake === 'boolean' ? snake : undefined;
+}
+
+function readOmpModelId(entry: Record<string, unknown>): string | undefined {
+  const selector = firstString(entry, 'selector')?.trim();
+  if (selector !== undefined && selector.length > 0) return selector;
+  const provider = firstString(entry, 'provider')?.trim();
+  const rawId = firstString(entry, 'id')?.trim();
+  if (provider !== undefined && provider.length > 0 && rawId !== undefined && rawId.length > 0) {
+    return `${provider}/${rawId}`;
+  }
+  return rawId !== undefined && rawId.length > 0 ? rawId : undefined;
+}
+
+function readOmpPositiveInt(
+  entry: Record<string, unknown>,
+  keys: readonly string[],
+): number | undefined {
+  for (const key of keys) {
+    const value = firstNumber(entry, key);
+    if (value !== undefined && Number.isSafeInteger(value) && value > 0) return value;
+  }
+  return undefined;
+}
+
+function readOmpThinkingOptions(entry: Record<string, unknown>): string[] | undefined {
+  let raw: unknown;
+  if (Array.isArray(entry.thinkingOptions)) raw = entry.thinkingOptions;
+  else if (Array.isArray(entry.thinking_options)) raw = entry.thinking_options;
+  if (!Array.isArray(raw)) return undefined;
+  const thinking: string[] = [];
+  for (const value of raw) {
+    if (thinking.length >= 64) break;
+    if (
+      typeof value === 'string' &&
+      value.trim().length > 0 &&
+      value.length <= LLM_LABEL_MAX_LENGTH
+    ) {
+      thinking.push(value);
+    }
+  }
+  return thinking.length > 0 ? thinking : undefined;
+}
+
+function ompModelFromEntry(entry: Record<string, unknown>): CatalogModel | undefined {
+  const id = readOmpModelId(entry);
+  if (id === undefined || id.length > LLM_MODEL_ID_MAX_LENGTH) return undefined;
+  const rawLabel = firstString(entry, 'label', 'displayName', 'display_name', 'name')?.trim();
+  const label =
+    rawLabel !== undefined && rawLabel.length > 0
+      ? rawLabel.slice(0, LLM_LABEL_MAX_LENGTH)
+      : id.slice(0, LLM_LABEL_MAX_LENGTH);
+  const model: CatalogModel = {
+    id,
+    label,
+    supportsTools: readOmpBoolean(entry, 'supportsTools', 'supports_tools') ?? true,
+  };
+  const contextWindow = readOmpPositiveInt(entry, [
+    'contextWindow',
+    'context_window',
+    'contextLength',
+    'context_length',
+  ]);
+  if (contextWindow !== undefined) model.contextWindow = contextWindow;
+  const maxOutputTokens = readOmpPositiveInt(entry, ['maxOutputTokens', 'maxTokens', 'max_tokens']);
+  if (maxOutputTokens !== undefined) model.maxOutputTokens = maxOutputTokens;
+  const structured = readOmpBoolean(
+    entry,
+    'supportsStructuredOutput',
+    'supports_structured_output',
+  );
+  if (structured !== undefined) model.supportsStructuredOutput = structured;
+  const vision = readOmpBoolean(entry, 'supportsVision', 'supports_vision');
+  if (vision !== undefined) model.supportsVision = vision;
+  const thinking = readOmpThinkingOptions(entry);
+  if (thinking !== undefined) model.thinkingOptions = thinking;
+  return model;
+}
+
+function parseOmpModelsFromOutput(result: HarnessRunResult): CatalogModel[] | undefined {
+  if (result.spawnErrorCode !== undefined || result.timedOut || result.exitCode !== 0) {
+    return undefined;
+  }
+  if (result.error !== null || result.stdoutTruncated) return undefined;
+  const stdout = result.stdout.trim();
+  if (stdout.length === 0) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.models)) return undefined;
+  const models: CatalogModel[] = [];
+  const seen = new Set<string>();
+  for (const entry of parsed.models) {
+    if (models.length >= LLM_CATALOG_MAX_MODELS) break;
+    if (!isRecord(entry)) continue;
+    const model = ompModelFromEntry(entry);
+    if (model === undefined || seen.has(model.id)) continue;
+    seen.add(model.id);
+    models.push(model);
+  }
+  if (parsed.models.length > 0 && models.length === 0) return undefined;
+  return models;
+}
 
 function resolveOmpMode(config: OmpAdapterConfig): OmpMode {
   if (config.mode === 'rpc') return 'rpc';
@@ -84,7 +202,7 @@ function ompCapabilities(config: OmpAdapterConfig): ProviderCapabilities {
       : ['no_tools', 'workspace'],
     usageReporting: true,
     costReporting: true,
-    modelDiscovery: false,
+    modelDiscovery: true,
   };
 }
 
@@ -108,13 +226,19 @@ function interpretOmpAuth(
 ): 'authenticated' | 'unauthenticated' | null {
   if (result.spawnErrorCode !== undefined) return null;
   const text = `${result.stdout}\n${result.stderr}`.toLowerCase();
-  if (result.exitCode !== 0 || result.error !== null) {
+  if (result.exitCode !== 0 || result.error !== null || result.stdoutTruncated) {
     return 'unauthenticated';
   }
   try {
     const parsed: unknown = JSON.parse(result.stdout.trim());
     if (isRecord(parsed) && Array.isArray(parsed.models)) {
       if (parsed.models.length === 0) return 'unauthenticated';
+      const hasUsableModel = parsed.models.some((entry) => {
+        if (!isRecord(entry)) return false;
+        const id = readOmpModelId(entry);
+        return id !== undefined && id.length <= LLM_MODEL_ID_MAX_LENGTH;
+      });
+      if (!hasUsableModel) return 'unauthenticated';
       if (expectedModel === undefined || !expectedModel.includes('/')) return 'authenticated';
       const separator = expectedModel.indexOf('/');
       const provider = expectedModel.slice(0, separator);
@@ -755,6 +879,7 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         versionArgs: ['--version'],
         authArgs: ['models', '--json', '--no-extensions'],
         interpretAuth: (result) => interpretOmpAuth(result, model),
+        extractModels: parseOmpModelsFromOutput,
       },
       {
         ...deps,

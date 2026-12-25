@@ -9,6 +9,10 @@ const RUNTIME_DIRECTORY = 'runtime';
 const LOCK_FILE = 'instance.lock';
 const LOCK_CLAIM_FILE = 'instance.lock.claim';
 const RECORD_FILE = 'instance.json';
+const IDENTITY_FILE = 'identity.json';
+const IDENTITY_VERSION = 1;
+const MAX_IDENTITY_FILE_BYTES = 1024;
+const DAEMON_ID_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const LOCK_RETRIES = 10;
 const CLAIM_WAIT_MS = 25;
 const MAX_STARTED_AT_LENGTH = 128;
@@ -24,6 +28,13 @@ export interface RuntimeInstanceIdentity {
   readonly pid: number;
   readonly startedAt: string;
 }
+
+export interface RuntimeDaemonIdentityRecord {
+  readonly version: typeof IDENTITY_VERSION;
+  readonly identity: string;
+}
+
+export type DaemonIdentityReporter = (error: unknown, context: string) => void;
 
 export interface RuntimeInstanceRecord extends RuntimeInstanceIdentity {
   readonly endpoint: RuntimeEndpoint;
@@ -133,6 +144,121 @@ export function instanceLockPath(dataDir: string): string {
 
 export function instanceRecordPath(dataDir: string): string {
   return join(runtimeDirectory(dataDir), RECORD_FILE);
+}
+
+export function daemonIdentityPath(dataDir: string): string {
+  return join(runtimeDirectory(dataDir), IDENTITY_FILE);
+}
+
+/** Validates the persisted non-secret daemon identity record shape. */
+export function parseDaemonIdentityRecord(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.some((key) => key !== 'version' && key !== 'identity')) return undefined;
+  if (value.version !== IDENTITY_VERSION) return undefined;
+  if (typeof value.identity !== 'string' || !DAEMON_ID_PATTERN.test(value.identity)) {
+    return undefined;
+  }
+  return value.identity;
+}
+
+function generateDaemonIdentity(): string {
+  return randomBytes(16).toString('base64url');
+}
+
+async function readPersistedIdentity(
+  filePath: string,
+  report: DaemonIdentityReporter,
+): Promise<{ state: 'valid'; identity: string } | { state: 'missing' } | { state: 'invalid' }> {
+  let text: string;
+  try {
+    text = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+    report(error, 'identity:read');
+    return { state: 'invalid' };
+  }
+  try {
+    if (Buffer.byteLength(text, 'utf8') > MAX_IDENTITY_FILE_BYTES) {
+      throw new Error('Daemon identity file exceeds the configured bound');
+    }
+    const parsed: unknown = JSON.parse(text);
+    const identity = parseDaemonIdentityRecord(parsed);
+    if (identity === undefined) throw new Error('Daemon identity file is malformed');
+    return { state: 'valid', identity };
+  } catch (error) {
+    report(error, 'identity:parse');
+    return { state: 'invalid' };
+  }
+}
+
+async function createIdentityFileExclusive(filePath: string, identity: string): Promise<boolean> {
+  const payload: RuntimeDaemonIdentityRecord = { version: IDENTITY_VERSION, identity };
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(filePath, 'wx', 0o600);
+    await handle.writeFile(`${JSON.stringify(payload)}\n`, 'utf8');
+    await handle.sync();
+    await handle.chmod(0o600);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined);
+  }
+}
+
+async function replaceIdentityFileAtomically(filePath: string, identity: string): Promise<void> {
+  const payload: RuntimeDaemonIdentityRecord = { version: IDENTITY_VERSION, identity };
+  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(tempPath, 'wx', 0o600);
+    await handle.writeFile(`${JSON.stringify(payload)}\n`, 'utf8');
+    await handle.sync();
+    await handle.chmod(0o600);
+    await handle.close();
+    handle = undefined;
+    await rename(tempPath, filePath);
+    await chmod(filePath, 0o600);
+  } catch (error) {
+    if (handle !== undefined) await handle.close().catch(() => undefined);
+    await unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Loads `<dataDir>/runtime/identity.json` or creates a stable random identity once. Malformed,
+ * oversized or unreadable files fall back to a fresh identity; the file never contains secrets,
+ * tokens, endpoints or host paths.
+ */
+export async function loadOrCreateDaemonIdentity(
+  dataDir: string,
+  reportError: DaemonIdentityReporter = () => undefined,
+): Promise<string> {
+  const directory = await ensureRuntimeDirectory(dataDir);
+  const filePath = join(directory, IDENTITY_FILE);
+  const existing = await readPersistedIdentity(filePath, reportError);
+  if (existing.state === 'valid') return existing.identity;
+  const generated = generateDaemonIdentity();
+  if (existing.state === 'missing') {
+    try {
+      if (await createIdentityFileExclusive(filePath, generated)) return generated;
+      const raced = await readPersistedIdentity(filePath, reportError);
+      if (raced.state === 'valid') return raced.identity;
+    } catch (error) {
+      reportError(error, 'identity:write');
+      return generated;
+    }
+  }
+  try {
+    await replaceIdentityFileAtomically(filePath, generated);
+  } catch (error) {
+    reportError(error, 'identity:write');
+  }
+  return generated;
 }
 
 async function ensureRuntimeDirectory(dataDir: string): Promise<string> {

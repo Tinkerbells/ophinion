@@ -13,6 +13,7 @@ export * from './mcp-bridge.js';
 export * from './mcp-server.js';
 export * from './permissions.js';
 export * from './plugin-tools.js';
+export * from './provider-cache.js';
 export * from './registry.js';
 export * from './retry.js';
 export * from './routing.js';

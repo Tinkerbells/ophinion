@@ -6,6 +6,7 @@ import {
   LLM_PERMISSION_MESSAGE_MAX_LENGTH,
   LLM_PERMISSION_PREVIEW_MAX_LENGTH,
   LLM_TASK_RESULT_MAX_LENGTH,
+  type CatalogModel,
   type HarnessPermissionTier,
   type JsonObject,
   type JsonSchema,
@@ -978,6 +979,8 @@ export interface HarnessProbeResult {
   status: ProviderStatusInfo;
   version?: string;
   capabilities: ProviderCapabilities;
+  /** Discovered models from the same bounded probe when the harness lists models safely. */
+  models?: CatalogModel[];
 }
 
 export type HarnessCanonicalEvent =
@@ -1730,6 +1733,7 @@ export interface HarnessProbeSpec {
   versionArgs?: readonly string[];
   authArgs?: readonly string[];
   interpretAuth?: (result: HarnessRunResult) => 'authenticated' | 'unauthenticated' | null;
+  extractModels?: (result: HarnessRunResult) => CatalogModel[] | undefined;
   envOverrides?: Record<string, string>;
 }
 
@@ -1772,7 +1776,7 @@ function runProbeProcess(
 export async function probeHarnessExecutable(
   spec: HarnessProbeSpec,
   deps: HarnessProbeDeps = {},
-): Promise<{ status: ProviderStatusInfo; version?: string }> {
+): Promise<{ status: ProviderStatusInfo; version?: string; models?: CatalogModel[] }> {
   const runProbe = (args: readonly string[]): Promise<HarnessRunResult> =>
     runProbeProcess(spec, deps, args);
 
@@ -1787,6 +1791,7 @@ export async function probeHarnessExecutable(
     return { status: { state: 'unreachable', diagnostic: 'Harness version probe failed' } };
   }
   const version = firstVersionLine(versionResult);
+  let models: CatalogModel[] | undefined;
 
   if (spec.authArgs && spec.authArgs.length > 0) {
     const authResult = await runProbe(spec.authArgs);
@@ -1813,10 +1818,25 @@ export async function probeHarnessExecutable(
     if (interpreted === null && authResult.spawnErrorCode !== undefined) {
       return { status: { state: 'unreachable', diagnostic: 'Harness auth probe failed' } };
     }
+    if (
+      spec.extractModels &&
+      authResult.spawnErrorCode === undefined &&
+      !authResult.timedOut &&
+      authResult.error === null &&
+      authResult.exitCode === 0
+    ) {
+      try {
+        models = spec.extractModels(authResult);
+      } catch (error) {
+        deps.reporter?.(error, { phase: 'harness_probe_models' });
+        models = undefined;
+      }
+    }
   }
   return {
     status: { state: 'ready' },
     ...(version !== undefined ? { version } : {}),
+    ...(models !== undefined ? { models } : {}),
   };
 }
 

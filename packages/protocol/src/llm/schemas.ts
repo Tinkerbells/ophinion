@@ -11,6 +11,7 @@ import {
   LLM_CALLER_ID_MAX_LENGTH,
   LLM_CATALOG_MAX_MODELS,
   LLM_DIAGNOSTIC_MAX_LENGTH,
+  LLM_HIDDEN_MODELS_MAX_COUNT,
   LLM_ID_MAX_LENGTH,
   LLM_IDEMPOTENCY_KEY_MAX_LENGTH,
   LLM_IMAGE_BASE64_MAX_LENGTH,
@@ -18,6 +19,7 @@ import {
   LLM_JSON_MAX_DEPTH,
   LLM_KEY_MAX_LENGTH,
   LLM_LABEL_MAX_LENGTH,
+  LLM_MANUAL_MODELS_MAX_COUNT,
   LLM_MCP_ARGS_MAX_COUNT,
   LLM_MCP_ENV_KEYS_MAX_COUNT,
   LLM_MCP_SECRETS_MAX_KEYS,
@@ -120,7 +122,11 @@ export const McpServerStatusSchema = z.enum(MCP_SERVER_STATUSES);
 export const PermissionActionSchema = z.enum(PERMISSION_ACTIONS);
 
 export const ProviderConfigFieldVisibilitySchema = z.object({
-  field: z.string().min(1).max(LLM_KEY_MAX_LENGTH),
+  field: z
+    .string()
+    .min(1)
+    .max(LLM_KEY_MAX_LENGTH)
+    .refine(nonBlank, { message: 'visibleWhen.field must not be blank' }),
   equals: z.union([
     z.string().max(LLM_SETTINGS_STRING_MAX_LENGTH),
     z.number().finite(),
@@ -148,7 +154,12 @@ export const ProviderConfigFieldSchema = z.discriminatedUnion('kind', [
     ...fieldBase,
     kind: z.literal('select'),
     options: z
-      .array(z.object({ value: z.string().max(LLM_SETTINGS_STRING_MAX_LENGTH), label: label() }))
+      .array(
+        z.object({
+          value: z.string().min(1).max(LLM_SETTINGS_STRING_MAX_LENGTH),
+          label: label(),
+        }),
+      )
       .min(1)
       .max(LLM_TOOL_LIST_MAX_COUNT),
     defaultValue: z.string().max(LLM_SETTINGS_STRING_MAX_LENGTH).optional(),
@@ -192,6 +203,54 @@ export const ProviderToolPolicySchema = z.object({
   disabledTools: z.array(ToolNameSchema).max(LLM_TOOL_LIST_MAX_COUNT),
 });
 
+export const ModelPricingSchema = z.object({
+  inputPerMillion: z.number().finite().nonnegative().optional(),
+  outputPerMillion: z.number().finite().nonnegative().optional(),
+});
+
+export const ProviderManualModelSchema = z.object({
+  id: z
+    .string()
+    .min(1)
+    .max(LLM_MODEL_ID_MAX_LENGTH)
+    .refine(nonBlank, { message: 'manual model id must not be blank' }),
+  label: z
+    .string()
+    .min(1)
+    .max(LLM_LABEL_MAX_LENGTH)
+    .refine(nonBlank, { message: 'manual model label must not be blank' })
+    .optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  supportsTools: z.boolean().optional(),
+  supportsStructuredOutput: z.boolean().optional(),
+  supportsVision: z.boolean().optional(),
+  thinkingOptions: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(LLM_LABEL_MAX_LENGTH)
+        .refine(nonBlank, { message: 'thinking option must not be blank' }),
+    )
+    .max(64)
+    .optional(),
+  pricing: ModelPricingSchema.optional(),
+});
+
+export const ProviderModelCurationSchema = z.object({
+  manual: z.array(ProviderManualModelSchema).max(LLM_MANUAL_MODELS_MAX_COUNT),
+  hidden: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(LLM_MODEL_ID_MAX_LENGTH)
+        .refine(nonBlank, { message: 'hidden model id must not be blank' }),
+    )
+    .max(LLM_HIDDEN_MODELS_MAX_COUNT),
+});
+
 export const ProviderConfigSchema = z.object({
   id: ProviderConfigIdSchema,
   type: ProviderTypeSchema,
@@ -199,6 +258,7 @@ export const ProviderConfigSchema = z.object({
   enabled: z.boolean(),
   settings: providerSettingsSchema,
   tools: ProviderToolPolicySchema,
+  models: ProviderModelCurationSchema.optional(),
   updatedAt: timestamp().optional(),
 });
 
@@ -233,11 +293,6 @@ export const ProviderCapabilitiesSchema = z.object({
   modelDiscovery: z.boolean(),
 });
 
-export const ModelPricingSchema = z.object({
-  inputPerMillion: z.number().finite().nonnegative().optional(),
-  outputPerMillion: z.number().finite().nonnegative().optional(),
-});
-
 export const CatalogModelSchema = z.object({
   id: z.string().min(1).max(LLM_MODEL_ID_MAX_LENGTH),
   label: label(),
@@ -246,7 +301,16 @@ export const CatalogModelSchema = z.object({
   supportsTools: z.boolean(),
   supportsStructuredOutput: z.boolean().optional(),
   supportsVision: z.boolean().optional(),
-  thinkingOptions: z.array(z.string().min(1).max(LLM_LABEL_MAX_LENGTH)).max(64).optional(),
+  thinkingOptions: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(LLM_LABEL_MAX_LENGTH)
+        .refine(nonBlank, { message: 'thinking option must not be blank' }),
+    )
+    .max(64)
+    .optional(),
   pricing: ModelPricingSchema.optional(),
 });
 
@@ -263,6 +327,7 @@ export const ProviderConfigSnapshotSchema = z.object({
   enabled: z.boolean(),
   settings: providerSettingsSchema,
   tools: ProviderToolPolicySchema,
+  models: ProviderModelCurationSchema.optional(),
   updatedAt: timestamp().optional(),
   status: ProviderStatusInfoSchema,
   diagnostic: z.string().max(LLM_DIAGNOSTIC_MAX_LENGTH).optional(),
@@ -270,6 +335,17 @@ export const ProviderConfigSnapshotSchema = z.object({
   catalog: ProviderCatalogSchema,
   consents: ProviderConsentsSchema,
   secretPresence: secretPresenceSchema,
+});
+
+export const ProviderTypeMetadataSchema = z.object({
+  type: ProviderTypeSchema,
+  label: label(),
+  configFields: z.array(ProviderConfigFieldSchema).max(LLM_SETTINGS_MAX_KEYS),
+});
+
+export const ProviderTypesResultSchema = z.object({
+  types: z.array(ProviderTypeMetadataSchema).max(128),
+  daemonId: z.string().min(1).max(128).optional(),
 });
 
 export const JsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
@@ -490,6 +566,17 @@ export const TaskBudgetSchema = z.object({
   maxCostUsd: z.number().finite().nonnegative().max(LLM_TASK_MAX_COST_USD).optional(),
 });
 
+export const TaskRouteSchema = z.object({
+  configId: ProviderConfigIdSchema.refine(nonBlank, {
+    message: 'route configId must not be blank',
+  }),
+  model: z
+    .string()
+    .min(1)
+    .max(LLM_MODEL_ID_MAX_LENGTH)
+    .refine(nonBlank, { message: 'route model id must not be blank' }),
+});
+
 export const TaskRequestSchema = z.object({
   purpose: z.string().min(1).max(LLM_PURPOSE_MAX_LENGTH).optional(),
   messages: z.array(TaskMessageSchema).min(1).max(LLM_MESSAGES_MAX_COUNT),
@@ -500,6 +587,7 @@ export const TaskRequestSchema = z.object({
   workspace: WorkspaceSpecSchema.optional(),
   budget: TaskBudgetSchema.optional(),
   deadlineAt: timestamp().optional(),
+  route: TaskRouteSchema.optional(),
 });
 
 export const TaskSubmitRequestSchema = TaskRequestSchema.extend({

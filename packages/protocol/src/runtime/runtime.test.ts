@@ -236,6 +236,17 @@ describe('runtime schemas round-trips and unknown keys', () => {
       payload: { requestId: 'req-5', receivedAt: '2026-12-25T00:00:01.000Z' },
     };
     expect(schemas.RuntimePongSchema.parse(pongWithoutSentAt)).toEqual(pongWithoutSentAt);
+    const welcomeWithDaemonId: RuntimeWelcomeResponse = {
+      ...welcome,
+      payload: { ...welcome.payload, daemonId: 'daemon-identity-1234567890' },
+    };
+    expect(schemas.RuntimeWelcomeSchema.parse(welcomeWithDaemonId)).toEqual(welcomeWithDaemonId);
+    expect(
+      schemas.RuntimeWelcomeSchema.safeParse({
+        ...welcome,
+        payload: { ...welcome.payload, daemonId: '' },
+      }).success,
+    ).toBe(false);
     const errorWithoutRequestId: RuntimeErrorResponse = {
       type: 'runtime.error',
       payload: { error: errorEnvelope },

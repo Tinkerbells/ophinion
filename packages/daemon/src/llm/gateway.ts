@@ -1672,6 +1672,9 @@ export class LlmGateway {
       ...(request.tools !== undefined ? { tools: request.tools } : {}),
       ...(request.toolPolicy !== undefined ? { toolPolicy: request.toolPolicy } : {}),
       ...(request.workspace !== undefined ? { workspace: request.workspace } : {}),
+      ...(request.route !== undefined
+        ? { route: { configId: request.route.configId, model: request.route.model } }
+        : {}),
       budget: request.budget,
       deadlineAt: request.deadlineAt,
     };

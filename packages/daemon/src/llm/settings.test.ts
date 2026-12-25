@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
+import { BUILTIN_PROVIDER_TYPES } from '@ophinion/protocol/llm';
 import type {
   McpServerCatalog,
   McpServerConfig,
@@ -15,6 +16,7 @@ import type {
   ProviderStatusInfo,
   RoutingConfig,
   TaskRecord,
+  TaskSubmitRequest,
   ToolDefinition,
 } from '@ophinion/protocol/llm';
 import { ConfigStore } from './config.js';
@@ -46,6 +48,7 @@ afterEach(async () => {
 const FIELDS: ProviderConfigField[] = [
   { key: 'endpoint', label: 'Endpoint', kind: 'text', required: true },
   { key: 'apiKey', label: 'API Key', kind: 'secret' },
+  { key: 'model', label: 'Model', kind: 'text' },
 ];
 
 const CAPABILITIES: ProviderCapabilities = {
@@ -462,6 +465,295 @@ describe('LLM settings provider and secret handlers', () => {
     await h.engine.shutdown();
   });
 
+  test('exposes provider type metadata and daemon identity to authenticated clients', async () => {
+    const h = await createHarness({ builtin: true });
+    try {
+      h.deps.daemonId = 'daemon-identity-test-123';
+      const response = await h.router.handle(request('getProviderTypes', {}), {
+        callerId: 'client-1',
+      });
+      expect(response.error).toBeNull();
+      const result = response.result as {
+        types: Array<{
+          type: string;
+          label: string;
+          configFields: ProviderConfigField[];
+        }>;
+        daemonId?: string;
+      };
+      expect(result.daemonId).toBe('daemon-identity-test-123');
+      expect(result.types.map((entry) => entry.type)).toEqual([...BUILTIN_PROVIDER_TYPES]);
+      const omp = result.types.find((entry) => entry.type === 'omp');
+      expect(omp?.label).toBe('Oh My Pi');
+      expect(omp?.configFields.map((field) => field.key)).toEqual([
+        'command',
+        'model',
+        'timeoutMs',
+        'hostConsent',
+        'mode',
+      ]);
+      expect(omp?.configFields.find((field) => field.key === 'command')).toMatchObject({
+        kind: 'command',
+        required: true,
+        defaultValue: 'omp',
+      });
+      expect(omp?.configFields.find((field) => field.key === 'timeoutMs')).toMatchObject({
+        kind: 'number',
+        min: 1000,
+        max: 3_600_000,
+        defaultValue: 300_000,
+      });
+      expect(omp?.configFields.find((field) => field.key === 'hostConsent')).toMatchObject({
+        kind: 'toggle',
+        defaultValue: false,
+      });
+      expect(omp?.configFields.find((field) => field.key === 'mode')).toMatchObject({
+        kind: 'select',
+        defaultValue: 'rpc',
+        options: [
+          { value: 'headless', label: 'Headless' },
+          { value: 'rpc', label: 'RPC' },
+        ],
+      });
+      const validOmp = h.registry.validateConfig({
+        id: 'omp-check',
+        type: 'omp',
+        label: 'OMP check',
+        enabled: true,
+        settings: {
+          command: 'omp',
+          model: 'model-a',
+          timeoutMs: 300_000,
+          hostConsent: false,
+          mode: 'rpc',
+        },
+        tools: { enabled: false, disabledTools: [] },
+      });
+      expect(validOmp.valid).toBe(true);
+      const invalidOmp = h.registry.validateConfig({
+        id: 'omp-check',
+        type: 'omp',
+        label: 'OMP check',
+        enabled: true,
+        settings: { command: 'omp', mode: 'bogus', timeoutMs: 1 },
+        tools: { enabled: false, disabledTools: [] },
+      });
+      expect(invalidOmp.issues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ field: 'settings.timeoutMs', code: 'out_of_range' }),
+          expect.objectContaining({ field: 'settings.mode', code: 'invalid_option' }),
+        ]),
+      );
+      const http = result.types.find((entry) => entry.type === 'openai-compatible');
+      expect(http?.configFields.find((field) => field.key === 'apiKey')).toMatchObject({
+        kind: 'secret',
+      });
+      expect(http?.configFields.find((field) => field.key === 'baseUrl')).toMatchObject({
+        kind: 'text',
+        required: true,
+      });
+      for (const entry of result.types) {
+        expect(entry.configFields).toEqual(
+          h.registry.getType(entry.type)?.configFields ?? expect.anything(),
+        );
+      }
+      expect(JSON.stringify(result)).not.toContain('createAdapter');
+      expect(JSON.stringify(result)).not.toContain('secretValue');
+
+      const filtered = await h.router.handle(
+        request('getProviderTypes', { types: ['omp', 'unknown-type'] }),
+        { callerId: 'client-1' },
+      );
+      expect(filtered.error).toBeNull();
+      const filteredResult = filtered.result as { types: Array<{ type: string }> };
+      expect(filteredResult.types.map((entry) => entry.type)).toEqual(['omp']);
+      const unknown = await h.router.handle(
+        request('getProviderTypes', { types: ['unknown-type'] }),
+        { callerId: 'client-1' },
+      );
+      expect(unknown.result).toMatchObject({ types: [] });
+
+      const malformed = await h.router.handle(
+        request('getProviderTypes', { types: 'omp' as never }),
+        {
+          callerId: 'client-1',
+        },
+      );
+      expect(malformed.error?.code).toBe('invalid_request');
+      const duplicate = await h.router.handle(
+        request('getProviderTypes', { types: ['omp', 'omp'] }),
+        { callerId: 'client-1' },
+      );
+      expect(duplicate.error?.code).toBe('invalid_request');
+      const extraKey = await h.router.handle(
+        request('getProviderTypes', { unexpected: true } as never),
+        { callerId: 'client-1' },
+      );
+      expect(extraKey.error?.code).toBe('invalid_request');
+    } finally {
+      await h.router.flush();
+      await h.projections.closeAndDrain();
+      await h.engine.shutdown();
+    }
+  });
+
+  test('updates shared model curation without round-tripping settings and publishes effective catalogs', async () => {
+    const h = await createHarness();
+    try {
+      await expectOk(
+        await h.call(
+          request('setProviderConfig', {
+            config: providerConfig('cfg-1', {
+              settings: { endpoint: 'https://provider.example.test', model: 'model-a' },
+            }),
+          }),
+        ),
+      );
+      h.state.catalog = {
+        models: [
+          { id: 'model-a', label: 'Model A', supportsTools: true },
+          { id: 'model-b', label: 'Model B', supportsTools: true },
+        ],
+      };
+      const refreshed = (await expectOk(
+        await h.call(request('refreshCatalog', { configId: 'cfg-1' })),
+      )) as { snapshot: ProviderConfigSnapshot };
+      expect(refreshed.snapshot.catalog.models.map((model) => model.id)).toEqual([
+        'model-a',
+        'model-b',
+      ]);
+
+      const manual = { id: 'manual-model', label: 'Manual model', contextWindow: 4096 };
+      const added = (await expectOk(
+        await h.call(
+          request('setProviderModels', {
+            configId: 'cfg-1',
+            models: { manual: [manual], hidden: [] },
+          }),
+        ),
+      )) as { snapshot: ProviderConfigSnapshot };
+      expect(added.snapshot.models).toEqual({ manual: [manual], hidden: [] });
+      expect(added.snapshot.settings).toEqual({
+        endpoint: 'https://provider.example.test',
+        model: 'model-a',
+      });
+      expect(added.snapshot.catalog.models.map((model) => model.id)).toEqual([
+        'model-a',
+        'model-b',
+        'manual-model',
+      ]);
+      expect(added.snapshot.catalog.models.find((model) => model.id === 'manual-model')).toEqual({
+        id: 'manual-model',
+        label: 'Manual model',
+        supportsTools: true,
+        contextWindow: 4096,
+      });
+      expect(h.projections.providers.getItem('cfg-1')).toMatchObject({
+        models: { manual: [manual], hidden: [] },
+        catalog: { models: [{ id: 'model-a' }, { id: 'model-b' }, { id: 'manual-model' }] },
+      });
+      expect((await h.configStore.getProvider('cfg-1'))?.models).toEqual({
+        manual: [manual],
+        hidden: [],
+      });
+
+      const hidden = (await expectOk(
+        await h.call(
+          request('setProviderModels', {
+            configId: 'cfg-1',
+            models: { manual: [manual], hidden: ['model-b'] },
+          }),
+        ),
+      )) as { snapshot: ProviderConfigSnapshot };
+      expect(hidden.snapshot.catalog.models.map((model) => model.id)).toEqual([
+        'model-a',
+        'manual-model',
+      ]);
+      const previousProjection = h.projections.providers.getItem('cfg-1');
+      const previousConfig = await h.configStore.getProvider('cfg-1');
+
+      const hideDefault = await h.call(
+        request('setProviderModels', {
+          configId: 'cfg-1',
+          models: { manual: [manual], hidden: ['model-a'] },
+        }),
+      );
+      expect(hideDefault.error).toMatchObject({
+        code: 'provider_config_invalid',
+        details: { field: 'models.hidden' },
+      });
+      for (const models of [
+        { manual: [{ id: '  ' }], hidden: ['model-b'] },
+        { manual: [{ id: 'dup' }, { id: 'dup' }], hidden: ['model-b'] },
+        { manual: [manual], hidden: ['model-b', 'model-b'] },
+        { manual: [{ id: 'bad', contextWindow: 0 }], hidden: ['model-b'] },
+        { manual: [{ id: 'bad', supportsTools: 'yes' }], hidden: ['model-b'] },
+      ]) {
+        const invalid = await h.call(
+          request('setProviderModels', {
+            configId: 'cfg-1',
+            models: models as never,
+          }),
+        );
+        expect(invalid.error?.code).toBe('provider_config_invalid');
+      }
+      expect(h.projections.providers.getItem('cfg-1')).toEqual(previousProjection);
+      expect(await h.configStore.getProvider('cfg-1')).toEqual(previousConfig);
+
+      const restored = (await expectOk(
+        await h.call(
+          request('setProviderModels', {
+            configId: 'cfg-1',
+            models: { manual: [manual], hidden: [] },
+          }),
+        ),
+      )) as { snapshot: ProviderConfigSnapshot };
+      expect(restored.snapshot.catalog.models.map((model) => model.id)).toEqual([
+        'model-a',
+        'model-b',
+        'manual-model',
+      ]);
+      const settingsUpdate = (await expectOk(
+        await h.call(
+          request('setProviderConfig', {
+            config: providerConfig('cfg-1', {
+              label: 'Renamed provider',
+              settings: { endpoint: 'https://provider.example.test', model: 'model-a' },
+            }),
+          }),
+        ),
+      )) as { snapshot: ProviderConfigSnapshot };
+      expect(settingsUpdate.snapshot.label).toBe('Renamed provider');
+      expect(settingsUpdate.snapshot.models).toEqual({ manual: [manual], hidden: [] });
+      expect(settingsUpdate.snapshot.catalog.models.map((model) => model.id)).toEqual([
+        'model-a',
+        'model-b',
+        'manual-model',
+      ]);
+      expect((await h.configStore.getProvider('cfg-1'))?.models).toEqual({
+        manual: [manual],
+        hidden: [],
+      });
+      await h.router.flush();
+      expect(JSON.stringify(h.projections.providers.getItem('cfg-1'))).toContain('manual-model');
+      expect(JSON.stringify(h.projections.providers.getItem('cfg-1'))).not.toContain(
+        'provider-secret-value',
+      );
+
+      const missing = await h.call(
+        request('setProviderModels', {
+          configId: 'missing',
+          models: { manual: [], hidden: [] },
+        }),
+      );
+      expect(missing.error?.code).toBe('not_found');
+    } finally {
+      await h.router.flush();
+      await h.projections.closeAndDrain();
+      await h.engine.shutdown();
+    }
+  });
+
   test('maps provider status errors to redacted diagnostics without leaking secrets', async () => {
     const h = await createHarness();
     await expectOk(await h.call(request('setProviderConfig', { config: providerConfig('cfg-1') })));
@@ -811,6 +1103,62 @@ describe('LLM settings permissions, tasks and error boundaries', () => {
     await h.router.flush();
     await h.projections.closeAndDrain();
     await h.engine.shutdown();
+  });
+
+  test('forwards task submission with the local runtime caller and requires admin context', async () => {
+    const h = await createHarness();
+    try {
+      const calls: Array<{ callerId: string; submitted: TaskSubmitRequest }> = [];
+      h.deps.submitTask = async (callerId, submitted) => {
+        calls.push({ callerId, submitted });
+        return { taskId: 'task-submitted', status: 'queued', deduplicated: false };
+      };
+      const submit: TaskSubmitRequest = {
+        idempotencyKey: 'submit-key',
+        purpose: 'chat',
+        messages: [{ role: 'user', content: 'hello' }],
+        budget: { maxWallMs: 10_000 },
+        deadlineAt: '2030-01-01T00:00:00.000Z',
+        route: { configId: 'cfg-1', model: 'org/model:latest' },
+      };
+      const denied = await h.call(request('submitTask', submit), { callerId: 'local' });
+      expect(denied.error?.code).toBe('unauthorized');
+      expect(calls).toEqual([]);
+
+      const unknownKey = await h.call(
+        request('submitTask', { ...submit, unexpected: true } as never),
+        { callerId: 'local', admin: true },
+      );
+      expect(unknownKey.error?.code).toBe('invalid_request');
+      expect(calls).toEqual([]);
+
+      const submitted = await expectOk(
+        await h.call(request('submitTask', submit), { callerId: 'local', admin: true }),
+      );
+      expect(submitted).toEqual({
+        taskId: 'task-submitted',
+        status: 'queued',
+        deduplicated: false,
+      });
+      expect(calls).toEqual([{ callerId: 'local', submitted: submit }]);
+
+      await expectOk(await h.call(request('submitTask', submit), { admin: true }));
+      expect(calls[1]?.callerId).toBe('local');
+
+      const unsupported = await createHarness();
+      try {
+        const result = await unsupported.call(request('submitTask', submit));
+        expect(result.error?.code).toBe('unsupported');
+      } finally {
+        await unsupported.router.flush();
+        await unsupported.projections.closeAndDrain();
+        await unsupported.engine.shutdown();
+      }
+    } finally {
+      await h.router.flush();
+      await h.projections.closeAndDrain();
+      await h.engine.shutdown();
+    }
   });
 
   test('scopes task get/cancel to the owner and maps unexpected failures safely', async () => {

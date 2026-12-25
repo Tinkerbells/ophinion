@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server as HttpServer } from 'n
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import {
+  RUNTIME_DAEMON_ID_MAX_LENGTH,
   RUNTIME_HELLO_TYPE,
   RUNTIME_SERVER_VERSION_MAX_LENGTH,
   RUNTIME_WELCOME_TYPE,
@@ -43,6 +44,8 @@ export interface RuntimeServerOptions {
   authenticator: RuntimeTokenAuthenticator;
   dispatcher: RuntimeDispatcher;
   serverVersion: string;
+  /** Stable non-secret daemon identity exposed in runtime.welcome for catalog cache scoping. */
+  daemonId?: string;
   /** Resolved local IPC endpoint; when present the same protocol is served over it. */
   endpoint?: RuntimeEndpoint;
   /** Enables the loopback TCP listener. Defaults to true when no endpoint is configured. */
@@ -71,6 +74,19 @@ function positiveInteger(value: number | undefined, fallback: number, name: stri
     throw new RangeError(`${name} must be a positive integer`);
   }
   return resolved;
+}
+
+function resolveDaemonId(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > RUNTIME_DAEMON_ID_MAX_LENGTH ||
+    value.trim().length === 0
+  ) {
+    throw new RangeError('RuntimeServer daemonId must be a bounded non-empty string');
+  }
+  return value;
 }
 
 function rawDataToBuffer(data: RawData): Buffer {
@@ -142,6 +158,7 @@ export class RuntimeServer {
   private readonly authenticator: RuntimeTokenAuthenticator;
   private readonly dispatcher: RuntimeDispatcher;
   private readonly serverVersion: string;
+  private readonly daemonId: string | undefined;
   private readonly endpoint: RuntimeEndpoint | undefined;
   private readonly tcpEnabled: boolean;
   private readonly host: string;
@@ -183,6 +200,7 @@ export class RuntimeServer {
     this.authenticator = options.authenticator;
     this.dispatcher = options.dispatcher;
     this.serverVersion = options.serverVersion;
+    this.daemonId = resolveDaemonId(options.daemonId);
     if (options.endpoint !== undefined) {
       if (
         (options.endpoint.kind !== 'unix' && options.endpoint.kind !== 'pipe') ||
@@ -671,6 +689,7 @@ export class RuntimeServer {
         protocolVersion: parsed.data.protocolVersion,
         serverVersion: this.serverVersion,
         connectionId: connection.id,
+        ...(this.daemonId !== undefined ? { daemonId: this.daemonId } : {}),
       },
     });
   }

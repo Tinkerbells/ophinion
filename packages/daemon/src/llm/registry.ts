@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
 import {
   HARNESS_PERMISSION_TIERS,
   LLM_CATALOG_MAX_MODELS,
   LLM_DIAGNOSTIC_MAX_LENGTH,
+  LLM_HIDDEN_MODELS_MAX_COUNT,
   LLM_ID_MAX_LENGTH,
   LLM_KEY_MAX_LENGTH,
   LLM_LABEL_MAX_LENGTH,
+  LLM_MANUAL_MODELS_MAX_COUNT,
   LLM_MODEL_ID_MAX_LENGTH,
   LLM_MCP_SECRETS_MAX_KEYS,
   LLM_SETTINGS_MAX_KEYS,
@@ -25,11 +28,15 @@ import {
   type ProviderConfigSnapshot,
   type ProviderConfigValue,
   type ProviderConsents,
+  type ProviderManualModel,
+  type ProviderModelCuration,
   type ProviderStatus,
   type ProviderStatusInfo,
   type ProviderToolPolicy,
+  type ProviderTypeMetadata,
   type ToolCategory,
 } from '@ophinion/protocol/llm/descriptor';
+import type { ProviderSnapshotCachePort } from './provider-cache.js';
 import { compareStrings, type ErrorReporter } from './secrets.js';
 
 export const MAX_PROVIDER_REGISTRATIONS = 128;
@@ -70,10 +77,19 @@ export interface ProviderAdapterDeps {
 }
 
 /** Minimal adapter seam used by the registry; full adapters implement this plus transport details. */
+export interface ProviderProbeResult {
+  status: ProviderStatusInfo;
+  capabilities?: ProviderCapabilities;
+  /** Discovered catalog returned by the same bounded probe when available. */
+  catalog?: ProviderCatalog;
+}
+
 export interface ProviderAdapter {
   capabilities(config: ProviderConfig): ProviderCapabilities;
   status(config: ProviderConfig): Promise<ProviderStatusInfo>;
-  listCatalog(config: ProviderConfig): Promise<ProviderCatalog>;
+  listCatalog(config: ProviderConfig, options?: { refresh?: boolean }): Promise<ProviderCatalog>;
+  /** Optional combined probe; reused so harness auth probes and discovery share one process. */
+  probe?(config: ProviderConfig): Promise<ProviderProbeResult>;
 }
 
 export interface ProviderTypeRegistration {
@@ -94,6 +110,7 @@ export interface ProviderRegistryOptions {
   secretPresence?: ProviderSecretPresence;
   consents?: (config: ProviderConfig) => ProviderConsents;
   redact?: (text: string) => string;
+  cache?: ProviderSnapshotCachePort;
 }
 
 export class ProviderRegistryError extends Error {
@@ -208,7 +225,29 @@ function validateToolsPolicyShape(input: unknown): ConfigValidationIssue[] {
   return issues;
 }
 
-const CONFIG_KEYS = new Set(['id', 'type', 'label', 'enabled', 'settings', 'tools', 'updatedAt']);
+const CONFIG_KEYS = new Set([
+  'id',
+  'type',
+  'label',
+  'enabled',
+  'settings',
+  'tools',
+  'models',
+  'updatedAt',
+]);
+const CURATION_KEYS = new Set(['manual', 'hidden']);
+const MANUAL_MODEL_KEYS = new Set([
+  'id',
+  'label',
+  'contextWindow',
+  'maxOutputTokens',
+  'supportsTools',
+  'supportsStructuredOutput',
+  'supportsVision',
+  'thinkingOptions',
+  'pricing',
+]);
+const PRICING_KEYS = new Set(['inputPerMillion', 'outputPerMillion']);
 
 function validateConfigIdentity(
   input: Record<string, unknown>,
@@ -284,6 +323,279 @@ function validateSettingsShape(settings: unknown): ConfigValidationIssue[] {
   return issues;
 }
 
+function isValidManualText(value: unknown, maxLength: number): boolean {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= maxLength &&
+    isNonBlank(value) &&
+    !hasControlCharacters(value)
+  );
+}
+
+function validateManualModelMetadata(
+  raw: Record<string, unknown>,
+  prefix: string,
+  issues: ConfigValidationIssue[],
+): void {
+  for (const key of ['contextWindow', 'maxOutputTokens'] as const) {
+    const value = raw[key];
+    if (
+      value !== undefined &&
+      (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0)
+    ) {
+      issues.push(
+        issue(`${prefix}.${key}`, 'invalid_type', `${prefix}.${key} must be a positive integer`),
+      );
+    }
+  }
+  for (const key of ['supportsTools', 'supportsStructuredOutput', 'supportsVision'] as const) {
+    const value = raw[key];
+    if (value !== undefined && typeof value !== 'boolean') {
+      issues.push(issue(`${prefix}.${key}`, 'invalid_type', `${prefix}.${key} must be a boolean`));
+    }
+  }
+  if (raw.thinkingOptions === undefined) return;
+  const options = raw.thinkingOptions;
+  if (!Array.isArray(options) || options.length > 64) {
+    issues.push(
+      issue(
+        `${prefix}.thinkingOptions`,
+        'invalid_type',
+        `${prefix}.thinkingOptions must be an array of at most 64 entries`,
+      ),
+    );
+  } else if (!options.every((entry) => isValidManualText(entry, LLM_LABEL_MAX_LENGTH))) {
+    issues.push(
+      issue(
+        `${prefix}.thinkingOptions`,
+        'invalid_type',
+        `${prefix}.thinkingOptions contains a malformed entry`,
+      ),
+    );
+  }
+}
+
+function validateManualModelPricing(
+  raw: Record<string, unknown>,
+  prefix: string,
+  issues: ConfigValidationIssue[],
+): void {
+  if (raw.pricing === undefined) return;
+  if (!isPlainRecord(raw.pricing)) {
+    issues.push(issue(`${prefix}.pricing`, 'invalid_type', `${prefix}.pricing must be an object`));
+    return;
+  }
+  for (const key of Object.keys(raw.pricing)) {
+    if (!PRICING_KEYS.has(key)) {
+      issues.push(
+        issue(
+          `${prefix}.pricing.${key}`,
+          'unknown_field',
+          `${prefix}.pricing.${key} is unsupported`,
+        ),
+      );
+    }
+  }
+  for (const key of ['inputPerMillion', 'outputPerMillion'] as const) {
+    const value = raw.pricing[key];
+    if (
+      value !== undefined &&
+      (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+    ) {
+      issues.push(
+        issue(
+          `${prefix}.pricing.${key}`,
+          'invalid_type',
+          `${prefix}.pricing.${key} must be a non-negative finite number`,
+        ),
+      );
+    }
+  }
+}
+
+function validateManualModelEntry(
+  raw: unknown,
+  index: number,
+  issues: ConfigValidationIssue[],
+): void {
+  const prefix = `models.manual[${index}]`;
+  if (!isPlainRecord(raw)) {
+    issues.push(issue(prefix, 'invalid_type', `${prefix} must be an object`));
+    return;
+  }
+  for (const key of Object.keys(raw)) {
+    if (!MANUAL_MODEL_KEYS.has(key)) {
+      issues.push(issue(`${prefix}.${key}`, 'unknown_field', `${prefix}.${key} is unsupported`));
+    }
+  }
+  if (!isValidManualText(raw.id, LLM_MODEL_ID_MAX_LENGTH)) {
+    issues.push(
+      issue(
+        `${prefix}.id`,
+        'invalid_type',
+        `${prefix}.id must be a non-empty model id up to ${LLM_MODEL_ID_MAX_LENGTH}`,
+      ),
+    );
+  }
+  if (raw.label !== undefined && !isValidManualText(raw.label, LLM_LABEL_MAX_LENGTH)) {
+    issues.push(
+      issue(`${prefix}.label`, 'invalid_type', `${prefix}.label must be a non-empty label`),
+    );
+  }
+  validateManualModelMetadata(raw, prefix, issues);
+  validateManualModelPricing(raw, prefix, issues);
+}
+
+function validateManualModels(raw: unknown, issues: ConfigValidationIssue[]): void {
+  if (!Array.isArray(raw)) {
+    issues.push(issue('models.manual', 'invalid_type', 'models.manual must be an array'));
+    return;
+  }
+  if (raw.length > LLM_MANUAL_MODELS_MAX_COUNT) {
+    issues.push(
+      issue(
+        'models.manual',
+        'too_many',
+        `models.manual may contain at most ${LLM_MANUAL_MODELS_MAX_COUNT} entries`,
+      ),
+    );
+  }
+  const seen = new Set<string>();
+  raw.slice(0, LLM_MANUAL_MODELS_MAX_COUNT + 1).forEach((entry, index) => {
+    validateManualModelEntry(entry, index, issues);
+    if (!isPlainRecord(entry) || typeof entry.id !== 'string') return;
+    if (seen.has(entry.id)) {
+      issues.push(
+        issue(`models.manual[${index}].id`, 'duplicate', 'manual model ids must be unique'),
+      );
+    }
+    seen.add(entry.id);
+  });
+}
+
+function validateHiddenModels(raw: unknown, issues: ConfigValidationIssue[]): Set<string> {
+  const seen = new Set<string>();
+  if (!Array.isArray(raw)) {
+    issues.push(issue('models.hidden', 'invalid_type', 'models.hidden must be an array'));
+    return seen;
+  }
+  if (raw.length > LLM_HIDDEN_MODELS_MAX_COUNT) {
+    issues.push(
+      issue(
+        'models.hidden',
+        'too_many',
+        `models.hidden may contain at most ${LLM_HIDDEN_MODELS_MAX_COUNT} entries`,
+      ),
+    );
+  }
+  raw.slice(0, LLM_HIDDEN_MODELS_MAX_COUNT + 1).forEach((entry, index) => {
+    const field = `models.hidden[${index}]`;
+    if (!isValidManualText(entry, LLM_MODEL_ID_MAX_LENGTH)) {
+      issues.push(issue(field, 'invalid_type', `${field} must be a valid model id`));
+      return;
+    }
+    if (seen.has(entry)) {
+      issues.push(issue(field, 'duplicate', `${field} duplicates another hidden model id`));
+    }
+    seen.add(entry);
+  });
+  return seen;
+}
+
+function validateModelCuration(
+  raw: unknown,
+  settings: unknown,
+  issues: ConfigValidationIssue[],
+): void {
+  if (raw === undefined) return;
+  if (!isPlainRecord(raw)) {
+    issues.push(issue('models', 'invalid_type', 'models must be an object'));
+    return;
+  }
+  for (const key of Object.keys(raw)) {
+    if (!CURATION_KEYS.has(key)) {
+      issues.push(issue(`models.${key}`, 'unknown_field', `models.${key} is unsupported`));
+    }
+  }
+  validateManualModels(raw.manual, issues);
+  const seenHidden = validateHiddenModels(raw.hidden, issues);
+  const defaultModel = isPlainRecord(settings) ? settings.model : undefined;
+  if (
+    typeof defaultModel === 'string' &&
+    isNonBlank(defaultModel) &&
+    (seenHidden.has(defaultModel) || seenHidden.has(defaultModel.trim()))
+  ) {
+    issues.push(
+      issue('models.hidden', 'invalid_option', 'The configured default model cannot be hidden'),
+    );
+  }
+}
+
+function cloneManualModel(model: ProviderManualModel): ProviderManualModel {
+  const clone: ProviderManualModel = { id: model.id };
+  if (model.label !== undefined) clone.label = model.label;
+  if (model.contextWindow !== undefined) clone.contextWindow = model.contextWindow;
+  if (model.maxOutputTokens !== undefined) clone.maxOutputTokens = model.maxOutputTokens;
+  if (model.supportsTools !== undefined) clone.supportsTools = model.supportsTools;
+  if (model.supportsStructuredOutput !== undefined) {
+    clone.supportsStructuredOutput = model.supportsStructuredOutput;
+  }
+  if (model.supportsVision !== undefined) clone.supportsVision = model.supportsVision;
+  if (model.thinkingOptions !== undefined) clone.thinkingOptions = [...model.thinkingOptions];
+  if (model.pricing !== undefined) clone.pricing = { ...model.pricing };
+  return clone;
+}
+
+function cloneModelCuration(curation: ProviderModelCuration): ProviderModelCuration {
+  return {
+    manual: curation.manual.map(cloneManualModel),
+    hidden: [...curation.hidden],
+  };
+}
+
+function parseManualModelValue(entry: unknown): ProviderManualModel | undefined {
+  if (!isPlainRecord(entry) || typeof entry.id !== 'string') return undefined;
+  const model: ProviderManualModel = { id: entry.id };
+  if (typeof entry.label === 'string') model.label = entry.label;
+  if (typeof entry.contextWindow === 'number') model.contextWindow = entry.contextWindow;
+  if (typeof entry.maxOutputTokens === 'number') model.maxOutputTokens = entry.maxOutputTokens;
+  if (typeof entry.supportsTools === 'boolean') model.supportsTools = entry.supportsTools;
+  if (typeof entry.supportsStructuredOutput === 'boolean') {
+    model.supportsStructuredOutput = entry.supportsStructuredOutput;
+  }
+  if (typeof entry.supportsVision === 'boolean') model.supportsVision = entry.supportsVision;
+  if (Array.isArray(entry.thinkingOptions)) {
+    model.thinkingOptions = entry.thinkingOptions.filter(
+      (value): value is string => typeof value === 'string',
+    );
+  }
+  if (isPlainRecord(entry.pricing)) {
+    const pricing: ModelPricing = {};
+    if (typeof entry.pricing.inputPerMillion === 'number') {
+      pricing.inputPerMillion = entry.pricing.inputPerMillion;
+    }
+    if (typeof entry.pricing.outputPerMillion === 'number') {
+      pricing.outputPerMillion = entry.pricing.outputPerMillion;
+    }
+    model.pricing = pricing;
+  }
+  return cloneManualModel(model);
+}
+
+function parseModelCurationValue(raw: unknown): ProviderModelCuration | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const manualRaw = Array.isArray(raw.manual) ? raw.manual : [];
+  const hiddenRaw = Array.isArray(raw.hidden) ? raw.hidden : [];
+  const manual: ProviderManualModel[] = [];
+  for (const entry of manualRaw) {
+    const model = parseManualModelValue(entry);
+    if (model !== undefined) manual.push(model);
+  }
+  const hidden = hiddenRaw.filter((entry): entry is string => typeof entry === 'string');
+  return { manual, hidden: [...hidden] };
+}
+
 /** Field-independent structural validation of an untrusted provider configuration value. */
 export function validateProviderConfigShape(input: unknown): ConfigValidationIssue[] {
   if (!isPlainRecord(input)) {
@@ -298,6 +610,7 @@ export function validateProviderConfigShape(input: unknown): ConfigValidationIss
   validateConfigIdentity(input, issues);
   issues.push(...validateSettingsShape(input.settings));
   issues.push(...validateToolsPolicyShape(input.tools));
+  validateModelCuration(input.models, input.settings, issues);
   return issues;
 }
 
@@ -332,12 +645,18 @@ function validateFieldBaseDefinition(field: ProviderConfigField, prefix: string)
   ) {
     return `${prefix}.placeholder must be a bounded string`;
   }
+  if (field.required !== undefined && typeof field.required !== 'boolean') {
+    return `${prefix}.required must be a boolean`;
+  }
   if (field.visibleWhen === undefined) return null;
   if (
     typeof field.visibleWhen.field !== 'string' ||
     field.visibleWhen.field.length === 0 ||
     field.visibleWhen.field.length > LLM_KEY_MAX_LENGTH ||
-    !isConfigValue(field.visibleWhen.equals)
+    field.visibleWhen.field.trim().length === 0 ||
+    !isConfigValue(field.visibleWhen.equals) ||
+    (typeof field.visibleWhen.equals === 'string' &&
+      field.visibleWhen.equals.length > LLM_SETTINGS_STRING_MAX_LENGTH)
   ) {
     return `${prefix}.visibleWhen is malformed`;
   }
@@ -427,6 +746,7 @@ function validateSelectFieldDefinition(
   for (const option of field.options) {
     if (
       typeof option.value !== 'string' ||
+      option.value.length === 0 ||
       option.value.length > LLM_SETTINGS_STRING_MAX_LENGTH ||
       typeof option.label !== 'string' ||
       option.label.length === 0 ||
@@ -448,6 +768,7 @@ function validateSelectFieldDefinition(
 
 function validateFieldDefinition(field: ProviderConfigField, index: number): string | null {
   const prefix = `configFields[${index}]`;
+  if (!isPlainRecord(field)) return `${prefix} must be an object`;
   const baseProblem = validateFieldBaseDefinition(field, prefix);
   if (baseProblem) return baseProblem;
   switch (field.kind) {
@@ -465,6 +786,59 @@ function validateFieldDefinition(field: ProviderConfigField, index: number): str
       return validateSelectFieldDefinition(field, prefix);
     default:
       return `${prefix}.kind is not supported`;
+  }
+}
+
+// eslint-disable-next-line sonarjs/cognitive-complexity -- preserves declared keys without internal props
+function cloneConfigField(field: ProviderConfigField): ProviderConfigField {
+  const base = {
+    kind: field.kind,
+    key: field.key,
+    label: field.label,
+    ...(field.description !== undefined ? { description: field.description } : {}),
+    ...(field.required !== undefined ? { required: field.required } : {}),
+    ...(field.placeholder !== undefined ? { placeholder: field.placeholder } : {}),
+    ...(field.visibleWhen !== undefined
+      ? { visibleWhen: { field: field.visibleWhen.field, equals: field.visibleWhen.equals } }
+      : {}),
+  };
+  switch (field.kind) {
+    case 'text':
+      return {
+        ...base,
+        kind: 'text',
+        ...(field.defaultValue !== undefined ? { defaultValue: field.defaultValue } : {}),
+      };
+    case 'secret':
+      return { ...base, kind: 'secret' };
+    case 'command':
+      return {
+        ...base,
+        kind: 'command',
+        ...(field.defaultValue !== undefined ? { defaultValue: field.defaultValue } : {}),
+      };
+    case 'toggle':
+      return {
+        ...base,
+        kind: 'toggle',
+        ...(field.defaultValue !== undefined ? { defaultValue: field.defaultValue } : {}),
+      };
+    case 'number':
+      return {
+        ...base,
+        kind: 'number',
+        ...(field.min !== undefined ? { min: field.min } : {}),
+        ...(field.max !== undefined ? { max: field.max } : {}),
+        ...(field.step !== undefined ? { step: field.step } : {}),
+        ...(field.defaultValue !== undefined ? { defaultValue: field.defaultValue } : {}),
+      };
+    case 'select':
+      return {
+        ...base,
+        kind: 'select',
+        options: field.options.map((option) => ({ ...option })),
+        ...(field.defaultValue !== undefined ? { defaultValue: field.defaultValue } : {}),
+      };
   }
 }
 
@@ -790,30 +1164,43 @@ function cloneConfig(config: ProviderConfig): ProviderConfig {
     settings: { ...config.settings },
     tools: { enabled: config.tools.enabled, disabledTools: [...config.tools.disabledTools] },
   };
+  if (config.models !== undefined) clone.models = cloneModelCuration(config.models);
   if (config.updatedAt !== undefined) clone.updatedAt = config.updatedAt;
+  return clone;
+}
+
+/** Fingerprint of provider type and non-secret configured settings (curation excluded). */
+export function providerConfigFingerprint(config: ProviderConfig): string {
+  const settings = Object.fromEntries(
+    Object.entries(config.settings).sort(([a], [b]) => compareStrings(a, b)),
+  );
+  return createHash('sha256')
+    .update(JSON.stringify({ type: config.type, settings }), 'utf8')
+    .digest('hex');
+}
+
+function cloneCatalogModel(model: CatalogModel): CatalogModel {
+  const clone: CatalogModel = {
+    id: model.id,
+    label: model.label,
+    supportsTools: model.supportsTools,
+  };
+  if (model.contextWindow !== undefined) clone.contextWindow = model.contextWindow;
+  if (model.maxOutputTokens !== undefined) clone.maxOutputTokens = model.maxOutputTokens;
+  if (model.supportsStructuredOutput !== undefined) {
+    clone.supportsStructuredOutput = model.supportsStructuredOutput;
+  }
+  if (model.supportsVision !== undefined) clone.supportsVision = model.supportsVision;
+  if (model.thinkingOptions !== undefined) {
+    clone.thinkingOptions = [...model.thinkingOptions];
+  }
+  if (model.pricing !== undefined) clone.pricing = { ...model.pricing };
   return clone;
 }
 
 function cloneCatalog(catalog: ProviderCatalog): ProviderCatalog {
   const clone: ProviderCatalog = {
-    models: catalog.models.map((model) => {
-      const modelClone: CatalogModel = {
-        id: model.id,
-        label: model.label,
-        supportsTools: model.supportsTools,
-      };
-      if (model.contextWindow !== undefined) modelClone.contextWindow = model.contextWindow;
-      if (model.maxOutputTokens !== undefined) modelClone.maxOutputTokens = model.maxOutputTokens;
-      if (model.supportsStructuredOutput !== undefined) {
-        modelClone.supportsStructuredOutput = model.supportsStructuredOutput;
-      }
-      if (model.supportsVision !== undefined) modelClone.supportsVision = model.supportsVision;
-      if (model.thinkingOptions !== undefined) {
-        modelClone.thinkingOptions = [...model.thinkingOptions];
-      }
-      if (model.pricing !== undefined) modelClone.pricing = { ...model.pricing };
-      return modelClone;
-    }),
+    models: catalog.models.map(cloneCatalogModel),
   };
   if (catalog.fetchedAt !== undefined) clone.fetchedAt = catalog.fetchedAt;
   if (catalog.stale !== undefined) clone.stale = catalog.stale;
@@ -836,6 +1223,12 @@ export function serializeProviderConfig(config: ProviderConfig): string {
       disabledTools: [...parsed.tools.disabledTools].sort(),
     },
   };
+  if (parsed.models !== undefined) {
+    canonical.models = {
+      manual: parsed.models.manual.map(cloneManualModel),
+      hidden: [...parsed.models.hidden].sort(),
+    };
+  }
   if (parsed.updatedAt !== undefined) canonical.updatedAt = parsed.updatedAt;
   return JSON.stringify(canonical);
 }
@@ -887,6 +1280,8 @@ export function parseProviderConfigValue(value: unknown): ProviderConfig {
     settings,
     tools,
   };
+  const models = parseModelCurationValue(value.models);
+  if (models !== undefined) config.models = models;
   if (typeof value.updatedAt === 'string') config.updatedAt = value.updatedAt;
   return config;
 }
@@ -940,7 +1335,7 @@ function normalizeThinkingOptions(raw: Record<string, unknown>): string[] | unde
   }
   const options: string[] = [];
   for (const entry of value) {
-    if (typeof entry !== 'string' || entry.length === 0) {
+    if (typeof entry !== 'string' || entry.length === 0 || entry.trim().length === 0) {
       throw new ProviderRegistryError(
         'provider_protocol_error',
         'Catalog model thinkingOptions are invalid',
@@ -1024,6 +1419,77 @@ function normalizeCatalog(raw: ProviderCatalog): ProviderCatalog {
   return catalog;
 }
 
+function configuredDefaultModel(config: ProviderConfig): string | undefined {
+  const value = config.settings.model;
+  return typeof value === 'string' && isNonBlank(value) ? value.trim() : undefined;
+}
+
+function manualCatalogModel(
+  manual: ProviderManualModel,
+  baseCapabilities: ProviderCapabilities,
+): CatalogModel {
+  const model: CatalogModel = {
+    id: manual.id,
+    label: manual.label ?? manual.id,
+    supportsTools:
+      manual.supportsTools ?? (baseCapabilities.toolCalling || baseCapabilities.harnessTools),
+  };
+  if (manual.contextWindow !== undefined) model.contextWindow = manual.contextWindow;
+  if (manual.maxOutputTokens !== undefined) model.maxOutputTokens = manual.maxOutputTokens;
+  if (manual.supportsStructuredOutput !== undefined) {
+    model.supportsStructuredOutput = manual.supportsStructuredOutput;
+  }
+  if (manual.supportsVision !== undefined) model.supportsVision = manual.supportsVision;
+  if (manual.thinkingOptions !== undefined) model.thinkingOptions = [...manual.thinkingOptions];
+  if (manual.pricing !== undefined) model.pricing = { ...manual.pricing };
+  return model;
+}
+
+/** Deterministic effective catalog: discovered first, then manual, hidden excluded, default kept. */
+export function mergeProviderCatalog(
+  config: ProviderConfig,
+  discovered: ProviderCatalog | undefined,
+  baseCapabilities: ProviderCapabilities,
+): ProviderCatalog {
+  const hidden = new Set(config.models?.hidden ?? []);
+  const defaultModel = configuredDefaultModel(config);
+  const models: CatalogModel[] = [];
+  const seen = new Set<string>();
+  const pushModel = (model: CatalogModel): void => {
+    if (seen.has(model.id)) return;
+    if (hidden.has(model.id) && model.id !== defaultModel) return;
+    seen.add(model.id);
+    models.push(model);
+  };
+  for (const model of discovered?.models ?? []) pushModel(cloneCatalogModel(model));
+  for (const manual of config.models?.manual ?? []) {
+    pushModel(manualCatalogModel(manual, baseCapabilities));
+  }
+  if (defaultModel !== undefined && !seen.has(defaultModel)) {
+    pushModel({
+      id: defaultModel,
+      label: defaultModel,
+      supportsTools: baseCapabilities.toolCalling || baseCapabilities.harnessTools,
+    });
+  }
+  let bounded = models;
+  if (bounded.length > LLM_CATALOG_MAX_MODELS) {
+    const limit = LLM_CATALOG_MAX_MODELS;
+    bounded = bounded.slice(0, limit);
+    if (defaultModel !== undefined && !bounded.some((model) => model.id === defaultModel)) {
+      bounded[limit - 1] = {
+        id: defaultModel,
+        label: defaultModel,
+        supportsTools: baseCapabilities.toolCalling || baseCapabilities.harnessTools,
+      };
+    }
+  }
+  const catalog: ProviderCatalog = { models: bounded };
+  if (discovered?.fetchedAt !== undefined) catalog.fetchedAt = discovered.fetchedAt;
+  if (discovered?.stale !== undefined) catalog.stale = discovered.stale;
+  return catalog;
+}
+
 function isProviderStatus(value: unknown): value is ProviderStatus {
   return typeof value === 'string' && (PROVIDER_STATUSES as readonly string[]).includes(value);
 }
@@ -1032,6 +1498,24 @@ function errorMessage(error: unknown): string {
   if (error instanceof Error && isNonBlank(error.message)) return error.message;
   return 'Provider operation failed';
 }
+
+function cloneStatusInfo(status: ProviderStatusInfo): ProviderStatusInfo {
+  return {
+    state: status.state,
+    ...(status.diagnostic !== undefined ? { diagnostic: status.diagnostic } : {}),
+  };
+}
+
+function cloneCapabilitiesInfo(capabilities: ProviderCapabilities): ProviderCapabilities {
+  return {
+    ...capabilities,
+    toolCategories: [...capabilities.toolCategories],
+    permissionTiers: [...capabilities.permissionTiers],
+  };
+}
+
+const HOST_PATH_PATTERN =
+  /(^|[\s"'(=])((?:\/(?:home|Users|root|tmp|var|etc|opt|usr|mnt)\/|[A-Za-z]:\\)[^\s"'`)]+)/g;
 
 function sanitizeDiagnosticText(value: string): string {
   let result = '';
@@ -1055,7 +1539,13 @@ export class ProviderRegistry {
     string,
     { fingerprint: string; adapter: ProviderAdapter }
   >();
+  /** Last discovered catalog before manual/hidden curation. */
   private readonly catalogs = new Map<string, ProviderCatalog>();
+  private readonly cache: ProviderSnapshotCachePort | undefined;
+  private readonly fingerprints = new Map<string, string>();
+  private readonly cachedStatuses = new Map<string, ProviderStatusInfo>();
+  private readonly probedCapabilities = new Map<string, ProviderCapabilities>();
+  private readonly catalogDiagnostics = new Map<string, string>();
   private readonly maxRegistrations: number;
   private readonly maxConfigs: number;
   private readonly now: () => Date;
@@ -1080,6 +1570,7 @@ export class ProviderRegistry {
     this.secretPresence = options.secretPresence ?? (() => false);
     this.consentsResolver = options.consents ?? (() => ({ hostTools: false, network: false }));
     this.redact = options.redact ?? ((text) => text);
+    this.cache = options.cache;
   }
 
   register(registration: ProviderTypeRegistration): void {
@@ -1146,7 +1637,7 @@ export class ProviderRegistry {
     }
     this.registrations.set(registration.type, {
       ...registration,
-      configFields: [...registration.configFields],
+      configFields: fields.map(cloneConfigField),
     });
   }
 
@@ -1160,6 +1651,15 @@ export class ProviderRegistry {
 
   listTypes(): ProviderTypeRegistration[] {
     return [...this.registrations.values()];
+  }
+
+  /** Read-only, secret-free metadata for registered types in registration order. */
+  listTypeMetadata(): ProviderTypeMetadata[] {
+    return [...this.registrations.values()].map((registration) => ({
+      type: registration.type,
+      label: registration.label,
+      configFields: registration.configFields.map(cloneConfigField),
+    }));
   }
 
   validateConfig(
@@ -1230,13 +1730,21 @@ export class ProviderRegistry {
     }
     next.updatedAt = next.updatedAt ?? this.now().toISOString();
     const previous = this.configs.get(next.id);
+    const previousSerialized = previous ? serializeProviderConfig(previous) : undefined;
+    const nextSerialized = serializeProviderConfig(next);
+    const fingerprint = providerConfigFingerprint(next);
+    const previousFingerprint = this.fingerprints.get(next.id);
     this.configs.set(next.id, next);
+    this.fingerprints.set(next.id, fingerprint);
+    if (previousSerialized !== nextSerialized) this.adapterCache.delete(next.id);
     if (
-      previous?.type !== next.type ||
-      serializeProviderConfig(previous) !== serializeProviderConfig(next)
+      previous === undefined ||
+      previousFingerprint !== fingerprint ||
+      previous.type !== next.type
     ) {
-      this.adapterCache.delete(next.id);
-      this.catalogs.delete(next.id);
+      this.clearProviderState(next.id);
+      if (previous !== undefined) this.cache?.remove(next.id);
+      this.restoreCachedState(next, fingerprint);
     }
     return cloneConfig(next);
   }
@@ -1262,7 +1770,9 @@ export class ProviderRegistry {
       );
     }
     this.adapterCache.delete(configId);
-    this.catalogs.delete(configId);
+    this.clearProviderState(configId);
+    this.fingerprints.delete(configId);
+    this.cache?.remove(configId);
   }
 
   setConfigEnabled(configId: string, enabled: boolean): ProviderConfig {
@@ -1309,38 +1819,37 @@ export class ProviderRegistry {
 
   getCapabilities(configId: string, catalog?: ProviderCatalog): ProviderCapabilities {
     const config = this.requireConfig(configId);
-    const registration = this.requireRegistration(config.type);
-    const effectiveCatalog = catalog ?? this.catalogs.get(configId);
-    let base: ProviderCapabilities;
-    try {
-      base = this.getAdapter(config, registration).capabilities(cloneConfig(config));
-    } catch (error) {
-      this.reportError(error, `provider:${config.id}:capabilities`);
-      return emptyProviderCapabilities();
-    }
+    const base = this.baseCapabilitiesFor(config);
+    const effectiveCatalog = catalog ?? this.effectiveCatalogFor(config);
     return deriveProviderCapabilities(base, config, effectiveCatalog);
+  }
+
+  getCatalog(configId: string): ProviderCatalog {
+    return this.effectiveCatalogFor(this.requireConfig(configId));
+  }
+
+  /** Returns the last known status without probing; used for restored offline projections. */
+  getCachedStatus(configId: string): ProviderStatusInfo | undefined {
+    this.requireConfig(configId);
+    const status = this.cachedStatuses.get(configId);
+    return status ? cloneStatusInfo(status) : undefined;
   }
 
   async getStatus(configId: string): Promise<ProviderStatusInfo> {
     const config = this.requireConfig(configId);
-    if (!config.enabled) return { state: 'disabled' };
-    try {
-      const adapter = this.getAdapter(config, this.requireRegistration(config.type));
-      const raw = await adapter.status(cloneConfig(config));
-      return this.normalizeStatus(raw);
-    } catch (error) {
-      this.reportError(error, `provider:${config.id}:status`);
-      return {
-        state: 'unreachable',
-        diagnostic: this.diagnostic(error, 'Provider status check failed'),
-      };
+    if (!config.enabled) {
+      const status: ProviderStatusInfo = { state: 'disabled' };
+      this.cachedStatuses.set(configId, status);
+      this.persistCacheEntry(config);
+      return status;
     }
+    const result = await this.probeStatus(config, true);
+    return cloneStatusInfo(result.status);
   }
 
-  getCatalog(configId: string): ProviderCatalog {
-    this.requireConfig(configId);
-    const catalog = this.catalogs.get(configId);
-    return catalog ? cloneCatalog(catalog) : { models: [], stale: false };
+  /** Flushes queued snapshot cache writes, if a cache is configured. */
+  async flushCache(): Promise<void> {
+    await this.cache?.flush();
   }
 
   async refreshCatalog(configId: string): Promise<ProviderCatalog> {
@@ -1351,60 +1860,258 @@ export class ProviderRegistry {
         const stale = cloneCatalog(previous);
         stale.stale = true;
         this.catalogs.set(configId, stale);
-        return cloneCatalog(stale);
+      } else {
+        this.catalogs.set(configId, { models: [], stale: true });
       }
-      return { models: [], stale: true };
+      return this.getCatalog(configId);
     }
     try {
       const adapter = this.getAdapter(config, this.requireRegistration(config.type));
-      const raw = await adapter.listCatalog(cloneConfig(config));
+      const raw = await adapter.listCatalog(cloneConfig(config), { refresh: true });
       const normalized = normalizeCatalog(raw as unknown as ProviderCatalog);
-      const next: ProviderCatalog = {
-        models: normalized.models,
-        fetchedAt: this.now().toISOString(),
-        stale: false,
-      };
-      this.catalogs.set(configId, next);
-      return cloneCatalog(next);
+      this.applyDiscoveredCatalog(config, normalized);
+      this.persistCacheEntry(config);
+      return this.getCatalog(configId);
     } catch (error) {
       this.reportError(error, `provider:${config.id}:catalog`);
+      this.recordCatalogFailure(config.id, error);
       const previous = this.catalogs.get(configId);
       if (previous) {
         const stale = cloneCatalog(previous);
         stale.stale = true;
         this.catalogs.set(configId, stale);
-        return cloneCatalog(stale);
+      } else {
+        this.catalogs.set(configId, { models: [], stale: true });
       }
-      const empty: ProviderCatalog = { models: [], stale: true };
-      this.catalogs.set(configId, empty);
-      return cloneCatalog(empty);
+      this.persistCacheEntry(config);
+      return this.getCatalog(configId);
     }
   }
 
   async getSnapshot(
     configId: string,
-    options?: { refreshCatalog?: boolean },
+    options?: { refreshCatalog?: boolean; probe?: boolean },
   ): Promise<ProviderConfigSnapshot> {
     const config = this.requireConfig(configId);
-    const status = await this.getStatus(configId);
-    const catalog = options?.refreshCatalog
-      ? await this.refreshCatalog(configId)
-      : this.getCatalog(configId);
+    let status: ProviderStatusInfo;
+    let catalogUpdated = false;
+    let probeFailed = false;
+    if (options?.probe === false) {
+      status = config.enabled
+        ? cloneStatusInfo(
+            this.cachedStatuses.get(configId) ?? {
+              state: 'unreachable',
+              diagnostic: 'Provider status has not been checked yet',
+            },
+          )
+        : { state: 'disabled' };
+    } else if (config.enabled) {
+      const result = await this.probeStatus(config, true);
+      status = result.status;
+      catalogUpdated = result.catalogUpdated;
+      probeFailed = result.probeFailed;
+    } else {
+      status = { state: 'disabled' };
+      this.cachedStatuses.set(configId, status);
+      this.persistCacheEntry(config);
+    }
+    let catalog: ProviderCatalog;
+    if (options?.refreshCatalog) {
+      if (!config.enabled) catalog = await this.refreshCatalog(configId);
+      else if (catalogUpdated) catalog = this.getCatalog(configId);
+      else if (probeFailed) catalog = this.getCatalog(configId);
+      else catalog = await this.refreshCatalog(configId);
+    } else {
+      catalog = this.getCatalog(configId);
+    }
     const capabilities = this.getCapabilities(configId, catalog);
     const snapshot: ProviderConfigSnapshot = {
       ...cloneConfig(config),
-      status,
+      status: cloneStatusInfo(status),
       capabilities,
       catalog,
       consents: this.consentsResolver(cloneConfig(config)),
       secretPresence: this.secretPresenceFor(config),
     };
-    if (status.diagnostic !== undefined) snapshot.diagnostic = status.diagnostic;
+    const diagnostic = this.catalogDiagnostics.get(configId) ?? status.diagnostic;
+    if (diagnostic !== undefined) snapshot.diagnostic = diagnostic;
     return snapshot;
   }
 
   serializeConfig(config: ProviderConfig): string {
     return serializeProviderConfig(config);
+  }
+
+  private clearProviderState(configId: string): void {
+    this.catalogs.delete(configId);
+    this.cachedStatuses.delete(configId);
+    this.probedCapabilities.delete(configId);
+    this.catalogDiagnostics.delete(configId);
+  }
+
+  private restoreCachedState(config: ProviderConfig, fingerprint: string): void {
+    const cached = this.cache?.get(config.id, fingerprint);
+    if (cached === undefined) {
+      // Persisted entries whose fingerprint no longer matches are invalidated on upgrade.
+      this.cache?.remove(config.id);
+      return;
+    }
+    const restoredCatalog = cloneCatalog(cached.catalog);
+    restoredCatalog.stale = true;
+    this.catalogs.set(config.id, restoredCatalog);
+    const restoredStatus = cloneStatusInfo(cached.status);
+    if (restoredStatus.diagnostic !== undefined) {
+      restoredStatus.diagnostic = this.diagnostic(
+        restoredStatus.diagnostic,
+        'Provider reported a diagnostic',
+      );
+    }
+    this.cachedStatuses.set(config.id, restoredStatus);
+    this.probedCapabilities.set(config.id, cloneCapabilitiesInfo(cached.capabilities));
+    if (cached.catalogDiagnostic !== undefined) {
+      this.catalogDiagnostics.set(
+        config.id,
+        this.diagnostic(cached.catalogDiagnostic, 'Provider catalog refresh failed'),
+      );
+    }
+  }
+
+  private baseCapabilitiesFor(config: ProviderConfig): ProviderCapabilities {
+    const probed = this.probedCapabilities.get(config.id);
+    if (probed !== undefined) return cloneCapabilitiesInfo(probed);
+    try {
+      const registration = this.requireRegistration(config.type);
+      return this.getAdapter(config, registration).capabilities(cloneConfig(config));
+    } catch (error) {
+      this.reportError(error, `provider:${config.id}:capabilities`);
+      return emptyProviderCapabilities();
+    }
+  }
+
+  private effectiveCatalogFor(config: ProviderConfig): ProviderCatalog {
+    const catalog = mergeProviderCatalog(
+      config,
+      this.catalogs.get(config.id),
+      this.baseCapabilitiesFor(config),
+    );
+    if (this.catalogDiagnostics.has(config.id)) catalog.stale = true;
+    else if (catalog.stale === undefined) catalog.stale = false;
+    return catalog;
+  }
+
+  private applyDiscoveredCatalog(config: ProviderConfig, normalized: ProviderCatalog): void {
+    this.catalogs.set(config.id, {
+      models: normalized.models,
+      fetchedAt: this.now().toISOString(),
+      stale: false,
+    });
+    this.catalogDiagnostics.delete(config.id);
+  }
+
+  private recordCatalogFailure(configId: string, error: unknown): void {
+    this.catalogDiagnostics.set(
+      configId,
+      this.diagnostic(error, 'Provider catalog refresh failed'),
+    );
+    const previous = this.catalogs.get(configId);
+    if (previous) {
+      const stale = cloneCatalog(previous);
+      stale.stale = true;
+      this.catalogs.set(configId, stale);
+    }
+  }
+
+  private persistCacheEntry(config: ProviderConfig): void {
+    if (!this.cache) return;
+    const fingerprint = this.fingerprints.get(config.id) ?? providerConfigFingerprint(config);
+    const status =
+      this.cachedStatuses.get(config.id) ??
+      (config.enabled
+        ? { state: 'unreachable' as const, diagnostic: 'Provider status has not been checked yet' }
+        : { state: 'disabled' as const });
+    const discovered = this.catalogs.get(config.id) ?? { models: [] };
+    const catalogDiagnostic = this.catalogDiagnostics.get(config.id);
+    this.cache.put({
+      configId: config.id,
+      fingerprint,
+      status: cloneStatusInfo(status),
+      capabilities: cloneCapabilitiesInfo(this.baseCapabilitiesFor(config)),
+      catalog: cloneCatalog(discovered),
+      checkedAt: this.now().toISOString(),
+      ...(catalogDiagnostic !== undefined ? { catalogDiagnostic } : {}),
+    });
+  }
+
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- probe state and catalog preservation mapping
+  private async probeStatus(
+    config: ProviderConfig,
+    updateCatalog: boolean,
+  ): Promise<{ status: ProviderStatusInfo; catalogUpdated: boolean; probeFailed: boolean }> {
+    let adapter: ProviderAdapter;
+    try {
+      adapter = this.getAdapter(config, this.requireRegistration(config.type));
+    } catch (error) {
+      this.reportError(error, `provider:${config.id}:status`);
+      const status: ProviderStatusInfo = {
+        state: 'unreachable',
+        diagnostic: this.diagnostic(error, 'Provider status check failed'),
+      };
+      this.cachedStatuses.set(config.id, status);
+      if (updateCatalog) this.recordCatalogFailure(config.id, status.diagnostic);
+      this.persistCacheEntry(config);
+      return { status, catalogUpdated: false, probeFailed: true };
+    }
+    const usedProbe = typeof adapter.probe === 'function';
+    let rawStatus: unknown;
+    let capabilities: ProviderCapabilities | undefined;
+    let catalogRaw: ProviderCatalog | undefined;
+    try {
+      if (adapter.probe) {
+        const result = await adapter.probe(cloneConfig(config));
+        rawStatus = result.status;
+        capabilities = result.capabilities;
+        catalogRaw = result.catalog;
+      } else {
+        rawStatus = await adapter.status(cloneConfig(config));
+      }
+    } catch (error) {
+      this.reportError(error, `provider:${config.id}:status`);
+      const status: ProviderStatusInfo = {
+        state: 'unreachable',
+        diagnostic: this.diagnostic(error, 'Provider status check failed'),
+      };
+      this.cachedStatuses.set(config.id, status);
+      if (updateCatalog) {
+        this.recordCatalogFailure(config.id, status.diagnostic ?? 'Provider status check failed');
+      }
+      this.persistCacheEntry(config);
+      return { status, catalogUpdated: false, probeFailed: usedProbe };
+    }
+    const status = this.normalizeStatus(rawStatus);
+    if (capabilities !== undefined) {
+      this.probedCapabilities.set(config.id, cloneCapabilitiesInfo(capabilities));
+    }
+    let catalogUpdated = false;
+    let probeFailed = false;
+    if (updateCatalog) {
+      if (status.state === 'ready' && catalogRaw !== undefined) {
+        try {
+          const normalized = normalizeCatalog(catalogRaw);
+          this.applyDiscoveredCatalog(config, normalized);
+          catalogUpdated = true;
+        } catch (error) {
+          this.reportError(error, `provider:${config.id}:catalog`);
+          this.recordCatalogFailure(config.id, error);
+          probeFailed = true;
+        }
+      } else if (status.state !== 'ready') {
+        probeFailed = usedProbe;
+        this.recordCatalogFailure(config.id, status.diagnostic ?? 'Provider status check failed');
+      }
+    }
+    this.cachedStatuses.set(config.id, status);
+    this.persistCacheEntry(config);
+    return { status, catalogUpdated, probeFailed };
   }
 
   private requireConfig(configId: string): ProviderConfig {
@@ -1466,8 +2173,8 @@ export class ProviderRegistry {
   }
 
   private diagnostic(value: unknown, fallback: string): string {
-    const message = this.redact(typeof value === 'string' ? value : errorMessage(value));
-    const cleaned = sanitizeDiagnosticText(message);
+    const raw = this.redact(typeof value === 'string' ? value : errorMessage(value));
+    const cleaned = sanitizeDiagnosticText(raw).replace(HOST_PATH_PATTERN, '$1[redacted]');
     const bounded = (cleaned.length > 0 ? cleaned : fallback).slice(0, LLM_DIAGNOSTIC_MAX_LENGTH);
     return bounded.length > 0 ? bounded : fallback;
   }

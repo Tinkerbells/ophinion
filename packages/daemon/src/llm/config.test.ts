@@ -180,6 +180,77 @@ describe('ConfigStore provider persistence', () => {
     ).rejects.toMatchObject({ code: 'invalid_request' });
   });
 
+  test('migrates v1 documents and persists bounded model curation with validation', async () => {
+    const { config, dataDir } = await createStores();
+    await config.upsertProvider(providerConfig('cfg-1'));
+    const document = JSON.parse(await readFile(config.path, 'utf8')) as Record<string, unknown>;
+    document.version = 1;
+    await writeFile(config.path, JSON.stringify(document), { mode: 0o600 });
+
+    const reloaded = new ConfigStore({ dataDir });
+    expect((await reloaded.listProviders())[0]).toMatchObject({ id: 'cfg-1' });
+    const curated = await reloaded.upsertProvider(
+      providerConfig('cfg-1', {
+        settings: { endpoint: 'http://localhost:11434', model: 'default-model' },
+        models: {
+          manual: [
+            {
+              id: 'manual-model',
+              label: 'Manual model',
+              contextWindow: 8192,
+              supportsTools: true,
+            },
+          ],
+          hidden: ['discovered-model'],
+        },
+      }),
+    );
+    expect(curated.models).toEqual({
+      manual: [
+        {
+          id: 'manual-model',
+          label: 'Manual model',
+          contextWindow: 8192,
+          supportsTools: true,
+        },
+      ],
+      hidden: ['discovered-model'],
+    });
+    const raw = JSON.parse(await readFile(config.path, 'utf8')) as {
+      version: number;
+      providers: Array<{ models?: unknown }>;
+    };
+    expect(raw.version).toBe(2);
+    expect(raw.providers[0]?.models).toEqual(curated.models);
+
+    const persisted = new ConfigStore({ dataDir });
+    expect((await persisted.getProvider('cfg-1'))?.models).toEqual(curated.models);
+
+    const invalidCuration = [
+      { manual: [], hidden: ['default-model'] },
+      { manual: [{ id: '   ' }], hidden: [] },
+      { manual: [{ id: 'dup' }, { id: 'dup' }], hidden: [] },
+      { manual: [], hidden: ['same', 'same'] },
+      { manual: [{ id: 'bad', contextWindow: 0 }], hidden: [] },
+      { manual: [{ id: 'bad', pricing: { inputPerMillion: -1 } }], hidden: [] },
+      {
+        manual: Array.from({ length: 101 }, (_, index) => ({ id: `model-${index}` })),
+        hidden: [],
+      },
+    ];
+    for (const models of invalidCuration) {
+      await expect(
+        persisted.upsertProvider(
+          providerConfig('cfg-1', {
+            settings: { endpoint: 'http://localhost:11434', model: 'default-model' },
+            models: models as never,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+    }
+    expect((await persisted.getProvider('cfg-1'))?.models).toEqual(curated.models);
+  });
+
   test('enforces the provider configuration cap', async () => {
     const dataDir = await tempDir();
     const config = new ConfigStore({ dataDir, maxProviders: 1 });

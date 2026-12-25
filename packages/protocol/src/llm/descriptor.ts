@@ -17,6 +17,8 @@ export const LLM_SECRET_VALUE_MAX_LENGTH = 8192;
 export const LLM_SETTINGS_MAX_KEYS = 64;
 export const LLM_SETTINGS_STRING_MAX_LENGTH = 4096;
 export const LLM_CATALOG_MAX_MODELS = 1000;
+export const LLM_MANUAL_MODELS_MAX_COUNT = 100;
+export const LLM_HIDDEN_MODELS_MAX_COUNT = 1000;
 export const LLM_MESSAGES_MAX_COUNT = 128;
 export const LLM_MESSAGE_MAX_LENGTH = 32_000;
 export const LLM_IMAGES_MAX_COUNT = 4;
@@ -234,6 +236,34 @@ export interface ProviderToolPolicy {
   disabledTools: string[];
 }
 
+export interface ProviderManualModel {
+  id: string;
+  label?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  supportsTools?: boolean;
+  supportsStructuredOutput?: boolean;
+  supportsVision?: boolean;
+  thinkingOptions?: string[];
+  pricing?: ModelPricing;
+}
+
+export interface ProviderModelCuration {
+  manual: ProviderManualModel[];
+  hidden: string[];
+}
+
+export interface ProviderTypeMetadata {
+  type: string;
+  label: string;
+  configFields: ProviderConfigField[];
+}
+
+export interface ProviderTypesResult {
+  types: ProviderTypeMetadata[];
+  daemonId?: string;
+}
+
 export interface ProviderConfig {
   id: string;
   type: string;
@@ -241,6 +271,8 @@ export interface ProviderConfig {
   enabled: boolean;
   settings: Record<string, ProviderConfigValue>;
   tools: ProviderToolPolicy;
+  /** Optional non-secret manual model entries and hidden discovered model ids. */
+  models?: ProviderModelCuration;
   updatedAt?: string;
 }
 
@@ -409,6 +441,11 @@ export interface TaskBudget {
   maxCostUsd?: number;
 }
 
+export interface TaskRoute {
+  configId: string;
+  model: string;
+}
+
 export interface TaskRequest {
   purpose?: string;
   messages: TaskMessage[];
@@ -419,6 +456,7 @@ export interface TaskRequest {
   workspace?: WorkspaceSpec;
   budget?: TaskBudget;
   deadlineAt?: string;
+  route?: TaskRoute;
 }
 
 export interface TaskSubmitRequest extends TaskRequest {

@@ -12,9 +12,11 @@ import {
   createLlmSyncProjections,
   createSafeLogger,
   GrantStore,
+  LOCAL_RUNTIME_CALLER_ID,
   LlmGateway,
   McpManager,
   PermissionEngine,
+  ProviderSnapshotCache,
   SecretStore,
   TaskStore,
   ToolRegistry,
@@ -48,6 +50,7 @@ import {
 import {
   createInstanceIdentity,
   acquireInstanceLock,
+  loadOrCreateDaemonIdentity,
   publishInstanceRecord,
   releaseInstanceLock,
   removeInstanceRecord,
@@ -234,6 +237,7 @@ function buildServerOptions(
     authenticator: RuntimeTokenAuthenticator;
     dispatcher: RuntimeDispatcher;
     serverVersion: string;
+    daemonId: string;
     endpoint: RuntimeEndpoint;
     tcp: boolean;
     shutdownTimeoutMs: number;
@@ -245,6 +249,7 @@ function buildServerOptions(
     authenticator: base.authenticator,
     dispatcher: base.dispatcher,
     serverVersion: base.serverVersion,
+    daemonId: base.daemonId,
     endpoint: base.endpoint,
     tcp: base.tcp,
     shutdownTimeoutMs: base.shutdownTimeoutMs,
@@ -273,6 +278,7 @@ function createStopController(deps: {
   learning: LearningCore;
   gateway: LlmGateway;
   projections: LlmSyncProjections;
+  providerRegistry: ProviderRegistry;
   pluginHost: PluginHost;
   delivery: InMemorySyncDelivery;
   shutdownTimeoutMs: number;
@@ -298,6 +304,12 @@ function createStopController(deps: {
             deps.settingsRouter.dispose();
           }
         },
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
+      await boundedStep(
+        'providerCache',
+        () => deps.providerRegistry.flushCache(),
         deps.shutdownTimeoutMs,
         deps.report,
       );
@@ -396,6 +408,9 @@ async function createDaemonRuntimeInstance(
   });
   const serverVersion = options.serverVersion ?? DEFAULT_SERVER_VERSION;
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  const daemonId = await loadOrCreateDaemonIdentity(dataDir, (error, context) => {
+    report(error, context);
+  });
   const authenticator = await resolveAuthenticator(options, dataDir);
 
   const sequencer = new SyncSequencer();
@@ -460,6 +475,11 @@ async function createDaemonRuntimeInstance(
   });
   await taskStore.load();
 
+  const providerCache = new ProviderSnapshotCache({
+    dataDir,
+    errorReporter: (error, context) => report(error, `provider-cache:${context}`),
+  });
+  await providerCache.load();
   const providerRegistry = createBuiltinProviderRegistry(
     {
       now: () => new Date(now()),
@@ -470,10 +490,15 @@ async function createDaemonRuntimeInstance(
         return { hostTools: consent.host, network: consent.network };
       },
       redact: (text) => secrets.redact(text),
+      cache: providerCache,
     },
     {
       clock: now,
       reportError: (error, context) => report(error, `provider:${context}`),
+      resolveSecret: async (configId, field) => {
+        const value = await secrets.get(providerSecretKey(configId, field));
+        return value ?? undefined;
+      },
     },
   );
   const toolRegistry = new ToolRegistry();
@@ -537,14 +562,19 @@ async function createDaemonRuntimeInstance(
     projections,
     taskStore,
     taskQueue: gateway.queue,
+    submitTask: (callerId, request) => gateway.submitTask(callerId, request),
     listToolDefinitions: () => [...webTools.listTools(), ...toolRegistry.list()],
     webTools: { updateConfig: (config) => webTools.updateConfig(config) },
     logger: runtimeLogger,
     reportError: (error, context) => report(error, `settings:${context}`),
+    daemonId,
   });
   await settingsRouter.initializeProjections();
   const handleSettings = async (request: unknown): Promise<unknown> => {
-    const response = await settingsRouter.handle(request, { callerId: 'local', admin: true });
+    const response = await settingsRouter.handle(request, {
+      callerId: LOCAL_RUNTIME_CALLER_ID,
+      admin: true,
+    });
     if (response.action === 'setRouting' && response.error === null) {
       try {
         await refreshRoutingConfig();
@@ -607,6 +637,7 @@ async function createDaemonRuntimeInstance(
       authenticator,
       dispatcher,
       serverVersion,
+      daemonId,
       endpoint,
       tcp: options.tcp ?? true,
       shutdownTimeoutMs,
@@ -659,6 +690,7 @@ async function createDaemonRuntimeInstance(
     learning,
     gateway,
     projections,
+    providerRegistry,
     pluginHost,
     delivery,
     shutdownTimeoutMs,
