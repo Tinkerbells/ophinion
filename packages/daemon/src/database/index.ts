@@ -236,9 +236,8 @@ function assertCompatibleModules(
     const stored = storedVersions.get(module.name);
     if (stored === undefined) continue;
     const known = module.migrations.length;
-    const required = Math.max(stored.version, stored.minReaderVersion);
-    if (required > known) {
-      throw new DatabaseSchemaTooNewError(path, module.name, required, known);
+    if (stored.minReaderVersion > known) {
+      throw new DatabaseSchemaTooNewError(path, module.name, stored.minReaderVersion, known);
     }
   }
 }

@@ -55,6 +55,16 @@ const notesBreakingV3: SchemaModule = {
   ],
 };
 
+const notesAdditiveV4: SchemaModule = {
+  name: 'notes',
+  migrations: [
+    ...notesBreakingV3.migrations,
+    {
+      up: (sql) => sql.exec('ALTER TABLE notes_items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0'),
+    },
+  ],
+};
+
 async function open(
   modules: readonly SchemaModule[],
   options: Partial<Parameters<typeof openDaemonDatabase>[0]> = {},
@@ -310,7 +320,7 @@ describe('schema modules and migrations', () => {
   });
 
   test('records breaking minimum-reader versions and refuses too-new schemas untouched', async () => {
-    let database = await open([notesBreakingV3]);
+    const database = await open([notesBreakingV3]);
     expect(schemaVersions(database)).toEqual([
       { module: 'notes', version: 3, min_reader_version: 3 },
     ]);
@@ -325,19 +335,102 @@ describe('schema modules and migrations', () => {
     });
     await expect(open([notesV2])).rejects.toBeInstanceOf(DatabaseSchemaTooNewError);
     expect(await readFile(databasePath)).toEqual(before);
+  });
+
+  test('opens an additive newer schema under an older module definition without rerunning migrations', async () => {
+    let database = await open([notesAdditiveV4]);
+    const updatedAt = database.read((sql) =>
+      sql.get("SELECT updated_at FROM schema_versions WHERE module = 'notes'"),
+    );
+    database.write((sql) =>
+      sql.run('INSERT INTO notes_items (text, pinned) VALUES (?, ?)', 'newer', 1),
+    );
+    database.close();
+    const backupsAfterUpgrade = await backupFiles();
 
     database = await open([notesBreakingV3]);
-    database.close();
+    expect(schemaVersions(database)).toEqual([
+      { module: 'notes', version: 4, min_reader_version: 3 },
+    ]);
+    expect(
+      database.read((sql) =>
+        sql.get("SELECT updated_at FROM schema_versions WHERE module = 'notes'"),
+      ),
+    ).toEqual(updatedAt);
+    expect(await backupFiles()).toEqual(backupsAfterUpgrade);
+    expect(database.read((sql) => sql.all('SELECT text, pinned FROM notes_items'))).toEqual([
+      { text: 'newer', pinned: 1 },
+    ]);
+  });
 
+  test('treats a stored version above known as current when minimum-reader is within known', async () => {
+    let database = await open([notesBreakingV3]);
+    database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'future'));
+    database.close();
     const raw = new DatabaseSync(databasePath);
+    let updatedAt: unknown;
     try {
       raw.prepare("UPDATE schema_versions SET version = 7 WHERE module = 'notes'").run();
+      updatedAt = raw
+        .prepare("SELECT updated_at FROM schema_versions WHERE module = 'notes'")
+        .get();
     } finally {
       raw.close();
     }
-    const withFutureVersion = await readFile(databasePath);
-    await expect(open([notesBreakingV3])).rejects.toBeInstanceOf(DatabaseSchemaTooNewError);
-    expect(await readFile(databasePath)).toEqual(withFutureVersion);
+
+    database = await open([notesBreakingV3]);
+    expect(schemaVersions(database)).toEqual([
+      { module: 'notes', version: 7, min_reader_version: 3 },
+    ]);
+    expect(
+      database.read((sql) =>
+        sql.get("SELECT updated_at FROM schema_versions WHERE module = 'notes'"),
+      ),
+    ).toEqual(updatedAt);
+    expect(database.read((sql) => sql.all('SELECT text FROM notes_items'))).toEqual([
+      { text: 'future' },
+    ]);
+  });
+
+  test('ignores schema records for modules the daemon does not register', async () => {
+    const database = await open([notesV1]);
+    database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'kept'));
+    database.close();
+    const raw = new DatabaseSync(databasePath);
+    try {
+      raw
+        .prepare(
+          'INSERT INTO schema_versions (module, version, min_reader_version, updated_at) ' +
+            'VALUES (?, ?, ?, ?)',
+        )
+        .run('other_module', 100, 99, '2026-01-01T00:00:00.000Z');
+    } finally {
+      raw.close();
+    }
+
+    const reopened = await open([notesV1]);
+    expect(schemaVersions(reopened)).toEqual([
+      { module: 'notes', version: 1, min_reader_version: 1 },
+      { module: 'other_module', version: 100, min_reader_version: 99 },
+    ]);
+    expect(
+      reopened.read((sql) =>
+        sql.all(
+          'SELECT module, version, min_reader_version, updated_at FROM schema_versions ' +
+            "WHERE module = 'other_module'",
+        ),
+      ),
+    ).toEqual([
+      {
+        module: 'other_module',
+        version: 100,
+        min_reader_version: 99,
+        updated_at: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    expect(reopened.read((sql) => sql.all('SELECT text FROM notes_items'))).toEqual([
+      { text: 'kept' },
+    ]);
   });
 
   test('rolls back a failed migration and leaves the previous schema readable', async () => {
@@ -374,14 +467,86 @@ describe('schema modules and migrations', () => {
   });
 
   test('rejects malformed schema metadata and unreadable database files safely', async () => {
-    await (await open([notesV1])).close();
-    const raw = new DatabaseSync(databasePath);
-    try {
-      raw.prepare("UPDATE schema_versions SET min_reader_version = 9 WHERE module = 'notes'").run();
-    } finally {
-      raw.close();
+    const malformedCases: ReadonlyArray<{
+      readonly name: string;
+      readonly mutate: (raw: DatabaseSync) => void;
+    }> = [
+      {
+        name: 'non-integer version',
+        mutate: (raw) => {
+          raw.exec("UPDATE schema_versions SET version = 1.5 WHERE module = 'notes'");
+        },
+      },
+      {
+        name: 'minimum-reader version above version',
+        mutate: (raw) => {
+          raw.exec("UPDATE schema_versions SET min_reader_version = 9 WHERE module = 'notes'");
+        },
+      },
+      {
+        name: 'out-of-range version',
+        mutate: (raw) => {
+          raw.exec(
+            'UPDATE schema_versions SET version = 0, min_reader_version = 0 ' +
+              "WHERE module = 'notes'",
+          );
+        },
+      },
+      {
+        name: 'malformed unknown module record',
+        mutate: (raw) => {
+          raw.exec(
+            'INSERT INTO schema_versions (module, version, min_reader_version, updated_at) ' +
+              "VALUES ('other_module', 1.5, 1, '2026-01-01T00:00:00.000Z')",
+          );
+        },
+      },
+      {
+        name: 'duplicate module rows',
+        mutate: (raw) => {
+          raw.exec('DROP TABLE schema_versions');
+          raw.exec(
+            'CREATE TABLE schema_versions (module TEXT NOT NULL, version INTEGER NOT NULL, ' +
+              'min_reader_version INTEGER NOT NULL, updated_at TEXT NOT NULL)',
+          );
+          const insert = raw.prepare(
+            'INSERT INTO schema_versions (module, version, min_reader_version, updated_at) ' +
+              "VALUES ('notes', 1, 1, '2026-01-01T00:00:00.000Z')",
+          );
+          insert.run();
+          insert.run();
+        },
+      },
+    ];
+    for (const [index, malformed] of malformedCases.entries()) {
+      const path = join(directory, `malformed-${index}.db`);
+      await (await openDaemonDatabase({ path, modules: [notesV1] })).close();
+      const raw = new DatabaseSync(path);
+      let metadata: unknown;
+      try {
+        malformed.mutate(raw);
+        metadata = raw
+          .prepare('SELECT module, version, min_reader_version, updated_at FROM schema_versions')
+          .all();
+      } finally {
+        raw.close();
+      }
+      await expect(
+        openDaemonDatabase({ path, modules: [notesV1] }),
+        malformed.name,
+      ).rejects.toBeInstanceOf(DatabaseOpenError);
+      const verifyRaw = new DatabaseSync(path, { readOnly: true });
+      try {
+        expect(
+          verifyRaw
+            .prepare('SELECT module, version, min_reader_version, updated_at FROM schema_versions')
+            .all(),
+          malformed.name,
+        ).toEqual(metadata);
+      } finally {
+        verifyRaw.close();
+      }
     }
-    await expect(open([notesV1])).rejects.toBeInstanceOf(DatabaseOpenError);
 
     const corruptPath = join(directory, 'corrupt.db');
     const corruptBytes = 'this is not an sqlite database';

@@ -208,10 +208,13 @@ the loop is available without network and whether recorded attempts are lost.
   and data-schema version; another binary refuses backups from a newer format or schema before
   touching its store.
 - The shared daemon database records each schema module's version and minimum-reader version and
-  refuses to open a database changed by a newer daemon before writing to it. Before applying
-  pending migrations to an existing database it writes and verifies a pre-upgrade backup beside
-  the database; a failed backup aborts the migration. A brand-new empty database initializes
-  without a backup, and existing learning/LLM store backups remain separate.
+  refuses to open a database whose registered module requires a newer reader than the daemon knows
+  before writing to it. Additive newer schemas whose minimum-reader version is within the known
+  migrations remain readable, schema records for unknown modules are ignored, and malformed schema
+  metadata is refused. Before applying pending migrations to an existing database it writes and
+  verifies a pre-upgrade backup beside the database; a failed backup aborts the migration. A
+  brand-new empty database initializes without a backup, and existing learning/LLM store backups
+  remain separate.
 - Before a forward migration the daemon preserves the pre-upgrade raw snapshot and journal
   untouched, and a pre-migration backup can be exported for restore into a clean directory.
 - A broken upgrade rolls back to the pre-migration snapshot and untouched journal with the previous
