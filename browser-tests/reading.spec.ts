@@ -4,7 +4,7 @@ import { doubleInlineText, expectNoHorizontalScroll } from './support';
 const ORIGINAL_SAMPLE =
   'High ridges catch passing clouds and turn them into rain, while snowfields slowly release meltwater into streams far below. A mountain shapes every valley it feeds and every field beyond its slopes.';
 const LIGHT_SURFACE = 'rgb(255, 255, 255)';
-const DARK_SURFACE = 'rgb(10, 10, 10)';
+const DARK_SURFACE = 'rgb(25, 25, 25)';
 
 function screen(page: Page): Locator {
   return page.locator('.bg-surface0').first();
@@ -26,11 +26,7 @@ test('reading destination shows preferences without service calls', async ({ pag
   await page.goto('/settings/reading');
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
-  await expect(
-    page.getByText(
-      'Applied for this session only. These preferences reset when you close the app.',
-    ),
-  ).toBeVisible();
+  await expect(page.getByText('These preferences reset when you close the app.')).toBeVisible();
   const paragraph = page.getByText(ORIGINAL_SAMPLE, { exact: true });
   await expect(paragraph).toBeVisible();
   expect((await paragraph.boundingBox())?.width).toBeLessThanOrEqual(510);
@@ -57,7 +53,9 @@ test('apply replaces appearance, text size and sample together and reopen shows 
   await dialog.getByRole('radio', { name: 'Larger' }).click();
   await sample.fill('A quiet dawn over the ridge.\n\nSnow keeps the path cold.');
   await dialog.getByRole('button', { name: 'Apply' }).click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(0);
   await expect(screen(page)).toHaveCSS('background-color', DARK_SURFACE);
   await expect(page.getByText('Dark', { exact: true })).toBeVisible();
   await expect(page.getByText('Larger', { exact: true })).toBeVisible();
@@ -74,7 +72,9 @@ test('apply replaces appearance, text size and sample together and reopen shows 
   );
   await expect(sample).toHaveValue('A quiet dawn over the ridge.\n\nSnow keeps the path cold.');
   await page.keyboard.press('Escape');
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(0);
   await expect(opener).toBeFocused();
 });
 
@@ -101,7 +101,9 @@ test('blank reading sample keeps the draft, links the error and accepts a correc
   await expect(dialog.getByRole('alert')).toHaveCount(0);
   await expect(sample).not.toHaveAttribute('aria-invalid', 'true');
   await dialog.getByRole('button', { name: 'Apply' }).click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(0);
   await expect(page.getByText('Recovered passage for the session.', { exact: true })).toBeVisible();
 });
 
@@ -119,7 +121,9 @@ test('dirty cancel confirmation keeps editing on Escape or Keep editing and disc
   await editor.getByRole('button', { name: 'Cancel' }).click();
   const confirm = page.getByRole('dialog', { name: 'Discard changes?' });
   await expect(confirm).toBeVisible();
-  await expect(page.getByRole('dialog')).toHaveCount(2);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(2);
   await expect(page.getByRole('dialog', { name: 'Edit reading preferences' })).toBeVisible();
 
   await page.keyboard.press('Escape');
@@ -153,29 +157,23 @@ test('dirty cancel confirmation keeps editing on Escape or Keep editing and disc
     expect(stillTop).toBe(true);
   }
   await confirm.getByRole('button', { name: 'Discard changes' }).click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(0);
   await expect(screen(page)).toHaveCSS('background-color', LIGHT_SURFACE);
   await expect(page.getByText('System', { exact: true })).toBeVisible();
   await expect(page.getByText('Standard', { exact: true })).toBeVisible();
   await expect(page.getByText(ORIGINAL_SAMPLE, { exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Appearance' })).toBeFocused();
+  await expect(page.getByRole('heading', { name: 'Reading sample' })).toBeFocused();
 });
 
-test('compact navigation keeps selection across the 599/600 boundary and preserves an open draft', async ({
-  page,
-}) => {
+test('reading preferences preserve an open draft across the 599/600 boundary', async ({ page }) => {
   await page.setViewportSize({ width: 599, height: 760 });
   await page.goto('/settings/reading');
   await expect(
     page.getByRole('heading', { name: 'Reading preferences', exact: true }),
   ).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Appearance' })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Appearance' }).click();
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Reading preferences', exact: true })).toHaveCount(
-    0,
-  );
-  await expect(page.getByRole('button', { name: 'Back' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Edit preferences' }).click();
   const dialog = page.getByRole('dialog', { name: 'Edit reading preferences' });
@@ -199,18 +197,19 @@ test('compact navigation keeps selection across the 599/600 boundary and preserv
   await expect(sample).toBeFocused();
   await expect(card).toHaveCSS('border-bottom-left-radius', '0px');
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Reading preferences', exact: true })).toHaveCount(
-    0,
-  );
+  await expect(
+    page.getByRole('heading', { name: 'Reading preferences', exact: true }),
+  ).toBeVisible();
 
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await page
     .getByRole('dialog', { name: 'Discard changes?' })
     .getByRole('button', { name: 'Discard changes' })
     .click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
-  await page.getByRole('button', { name: 'Back' }).click();
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
 });
 
@@ -219,11 +218,11 @@ test('keyboard-only flow completes an edit and applies it', async ({ page }) => 
   await page.goto('/settings/reading');
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
   await page.keyboard.press('Tab');
-  await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
-  await page.keyboard.press('Tab');
-  await expect(page.getByRole('button', { name: 'Appearance' })).toBeFocused();
-  await page.keyboard.press('Tab');
-  await expect(page.getByRole('button', { name: 'Reading' })).toBeFocused();
+  await expect(page.getByRole('textbox', { name: 'Search settings' })).toBeFocused();
+  for (const name of ['Models', 'Appearance', 'Reading', 'Close']) {
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('button', { name, exact: true })).toBeFocused();
+  }
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: 'Edit preferences' })).toBeFocused();
   await page.keyboard.press('Enter');
@@ -252,7 +251,9 @@ test('keyboard-only flow completes an edit and applies it', async ({ page }) => 
   await page.keyboard.press('Tab');
   await expect(dialog.getByRole('button', { name: 'Apply' })).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(0);
   await expect(page.getByText('Dark', { exact: true })).toBeVisible();
   await expect(page.getByText('Larger', { exact: true })).toBeVisible();
   await expect(page.getByText('Keyboard passage.', { exact: true })).toBeVisible();
@@ -266,8 +267,6 @@ test('compact 320-unit width with doubled text reflows without horizontal scroll
   await page.setViewportSize({ width: 320, height: 720 });
   await page.goto('/settings/reading');
   await expectNoHorizontalScroll(page);
-  await doubleInlineText(page);
-  await page.getByRole('button', { name: 'Appearance' }).click();
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
   await doubleInlineText(page);
   await expectNoHorizontalScroll(page);
@@ -295,13 +294,15 @@ test('compact 320-unit width with doubled text reflows without horizontal scroll
     .getByRole('dialog', { name: 'Discard changes?' })
     .getByRole('button', { name: 'Discard changes' })
     .click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(
+    page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+  ).toHaveCount(0);
 });
 
 test.describe('wide touch tablet', () => {
   test.use({ viewport: { width: 900, height: 700 }, hasTouch: true });
 
-  test('shows both reading panes with 44-unit controls', async ({ page }) => {
+  test('shows reading preferences with 44-unit controls', async ({ page }) => {
     await page.goto('/settings/reading');
     expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
     await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
@@ -309,7 +310,6 @@ test.describe('wide touch tablet', () => {
     expect(
       (await page.getByRole('button', { name: 'Edit preferences' }).boundingBox())?.height,
     ).toBe(44);
-    expect((await page.getByRole('button', { name: 'Appearance' }).boundingBox())?.height).toBe(44);
     await page.getByRole('button', { name: 'Edit preferences' }).click();
     const dialog = page.getByRole('dialog', { name: 'Edit reading preferences' });
     expect((await dialog.getByRole('button', { name: 'Apply' }).boundingBox())?.height).toBe(44);
@@ -319,7 +319,9 @@ test.describe('wide touch tablet', () => {
         ?.height,
     ).toBeGreaterThanOrEqual(44);
     await page.keyboard.press('Escape');
-    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(
+      page.getByRole('dialog', { name: /^(Edit reading preferences|Discard changes)/ }),
+    ).toHaveCount(0);
   });
 });
 

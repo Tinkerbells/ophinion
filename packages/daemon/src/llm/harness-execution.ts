@@ -453,6 +453,7 @@ export class HarnessExecution {
       record.routeSnapshot.toolPolicy.harnessTier ??
       record.request.tools?.harnessTier ??
       'no_tools';
+    const reasoningLevel = record.request.route?.reasoningLevel;
     const harnessTask: HarnessRunTask = {
       prompt: record.request.messages
         .map((message) => `${message.role}: ${message.content}`)
@@ -463,6 +464,9 @@ export class HarnessExecution {
       preapproved: nativePreapprovals(toolkit, record.routeSnapshot.toolPolicy),
       ...(endpoint !== undefined ? { mcpEndpoint: endpoint } : {}),
       model: record.routeSnapshot.model,
+      ...(reasoningLevel !== undefined && model.thinkingOptions?.includes(reasoningLevel)
+        ? { reasoningLevel }
+        : {}),
       ...(record.request.responseSchema !== undefined
         ? { responseSchema: record.request.responseSchema }
         : {}),

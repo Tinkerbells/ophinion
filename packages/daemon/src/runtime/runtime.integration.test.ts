@@ -1,19 +1,32 @@
 /* eslint-disable sonarjs/no-clear-text-protocols -- browser origin fixtures intentionally use http:// */
 import { fork, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import type { TaskContentDelta, TaskContentSnapshot, TaskRecord } from '@ophinion/protocol/llm';
+import {
+  ChatSessionSummarySchema,
+  ChatSessionsEventSchema,
+  TaskSubmitResponseSchema,
+  type TaskContentDelta,
+  type TaskContentSnapshot,
+  type TaskRecord,
+} from '@ophinion/protocol/llm';
 import {
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_WELCOME_TYPE,
   type RuntimeWelcomeResponse,
 } from '@ophinion/protocol/runtime';
-import { defineSyncCollection, defineSyncTransaction } from '@ophinion/protocol/sync';
+import {
+  defineSyncCollection,
+  defineSyncTransaction,
+  SyncResponseMetaSchema,
+} from '@ophinion/protocol/sync';
+import * as database from '../database/index.js';
+import { ChatSessionStore, chatSessionsModule } from '../llm/chat-store.js';
 import { ConfigStore, SecretStore, type StructuredLogEntry } from '../llm/index.js';
 import { createMemoryCollectionBackend, SyncDomainError } from '../sync/index.js';
 import {
@@ -1686,20 +1699,22 @@ describe('runtime routing and lifecycle', () => {
     const provider = await startStreamingProviderServer();
     try {
       const { runtime, url } = await startRuntime({
-        connectionIdentity: (connection) =>
-          connection.clientId === 'intruder'
-            ? { callerId: 'intruder', admin: false }
-            : { callerId: 'local', admin: false },
+        connectionIdentity: (connection) => ({
+          callerId: connection.clientId === 'intruder' ? 'intruder' : 'local',
+          admin: connection.clientId === 'admin',
+        }),
       });
+      const admin = await connectClient(url);
+      await authenticate(admin, TEST_TOKEN, 'admin');
       const owner = await connectClient(url);
       await authenticate(owner, TEST_TOKEN, 'owner-client');
-      await configureLogTestProvider(owner, 'cfg-priv', provider.baseUrl);
-      await sendLlmSettings(owner, 'grant-priv', 'setGrant', {
+      await configureLogTestProvider(admin, 'cfg-priv', provider.baseUrl);
+      await sendLlmSettings(admin, 'grant-priv', 'setGrant', {
         target: 'caller',
         callerId: 'local',
         grants: ['llm.generate'],
       });
-      const submitted = await sendLlmSettings(owner, 'submit-priv', 'submitTask', {
+      const submitted = await sendLlmSettings(admin, 'submit-priv', 'submitTask', {
         idempotencyKey: 'priv-1',
         purpose: 'chat',
         messages: [{ role: 'user', content: 'private' }],
@@ -1728,6 +1743,11 @@ describe('runtime routing and lifecycle', () => {
 
       const intruder = await connectClient(url);
       await authenticate(intruder, TEST_TOKEN, 'intruder');
+      for (const action of ['getTask', 'cancelTask']) {
+        const denied = await sendLlmSettings(intruder, `denied-${action}`, action, { taskId });
+        expect(denied.error).toMatchObject({ code: 'not_found' });
+        expect(denied.result).toBeNull();
+      }
       intruder.send({
         type: 'llm.taskContent.sync.request',
         requestId: 'intruder-read',
@@ -2690,7 +2710,390 @@ async function submitLogTestTask(
   return submitted.taskId;
 }
 
+async function readChat(
+  client: TestClient,
+  resource: 'chatSessions' | 'chatTranscript',
+  args: unknown,
+  options: Record<string, unknown> = {},
+) {
+  const requestId = `read-${resource}`;
+  client.send({ type: `llm.${resource}.sync.request`, requestId, args, ...options });
+  const frame = await client.next(
+    (message) =>
+      message.type === `llm.${resource}.sync.response` &&
+      payloadOf(message).requestId === requestId,
+  );
+  expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(1024 * 1024);
+  return payloadOf(frame);
+}
+
+function chatTurn(sessionId: string, turnId: string, create: boolean) {
+  return {
+    sessionId,
+    turnId,
+    create,
+    learnerMessageId: `q-${turnId}`,
+    assistantMessageId: `a-${turnId}`,
+    modelId: 'chat/log-model',
+  };
+}
+
+describe('runtime chat sessions', () => {
+  test('closes the migrated database on failed boot and stop, and refuses unreadable future schemas', async () => {
+    const dataDir = await makeDataDir();
+    const open = vi.spyOn(database, 'openDaemonDatabase');
+    try {
+      await expect(buildRuntime({ dataDir, token: '' })).rejects.toMatchObject({
+        code: 'invalid_token',
+      });
+      expect((await open.mock.results[0]!.value).isClosed).toBe(true);
+      const { runtime } = await buildRuntime({ dataDir });
+      const current = await open.mock.results[1]!.value;
+      expect(current.isClosed).toBe(false);
+      await Promise.all([runtime.stop(), runtime.stop()]);
+      expect(current.isClosed).toBe(true);
+    } finally {
+      open.mockRestore();
+    }
+    const future = await database.openDaemonDatabase({
+      path: join(dataDir, 'daemon.db'),
+      modules: [
+        {
+          ...chatSessionsModule,
+          migrations: [
+            ...chatSessionsModule.migrations,
+            {
+              breaking: true,
+              up: (sql) => sql.exec('CREATE TABLE chat_future (id INTEGER PRIMARY KEY)'),
+            },
+          ],
+        },
+      ],
+    });
+    future.close();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(buildRuntime({ dataDir })).rejects.toBeInstanceOf(
+        database.DatabaseSchemaTooNewError,
+      );
+    }
+  });
+
+  test('rejects malformed or non-local reads and commands before subscribing or mutating', async () => {
+    const { runtime, url } = await startRuntime({
+      connectionIdentity: (connection) => ({
+        callerId: connection.clientId,
+        admin: true,
+      }),
+    });
+    const client = await connectClient(url);
+    await authenticate(client, TEST_TOKEN, 'local');
+    const other = await connectClient(url);
+    await authenticate(other, TEST_TOKEN, 'non-local');
+    const session = { sessionId: 'missing' };
+    for (const [resource, args] of [
+      ['chatSessions', {}],
+      ['chatTranscript', session],
+    ] as const) {
+      const denied = await readChat(other, resource, args, { subscribe: {} });
+      expect(denied.error).toMatchObject({ code: 'unauthorized' });
+      const invalid = await readChat(
+        client,
+        resource,
+        { ...args, callerId: 'local' },
+        { subscribe: {} },
+      );
+      expect(invalid.error).toMatchObject({ code: 'invalid_request' });
+    }
+    expect(
+      (await readChat(client, 'chatTranscript', session, { subscribe: {} })).error,
+    ).toMatchObject({ code: 'not_found' });
+    expect(runtime.delivery.owners()).toHaveLength(0);
+    for (const [action, args] of [
+      ['updateChatSession', { ...session, modelId: 'bad' }],
+      ['forkChatSession', { ...session, messageId: '' }],
+      ['deleteChatSession', { ...session, callerId: 'local' }],
+      ['submitTask', { callerId: 'local', chat: {} }],
+    ] as const) {
+      expect((await sendLlmSettings(other, action, action, args)).error).toMatchObject({
+        code: 'unauthorized',
+      });
+      expect((await sendLlmSettings(client, action, action, args)).error).toMatchObject({
+        code: 'invalid_request',
+      });
+    }
+    for (const page of [{ direction: 'after', cursor: 1 }, { direction: 'before' }]) {
+      expect((await readChat(client, 'chatSessions', {}, { page })).error).toMatchObject({
+        code: 'invalid_request',
+      });
+    }
+  });
+
+  test('pages backwards without skipping byte-limited messages and restores tail on gap recovery', async () => {
+    const dataDir = await makeDataDir();
+    const db = await database.openDaemonDatabase({
+      path: join(dataDir, 'daemon.db'),
+      modules: [chatSessionsModule],
+    });
+    const sessionId = 'large';
+    try {
+      const store = new ChatSessionStore(db);
+      store.commit({
+        chat: chatTurn('older', 'first', true),
+        learnerText: 'old',
+        assistantText: 'answer',
+        stopped: false,
+      });
+      const escaped = '\u0001'.repeat(200000);
+      for (let i = 0; i < 2; i++) {
+        store.commit({
+          chat: chatTurn(sessionId, String(i), i === 0),
+          learnerText: escaped,
+          assistantText: escaped,
+          stopped: false,
+        });
+      }
+    } finally {
+      db.close();
+    }
+    const { url } = await startRuntime({ dataDir });
+    const client = await connectClient(url);
+    await authenticate(client);
+    const list = await readChat(
+      client,
+      'chatSessions',
+      {},
+      { page: { direction: 'tail', limit: 1 } },
+    );
+    expect(list.snapshot).toMatchObject({ sessions: [{ id: sessionId }], hasOlder: true });
+    const page = {
+      direction: 'before',
+      cursor: SyncResponseMetaSchema.parse(list.sync).startSyncId,
+    };
+    expect((await readChat(client, 'chatSessions', {}, { page })).snapshot).toMatchObject({
+      sessions: [{ id: 'older' }],
+      hasOlder: false,
+    });
+    const tail = await readChat(
+      client,
+      'chatTranscript',
+      { sessionId },
+      { page: { direction: 'tail', limit: 1000 } },
+    );
+    expect(tail.snapshot).toMatchObject({
+      messages: [
+        { seq: 3, truncated: true },
+        { seq: 4, truncated: true },
+      ],
+      hasOlder: true,
+      truncated: true,
+    });
+    expect(tail.sync).toMatchObject({ startSyncId: 3, hasOlder: true });
+    const previous = await readChat(
+      client,
+      'chatTranscript',
+      { sessionId },
+      { page: { direction: 'before', cursor: 3 } },
+    );
+    expect(previous.snapshot).toMatchObject({
+      messages: [{ seq: 1 }, { seq: 2 }],
+      hasOlder: false,
+    });
+    const { epoch, headSyncId } = SyncResponseMetaSchema.parse(tail.sync);
+    for (const sync of [
+      { epoch, afterSyncId: headSyncId },
+      { epoch: 'other', afterSyncId: 5 },
+    ]) {
+      const recovered = await readChat(
+        client,
+        'chatTranscript',
+        { sessionId },
+        { sync, page: { direction: 'after', cursor: sync.afterSyncId, limit: 1 } },
+      );
+      expect(recovered.sync).toMatchObject({ mode: 'snapshot', epoch, startSyncId: 4 });
+      expect(recovered.snapshot).toMatchObject({ messages: [{ seq: 4 }], hasOlder: true });
+    }
+  });
+
+  test('streams commits and explicit Stop, applies commands, releases deleted subscriptions and reopens the fork', async () => {
+    const { runtime, url, dataDir } = await startRuntime();
+    const provider = await startStreamingProviderServer();
+    const sessionId = 'persisted';
+    try {
+      const client = await connectClient(url);
+      await authenticate(client);
+      await configureLogTestProvider(client, 'chat', provider.baseUrl);
+      runtime.llm.grants.setCallerGrants('local', ['llm.generate']);
+      const submit = async (id: string, create: boolean) => {
+        const response = await sendLlmSettings(client, id, 'submitTask', {
+          idempotencyKey: id,
+          purpose: 'chat',
+          chat: chatTurn(sessionId, id, create),
+          route: { configId: 'chat', model: 'log-model' },
+          messages: [{ role: 'user', content: id }],
+          budget: { maxWallMs: 60000 },
+          deadlineAt: new Date(Date.now() + 60000).toISOString(),
+        });
+        expect(response.error).toBeNull();
+        return TaskSubmitResponseSchema.parse(response.result).taskId;
+      };
+      const list = await readChat(client, 'chatSessions', {}, { subscribe: {} });
+      expect(list.snapshot).toMatchObject({ sessions: [] });
+      const firstTask = await submit('first', true);
+      const first = await provider.nextRequest();
+      first.send({ content: 'reply' });
+      first.finish();
+      await waitFor(() => runtime.llm.taskStore.get(firstTask)?.status === 'succeeded');
+      const created = await client.next((message) => message.type === 'llm.chatSessions.update');
+      expect(payloadOf(created)).toMatchObject({
+        subscriptionId: list.subscriptionId,
+        event: { kind: 'upsert', session: { id: sessionId } },
+      });
+      const history = await readChat(client, 'chatTranscript', { sessionId }, { subscribe: {} });
+      expect(history.snapshot).toMatchObject({ messages: [{ text: 'first' }, { text: 'reply' }] });
+      const taskId = await submit('second', false);
+      const second = await provider.nextRequest();
+      second.send({ content: 'partial' });
+      await waitFor(() => runtime.llm.taskContent.snapshot(taskId)?.text === 'partial');
+      expect(
+        (await sendLlmSettings(client, 'busy', 'deleteChatSession', { sessionId })).error,
+      ).toMatchObject({ code: 'conflict' });
+      const stopped = await sendLlmSettings(client, 'stop', 'cancelTask', {
+        taskId,
+        chatStop: true,
+      });
+      expect(stopped.result).toMatchObject({ cancelled: true });
+      second.finish();
+      const { epoch, headSyncId } = SyncResponseMetaSchema.parse(history.sync);
+      const appended = await client.next((message) => message.type === 'llm.chatTranscript.update');
+      expect(payloadOf(appended)).toMatchObject({
+        subscriptionId: history.subscriptionId,
+        prevSyncId: headSyncId,
+        epoch,
+        event: {
+          kind: 'append',
+          messages: [{ text: 'second' }, { text: 'partial', status: 'stopped' }],
+        },
+      });
+      const recovered = await readChat(
+        client,
+        'chatTranscript',
+        { sessionId },
+        {
+          sync: { epoch, afterSyncId: headSyncId },
+          page: { direction: 'after', cursor: headSyncId, limit: 1 },
+        },
+      );
+      expect(recovered.sync).toMatchObject({ mode: 'snapshot', reason: 'cursor_expired' });
+      expect(recovered.snapshot).toMatchObject({ messages: [{ seq: 4, status: 'stopped' }] });
+      const update = await sendLlmSettings(client, 'update', 'updateChatSession', {
+        sessionId,
+        modelId: 'chat/log-model',
+        goal: 'learn',
+      });
+      expect(update.result).toMatchObject({ id: sessionId, goal: 'learn' });
+      const fork = await sendLlmSettings(client, 'fork', 'forkChatSession', {
+        sessionId,
+        messageId: 'a-first',
+      });
+      expect(fork.error).toBeNull();
+      const forkId = ChatSessionSummarySchema.parse(fork.result).id;
+      expect(
+        (await sendLlmSettings(client, 'delete', 'deleteChatSession', { sessionId })).result,
+      ).toEqual({ sessionId });
+      const removed = await client.next((message) => message.type === 'llm.chatTranscript.update');
+      expect(payloadOf(removed)).toMatchObject({
+        prevSyncId: payloadOf(appended).syncId,
+        event: { kind: 'remove', sessionId },
+      });
+      await client.next(
+        (message) =>
+          message.type === 'llm.chatSessions.update' &&
+          ChatSessionsEventSchema.parse(payloadOf(message).event).kind === 'remove',
+      );
+      expect(runtime.delivery.owners()).toHaveLength(1);
+      client.send({
+        type: 'runtime.unsubscribe',
+        requestId: 'unsub',
+        subscriptionId: list.subscriptionId,
+      });
+      await client.next((message) => message.type === 'runtime.unsubscribe.response');
+      expect(runtime.delivery.owners()).toHaveLength(0);
+      await readChat(client, 'chatTranscript', { sessionId: forkId }, { subscribe: {} });
+      expect(runtime.delivery.owners()).toHaveLength(1);
+      client.ws.close();
+      await client.waitClosed();
+      await waitFor(() => runtime.delivery.owners().length === 0);
+      await runtime.stop();
+      const restarted = await startRuntime({ dataDir });
+      const reader = await connectClient(restarted.url);
+      await authenticate(reader);
+      const saved = await readChat(
+        reader,
+        'chatTranscript',
+        { sessionId: forkId },
+        { subscribe: {} },
+      );
+      expect(saved.snapshot).toMatchObject({ messages: [{ text: 'first' }, { text: 'reply' }] });
+      expect((await readChat(reader, 'chatTranscript', { sessionId })).error).toMatchObject({
+        code: 'not_found',
+      });
+      await restarted.runtime.stop();
+      expect(restarted.runtime.delivery.owners()).toHaveLength(0);
+    } finally {
+      await runtime.stop();
+      await provider.close();
+    }
+  });
+});
+
 describe('runtime structured local logging', () => {
+  test('redacts runtime tokens from saved chat turns, task records and durable files', async () => {
+    const runtimeToken = 'runtime-chat-private-token-90210';
+    const provider = await startLogTestProviderServer(`Answer ${runtimeToken}`);
+    const { runtime, url, dataDir } = await startRuntime({ token: runtimeToken });
+    try {
+      const client = await connectClient(url);
+      await authenticate(client, runtimeToken);
+      await configureLogTestProvider(client, 'chat', provider.baseUrl);
+      runtime.llm.grants.setCallerGrants('local', ['llm.generate']);
+      const submitted = await sendLlmSettings(client, 'private', 'submitTask', {
+        idempotencyKey: 'private',
+        purpose: 'chat',
+        chat: chatTurn('private', 'private', true),
+        route: { configId: 'chat', model: 'log-model' },
+        messages: [{ role: 'user', content: `Ask ${runtimeToken}` }],
+        budget: { maxWallMs: 60_000 },
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(submitted.error).toBeNull();
+      const taskId = TaskSubmitResponseSchema.parse(submitted.result).taskId;
+      await waitFor(() => runtime.llm.taskStore.get(taskId)?.status === 'succeeded');
+      const transcript = await readChat(client, 'chatTranscript', { sessionId: 'private' });
+      expect(transcript.snapshot).toMatchObject({
+        messages: [{ text: 'Ask [redacted]' }, { text: 'Answer [redacted]' }],
+      });
+      const sessions = await readChat(client, 'chatSessions', {});
+      expect(JSON.stringify({ transcript, sessions })).not.toContain(runtimeToken);
+      expect(JSON.stringify(runtime.llm.taskStore.get(taskId))).not.toContain(runtimeToken);
+      expect(JSON.stringify(runtime.llm.taskStore.get(taskId)?.request.messages)).not.toContain(
+        runtimeToken,
+      );
+      client.ws.close();
+      await runtime.stop();
+      for (const entry of await readdir(dataDir, { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const filePath = join(entry.parentPath, entry.name);
+        if (filePath === join(dataDir, 'runtime', 'token')) continue;
+        expect((await readFile(filePath)).includes(Buffer.from(runtimeToken)), filePath).toBe(
+          false,
+        );
+      }
+    } finally {
+      await runtime.stop();
+      await provider.close();
+    }
+  });
+
   test('reports task outcomes and queue storage transitions without task content', async () => {
     const logs: StructuredLogEntry[] = [];
     const provider = await startLogTestProviderServer('runtime-result-secret');

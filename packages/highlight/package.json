@@ -1,0 +1,52 @@
+{
+  "name": "@ophinion/highlight",
+  "version": "0.0.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/getpaseo/paseo.git",
+    "directory": "packages/highlight"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "source": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./rules": {
+      "types": "./dist/rules.d.ts",
+      "source": "./src/rules.ts",
+      "default": "./dist/rules.js"
+    },
+    "./themes": {
+      "types": "./dist/themes.d.ts",
+      "source": "./src/themes.ts",
+      "default": "./dist/themes.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "generate": "node scripts/generate-pierre-assets.mjs",
+    "build": "npm run generate && tsc -p tsconfig.json --incremental false",
+    "test": "npm run generate && vitest run --root ../.. packages/highlight",
+    "typecheck": "npm run build",
+    "postinstall": "node scripts/generate-pierre-assets.mjs && tsc -p tsconfig.json --incremental false"
+  },
+  "dependencies": {
+    "@pierre/highlights": "0.7.0"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  },
+  "description": "Pierre-highlights syntax highlighting engine adapted from Paseo"
+}

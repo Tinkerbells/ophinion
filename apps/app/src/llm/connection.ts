@@ -6,9 +6,12 @@ import {
   createLlmSettingsClient,
   createProviderCatalogController,
   createProviderTypesCache,
+  openChatSessionsStream,
+  openChatTranscriptStream,
   openLlmSyncStores,
   openTaskContentStream,
   type AsyncKeyValueStorage,
+  type ChatHistoryStream,
   type LlmSettingsClient,
   type ManagedSyncPersistence,
   type ProviderCatalogController,
@@ -27,6 +30,8 @@ import {
 } from '@ophinion/client/sync';
 import { WebSocketSyncHost, type WebSocketSyncHostStatus } from '@ophinion/client/transport';
 import type {
+  ChatSessionsSnapshot,
+  ChatTranscriptSnapshot,
   LlmRecoveryStatus,
   ProviderConfigSnapshot,
   RoutingConfig,
@@ -59,6 +64,17 @@ export type LlmSettingsCommands = Pick<
   | 'cancelTask'
 >;
 
+/** Stable for one registry generation, unavailable while disconnected or hydrating a cache. */
+export interface ChatHistoryConnection {
+  readonly identity: string;
+  readonly settings: Pick<
+    LlmSettingsClient,
+    'updateChatSession' | 'forkChatSession' | 'deleteChatSession'
+  >;
+  openSessions(): ChatHistoryStream<ChatSessionsSnapshot>;
+  openTranscript(sessionId: string): ChatHistoryStream<ChatTranscriptSnapshot>;
+}
+
 export interface LlmSessionStores {
   readonly providers: SyncStore<CollectionState<ProviderConfigSnapshot, null>>;
   readonly routing: SyncStore<CollectionState<RoutingConfig, null>>;
@@ -78,6 +94,7 @@ export interface LlmConnectionHandle {
   readonly stores: LlmSessionStores | null;
   readonly controller: ProviderCatalogController | null;
   readonly settings: LlmSettingsCommands | null;
+  readonly chatHistory?: ChatHistoryConnection | null;
   readonly isConnected: boolean;
   /** Opens the ephemeral live content stream for one daemon task when connected. */
   openTaskContent?(taskId: string): TaskContentStream | null;
@@ -113,6 +130,7 @@ interface InternalSession {
   readonly registry: SyncedStoreRegistry;
   readonly stores: LlmSessionStores;
   readonly settings: LlmSettingsClient;
+  readonly chatHistory: ChatHistoryConnection;
   readonly controller: ProviderCatalogController;
   readonly providerTypesCache: ProviderTypesCache | null;
   readonly token: string;
@@ -245,6 +263,12 @@ export class LlmConnection implements LlmConnectionHandle {
 
   get settings(): LlmSettingsCommands | null {
     return this.session?.settings ?? null;
+  }
+
+  get chatHistory(): ChatHistoryConnection | null {
+    return this.isConnected && this.session && !this.session.offline
+      ? this.session.chatHistory
+      : null;
   }
 
   get isConnected(): boolean {
@@ -724,6 +748,12 @@ export class LlmConnection implements LlmConnectionHandle {
       registry,
       stores,
       settings,
+      chatHistory: {
+        identity: daemonId ?? `memory:${generation}`,
+        settings,
+        openSessions: () => openChatSessionsStream(registry),
+        openTranscript: (id) => openChatTranscriptStream(registry, id),
+      },
       controller,
       providerTypesCache,
       token,

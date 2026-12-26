@@ -15,15 +15,9 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
+import { InterfaceText as NativeText } from '../../../theme/fonts';
 import { useEffect, useRef, useState } from 'react';
-import {
-  Image,
-  Pressable,
-  Text as NativeText,
-  View,
-  type LayoutChangeEvent,
-  type ViewProps,
-} from 'react-native';
+import { Image, Pressable, View, type LayoutChangeEvent, type ViewProps } from 'react-native';
 import AlertCircle from 'lucide-react-native/icons/circle-alert';
 import ChevronUp from 'lucide-react-native/icons/chevron-up';
 import FileText from 'lucide-react-native/icons/file-text';

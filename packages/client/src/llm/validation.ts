@@ -3,6 +3,18 @@
 // non-secret fields only, and cached data is sanitized before it reaches disk.
 
 import {
+  ChatMessageSchema,
+  ChatSessionDeleteResultSchema,
+  ChatSessionDeleteSchema,
+  ChatSessionForkSchema,
+  ChatSessionSummarySchema,
+  ChatSessionUpdateSchema,
+  ChatSessionsEventSchema,
+  ChatSessionsSnapshotSchema,
+  ChatTranscriptEventSchema,
+  ChatTranscriptSnapshotSchema,
+  ChatTurnSchema,
+  TaskSubmitRequestSchema,
   HARNESS_PERMISSION_TIERS,
   LLM_CALLER_ID_MAX_LENGTH,
   LLM_CATALOG_MAX_MODELS,
@@ -45,6 +57,17 @@ import {
   TOOL_CATEGORIES,
   isLlmErrorCode,
   type CatalogModel,
+  type ChatMessage,
+  type ChatSessionDelete,
+  type ChatSessionFork,
+  type ChatSessionSummary,
+  type ChatSessionUpdate,
+  type ChatSessionsEvent,
+  type ChatSessionsSnapshot,
+  type ChatTranscriptEvent,
+  type ChatTranscriptSnapshot,
+  type ChatTurn,
+  type ChatSessionDeleteResult,
   type JsonObject,
   type JsonValue,
   type LlmErrorEnvelope,
@@ -778,11 +801,108 @@ function parseJsonValue(
   invalid(label, 'JSON value is malformed');
 }
 
+interface SchemaLike<T> {
+  safeParse(value: unknown):
+    | { readonly success: true; readonly data: T }
+    | {
+        readonly success: false;
+        readonly error: {
+          readonly issues: readonly { path: readonly PropertyKey[]; message: string }[];
+        };
+      };
+}
+
+function parseSharedSchema<T>(schema: SchemaLike<T>, value: unknown, label: string): T {
+  const parsed = schema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const path = issue && issue.path.length > 0 ? issue.path.map(String).join('.') : 'payload';
+  invalid(label, issue ? `${path}: ${issue.message}` : 'payload is malformed');
+}
+
+export function parseChatSessionSummary(
+  value: unknown,
+  label = 'chat session summary',
+): ChatSessionSummary {
+  return parseSharedSchema(ChatSessionSummarySchema, value, label);
+}
+
+export function parseChatMessage(value: unknown, label = 'chat message'): ChatMessage {
+  return parseSharedSchema(ChatMessageSchema, value, label);
+}
+
+export function parseChatSessionsSnapshot(
+  value: unknown,
+  label = 'chat sessions snapshot',
+): ChatSessionsSnapshot {
+  return parseSharedSchema(ChatSessionsSnapshotSchema, value, label);
+}
+
+export function parseChatTranscriptSnapshot(
+  value: unknown,
+  label = 'chat transcript snapshot',
+): ChatTranscriptSnapshot {
+  return parseSharedSchema(ChatTranscriptSnapshotSchema, value, label);
+}
+
+export function parseChatSessionsEvent(
+  value: unknown,
+  label = 'chat sessions event',
+): ChatSessionsEvent {
+  return parseSharedSchema(ChatSessionsEventSchema, value, label);
+}
+
+export function parseChatTranscriptEvent(
+  value: unknown,
+  label = 'chat transcript event',
+): ChatTranscriptEvent {
+  return parseSharedSchema(ChatTranscriptEventSchema, value, label);
+}
+
+export function parseChatTurn(value: unknown, label = 'chat turn'): ChatTurn {
+  return parseSharedSchema(ChatTurnSchema, value, label);
+}
+
+export function parseChatSessionUpdate(
+  value: unknown,
+  label = 'chat session update',
+): ChatSessionUpdate {
+  return parseSharedSchema(ChatSessionUpdateSchema, value, label);
+}
+
+export function parseChatSessionFork(value: unknown, label = 'chat session fork'): ChatSessionFork {
+  return parseSharedSchema(ChatSessionForkSchema, value, label);
+}
+
+export function parseChatSessionDelete(
+  value: unknown,
+  label = 'chat session delete',
+): ChatSessionDelete {
+  return parseSharedSchema(ChatSessionDeleteSchema, value, label);
+}
+
+export function parseChatSessionDeleteResult(
+  value: unknown,
+  label = 'chat session delete response',
+): ChatSessionDeleteResult {
+  return parseSharedSchema(ChatSessionDeleteResultSchema, value, label);
+}
+
 function parseTaskRoute(value: unknown, label: string): TaskRoute {
   if (!isRecord(value)) invalid(label, 'route is malformed');
   return {
     configId: requireNonBlankString(value.configId, LLM_ID_MAX_LENGTH, label, 'route configId'),
     model: requireNonBlankString(value.model, LLM_MODEL_ID_MAX_LENGTH, label, 'route model'),
+    ...(value.reasoningLevel !== undefined
+      ? {
+          reasoningLevel: requireNonBlankString(
+            value.reasoningLevel,
+            LLM_LABEL_MAX_LENGTH,
+            label,
+            'route reasoning level',
+          ),
+        }
+      : {}),
   };
 }
 
@@ -1127,6 +1247,7 @@ function parseTaskRequest(value: unknown, label: string): TaskRequest {
   const budget = parseOptionalField(value.budget, parseTaskBudget, label);
   const deadlineAt = optionalTaskTimestamp(value.deadlineAt, label, 'request deadlineAt');
   const route = parseOptionalField(value.route, parseTaskRoute, label);
+  const chat = parseOptionalField(value.chat, parseChatTurn, label);
   return {
     ...(purpose !== undefined ? { purpose } : {}),
     messages,
@@ -1138,6 +1259,7 @@ function parseTaskRequest(value: unknown, label: string): TaskRequest {
     ...(budget !== undefined ? { budget } : {}),
     ...(deadlineAt !== undefined ? { deadlineAt } : {}),
     ...(route !== undefined ? { route } : {}),
+    ...(chat !== undefined ? { chat } : {}),
   };
 }
 
@@ -1432,6 +1554,9 @@ export function parseTaskSubmitRequest(
   const purpose = requireNonBlankString(value.purpose, LLM_PURPOSE_MAX_LENGTH, label, 'purpose');
   const budget = parseTaskBudget(value.budget, label);
   const deadlineAt = parseTaskTimestamp(value.deadlineAt, label, 'deadlineAt');
+  if (base.chat !== undefined) {
+    return parseSharedSchema(TaskSubmitRequestSchema, value, label);
+  }
   return { ...base, idempotencyKey, purpose, budget, deadlineAt };
 }
 
@@ -1453,6 +1578,18 @@ export function parseTaskQueryResult(
 ): { task: TaskRecord } {
   if (!isRecord(value) || !('task' in value)) invalid(label, 'result is missing task');
   return { task: parseTaskRecord(value.task, label) };
+}
+
+export function parseTaskCancelRequest(
+  value: unknown,
+  label = 'task cancel request',
+): { taskId: string; chatStop?: boolean } {
+  if (!isRecord(value)) invalid(label, 'request must be an object');
+  const chatStop = optionalBoolean(value.chatStop, label, 'chatStop');
+  return {
+    taskId: requireNonBlankString(value.taskId, LLM_ID_MAX_LENGTH, label, 'taskId'),
+    ...(chatStop !== undefined ? { chatStop } : {}),
+  };
 }
 
 export function parseTaskCancelResult(

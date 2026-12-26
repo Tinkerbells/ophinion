@@ -6,9 +6,9 @@
   "description": "Cross-platform Expo + React Native client (web, iOS, Android, desktop wrapper)",
   "main": "expo-router/entry",
   "scripts": {
-    "web": "tsc -b ../../packages/client && expo start --web --localhost --max-workers 2",
-    "export:web": "tsc -b ../../packages/client && expo export --platform web --max-workers 2",
-    "export:native": "tsc -b ../../packages/client && expo export --platform ios --platform android --output-dir dist/native --max-workers 2",
+    "web": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client && expo start --web --localhost --max-workers 2",
+    "export:web": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client && expo export --platform web --max-workers 2",
+    "export:native": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client && expo export --platform ios --platform android --output-dir dist/native --max-workers 2",
     "stories": "storylite dev --port 6006",
     "typecheck": "tsc --noEmit"
   },
@@ -53,5 +53,31 @@
     "tailwindcss": "3.4.19",
     "vite": "8.0.16",
     "vite-plugin-rnw": "0.0.13"
+  },
+  "enriched-markdown": {
+    "enableMath": true,
+    "enableCodeHighlight": true,
+    "codeHighlightLanguages": [
+      "json",
+      "html",
+      "css",
+      "markdown",
+      "yaml",
+      "go",
+      "java",
+      "javascript",
+      "python",
+      "c",
+      "rust",
+      "bash",
+      "typescript",
+      "tsx",
+      "cpp",
+      "swift",
+      "php",
+      "ruby",
+      "c-sharp"
+    ],
+    "enableVideo": false
   }
 }

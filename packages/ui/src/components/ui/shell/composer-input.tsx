@@ -18,9 +18,10 @@ import {
 import Maximize2 from 'lucide-react-native/icons/maximize-2';
 import Minimize2 from 'lucide-react-native/icons/minimize-2';
 
+import { useFontStyle } from '../../../theme/fonts';
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
-import { metrics, typography, type Colors } from '../../../tokens';
+import { metrics, type Colors } from '../../../tokens';
 import { PressHighlight } from '../controls/button';
 import { Text } from '../layout';
 import { COMPOSER_FOCUS_HINT, useComposerFocusShortcut } from './composer-input-focus';
@@ -62,15 +63,14 @@ function buildComposerInputStyle(input: {
   readonly compact: boolean;
   readonly controlHeight: number;
   readonly colors: Colors;
+  readonly font: ReturnType<typeof useFontStyle>;
 }): TextStyle {
   const shared = {
     paddingHorizontal: 0,
     paddingVertical: 0,
     margin: 0,
     color: input.colors.foreground,
-    fontFamily: typography.fontFamily.sans,
-    fontSize: typography.fontSize.body,
-    lineHeight: typography.lineHeight.body,
+    ...input.font,
     textAlignVertical: 'top' as const,
   };
   if (input.expanded) return { ...shared, flex: 1, minHeight: 0 };
@@ -84,9 +84,9 @@ function buildComposerInputStyle(input: {
   };
 }
 
-function countRenderedLines(value: string, contentHeight: number): number {
+function countRenderedLines(value: string, contentHeight: number, lineHeight: number): number {
   if (value.trim().length === 0) return 0;
-  return Math.max(1, Math.ceil(contentHeight / typography.lineHeight.body));
+  return Math.max(1, Math.ceil(contentHeight / lineHeight));
 }
 
 const COMPACT_MAX_HEIGHT = 160;
@@ -134,12 +134,13 @@ export function ComposerInput({
 }: ComposerInputProps) {
   const colors = useTheme();
   const layout = useLayout();
+  const font = useFontStyle('prompt');
   const availableHeight =
     layout.height - layout.insets.top - layout.insets.bottom - layout.keyboardInset;
   const bounds = resolveComposerInputBounds({
     availableHeight,
     touch: layout.touch,
-    lineHeight: typography.lineHeight.body,
+    lineHeight: font.lineHeight,
   });
   const [contentHeight, setContentHeight] = useState(bounds.minHeight);
   const [focused, setFocused] = useState(false);
@@ -149,7 +150,7 @@ export function ComposerInput({
     Math.max(bounds.minHeight, Math.ceil(contentHeight)),
   );
   const overflowing = contentHeight > bounds.maxHeight;
-  const renderedLines = countRenderedLines(value, contentHeight);
+  const renderedLines = countRenderedLines(value, contentHeight, font.lineHeight);
   const columnWidth = useShellConversationWidth() ?? layout.width;
   const showFocusHint =
     COMPOSER_FOCUS_HINT !== null &&
@@ -187,7 +188,7 @@ export function ComposerInput({
   useLayoutEffect(() => {
     measureWebInput();
     // value and bounds are the inputs that change wrapped text height.
-  }, [value, bounds.maxHeight, bounds.minHeight]);
+  }, [value, bounds.maxHeight, bounds.minHeight, font.fontFamily, font.fontSize]);
 
   function handleContentSizeChange(
     event: NativeSyntheticEvent<TextInputContentSizeChangeEventData>,
@@ -217,6 +218,7 @@ export function ComposerInput({
     compact: layout.compact,
     controlHeight: layout.controlHeight,
     colors,
+    font,
   });
 
   const textInput = (

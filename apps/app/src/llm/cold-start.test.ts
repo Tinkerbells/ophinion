@@ -16,6 +16,7 @@ import type { SyncSubscription, SyncSubscriptionObserver } from '@ophinion/clien
 import type { WebSocketSyncHost, WebSocketSyncHostStatus } from '@ophinion/client/transport';
 import type { SharedConnectionStatus, SharedHostSource } from '../learning/connection-source';
 import { LlmConnection } from './connection';
+import { DaemonChatWorkspaceSource } from './chat-source';
 import { REMEMBERED_DAEMON_ID_KEY, rememberDaemonId } from './daemon-identity';
 import { LlmSettingsModel, createLlmConnectionModel } from './model';
 
@@ -64,6 +65,7 @@ interface PendingHostRequest {
 interface ObserveEntry {
   readonly request: (accept: (value: unknown) => void) => Promise<unknown>;
   observer: SyncSubscriptionObserver<{ subscriptionId?: string }> | null;
+  subscriptionId?: string;
   started: boolean;
   released: boolean;
 }
@@ -123,7 +125,9 @@ class FakeHost {
             if (entry.released) return;
             void entry
               .request((value) => {
-                if (!entry.released) entry.observer?.snapshot(value as { subscriptionId?: string });
+                const response = value as { subscriptionId?: string };
+                entry.subscriptionId = response.subscriptionId;
+                if (!entry.released) entry.observer?.snapshot(response);
               })
               .catch((error: unknown) => {
                 if (!entry.released) entry.observer?.error?.(error);
@@ -154,6 +158,26 @@ class FakeHost {
     this.disposed = true;
     this.status = 'closed';
     this.listeners.clear();
+  }
+
+  removeSession(subscriptionId: string, sessionId: string): void {
+    const entry = this.observes.find(
+      (row) => row.subscriptionId === subscriptionId && !row.released,
+    );
+    if (!entry?.observer) throw new Error('Missing active subscription');
+    entry.observer.update({
+      subscriptionId,
+      epoch: 'e1',
+      prevSyncId: 5,
+      syncId: 6,
+      event: { kind: 'remove', sessionId },
+    });
+  }
+
+  pending(type: string): PendingHostRequest {
+    const request = this.requests.find((row) => row.message.type === type && !row.settled);
+    if (!request) throw new Error(`Missing pending ${type} request`);
+    return request;
   }
 
   pendingProviderRequest(): PendingHostRequest | undefined {
@@ -306,6 +330,225 @@ function validConfig(): ProviderConfig {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+const date = new Date(NOW).toISOString();
+const session = {
+  id: 'one',
+  title: 'Algebra',
+  modelId: 'cfg/model',
+  goal: 'Review',
+  reasoningLevel: 'high',
+  contextUsedTokens: 0,
+  createdAt: date,
+  updatedAt: date,
+  lastActivityAt: date,
+  busy: false,
+};
+const sessionsRequest = 'llm.chatSessions.sync.request';
+const transcriptRequest = 'llm.chatTranscript.sync.request';
+
+function respond(host: FakeHost, type: string, snapshot: object, hasOlder = false) {
+  const request = host.pending(type);
+  request.resolve({
+    requestId: 'snapshot',
+    ...(request.message.subscribe ? { subscriptionId: type } : {}),
+    sync: { mode: 'snapshot', epoch: 'e1', headSyncId: 5, hasOlder, startSyncId: hasOlder ? 2 : 1 },
+    snapshot: { ...snapshot, hasOlder },
+    error: null,
+  });
+}
+
+function chatRuntime() {
+  const shared = new FakeSharedSource();
+  const model = new LlmSettingsModel(new LlmConnection({ sharedHost: shared }));
+  const source = new DaemonChatWorkspaceSource(model);
+  const connect = (daemonId: string) => {
+    const host = new FakeHost();
+    host.status = 'connected';
+    host.daemonId = daemonId;
+    shared.setHost(asHost(host));
+    return host;
+  };
+  return { model, source, connect };
+}
+
+describe('daemon-backed chat history', () => {
+  test('restores subscriptions after offline startup, reconnect and daemon replacement', async () => {
+    const { model, source, connect } = chatRuntime();
+    const list = vi.fn();
+    const transcript = vi.fn();
+    const unsubscribe = source.subscribeSessions(list);
+    const release = source.subscribeSession(session.id, transcript);
+    expect(list).toHaveBeenLastCalledWith(null, expect.any(Error));
+    model.start();
+    const host = connect(DAEMON_A);
+    await flush();
+    const binding = model.chatHistory;
+    expect(binding).not.toBeNull();
+    expect(source.historyIdentity).toBe(DAEMON_A);
+    respond(host, sessionsRequest, { sessions: [session] });
+    respond(host, transcriptRequest, { session, messages: [] });
+    await flush();
+    expect(list).toHaveBeenLastCalledWith({ sessions: [session], hasOlder: false }, undefined);
+    expect(transcript).toHaveBeenLastCalledWith(
+      expect.objectContaining({ summary: session, contextUsedTokens: 0 }),
+      undefined,
+    );
+    host.emitStatus('reconnecting');
+    await flush();
+    expect(model.chatHistory).toBeNull();
+    expect(source.historyIdentity).toBe(DAEMON_A);
+    host.emitStatus('connected');
+    await flush();
+    expect(model.chatHistory).toBe(binding);
+    const updated = { ...session, title: 'New title' };
+    respond(host, sessionsRequest, { sessions: [updated] });
+    const late = host.pending(transcriptRequest);
+    await flush();
+    expect(await source.listSessions()).toEqual([updated]);
+    const next = connect(DAEMON_B);
+    await flush();
+    expect(model.chatHistory).not.toBe(binding);
+    expect(source.historyIdentity).toBe(DAEMON_B);
+    respond(next, sessionsRequest, { sessions: [] });
+    const missing = next.pending(transcriptRequest);
+    missing.resolve({
+      requestId: 'absent',
+      error: { code: 'not_found', message: 'private path', retryable: false },
+    });
+    await flush();
+    expect(transcript).toHaveBeenLastCalledWith(
+      null,
+      expect.objectContaining({ code: 'not_found' }),
+    );
+    const calls = transcript.mock.calls.length;
+    late.resolve({
+      requestId: 'late',
+      subscriptionId: 'late',
+      sync: { mode: 'snapshot', epoch: 'e1', headSyncId: 1 },
+      snapshot: { session, messages: [], hasOlder: false },
+      error: null,
+    });
+    await flush();
+    expect(transcript).toHaveBeenCalledTimes(calls);
+    expect(await source.listSessions()).toEqual([]);
+    release();
+    unsubscribe();
+    source.dispose();
+    model.dispose();
+  });
+
+  test('shares initial reads with listeners and pages merged sessions and stopped messages', async () => {
+    const { model, source, connect } = chatRuntime();
+    model.start();
+    const host = connect(DAEMON_A);
+    await flush();
+    const transcript = vi.fn();
+    const release = source.subscribeSession(session.id, transcript);
+    const page = source.listSessionPage();
+    const first = source.loadSession(session.id);
+    await flush();
+    const stopped = {
+      id: 'a',
+      turnId: 'turn',
+      role: 'assistant',
+      text: 'Partial',
+      status: 'stopped',
+      seq: 2,
+      createdAt: date,
+    };
+    const learner = {
+      id: 'l',
+      turnId: 'turn',
+      role: 'learner',
+      text: 'Question',
+      seq: 1,
+      createdAt: date,
+    };
+    respond(host, sessionsRequest, { sessions: [session] }, true);
+    respond(host, transcriptRequest, { session, messages: [stopped] }, true);
+    await expect(page).resolves.toEqual({ sessions: [session], hasOlder: true });
+    await expect(first).resolves.toMatchObject({
+      messages: [stopped],
+      hasOlder: true,
+      contextUsedTokens: 0,
+    });
+    const older = { ...session, id: 'two', lastActivityAt: new Date(NOW - 1000).toISOString() };
+    const sessions = source.loadOlderSessions();
+    const messages = source.loadOlderMessages(session.id);
+    await flush();
+    expect(host.pending(transcriptRequest).message.page).toMatchObject({
+      direction: 'before',
+      cursor: 2,
+    });
+    respond(host, sessionsRequest, { sessions: [older] });
+    respond(host, transcriptRequest, { session, messages: [learner] });
+    await expect(sessions).resolves.toEqual({ sessions: [session, older], hasOlder: false });
+    await expect(messages).resolves.toMatchObject({
+      messages: [learner, stopped],
+      hasOlder: false,
+      summary: session,
+    });
+    expect(transcript).toHaveBeenLastCalledWith(
+      expect.objectContaining({ messages: [learner, stopped] }),
+      undefined,
+    );
+    host.removeSession(transcriptRequest, session.id);
+    await flush();
+    expect(transcript).toHaveBeenLastCalledWith(
+      null,
+      expect.objectContaining({ code: 'not_found' }),
+    );
+    await expect(source.loadSession(session.id)).rejects.toMatchObject({ code: 'not_found' });
+    release();
+    source.dispose();
+    model.dispose();
+  });
+
+  test('commands go through the connected settings client, with safe conflict and missing errors', async () => {
+    const { model, source, connect } = chatRuntime();
+    model.start();
+    const host = connect(DAEMON_A);
+    await flush();
+    const command = (action: string, args: object, result: object | null, code?: string) => {
+      const req = host.requests.find((row) => row.message.action === action && !row.settled);
+      if (!req) throw new Error(`Missing command: ${action}`);
+      expect(req.message).toMatchObject({ action, args });
+      req.resolve({
+        requestId: req.message.requestId,
+        action,
+        result,
+        error: code ? { code, message: 'private', retryable: false } : null,
+      });
+    };
+    const args = { sessionId: session.id, modelId: session.modelId, goal: null };
+    const updated = source.updateSession(args);
+    command('updateChatSession', args, session);
+    await expect(updated).resolves.toEqual(session);
+    const forkArgs = { sessionId: session.id, messageId: 'a' };
+    const branch = source.forkSession(forkArgs);
+    command('forkChatSession', forkArgs, { ...session, id: 'fork' });
+    await expect(branch).resolves.toMatchObject({ id: 'fork' });
+    const busy = source.deleteSession(session.id);
+    command('deleteChatSession', { sessionId: session.id }, null, 'conflict');
+    await expect(busy).rejects.toMatchObject({ kind: 'busy' });
+    const deleted = source.deleteSession(session.id);
+    command('deleteChatSession', { sessionId: session.id }, { sessionId: session.id });
+    await expect(deleted).resolves.toBeUndefined();
+    const missing = source.loadSession(session.id);
+    await flush();
+    host.pending(transcriptRequest).resolve({
+      requestId: 'gone',
+      error: { code: 'not_found', message: 'private', retryable: false },
+    });
+    await expect(missing).rejects.toMatchObject({
+      code: 'not_found',
+      message: 'This saved session was not found.',
+    });
+    source.dispose();
+    model.dispose();
+  });
 });
 
 describe('LLM cold-start catalog cache', () => {

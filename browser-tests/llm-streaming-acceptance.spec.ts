@@ -8,8 +8,7 @@ import {
   configureHttpProvider,
   connectLlm,
   expect,
-  expectNoLeaks,
-  expectNoLeaksInDaemonLog,
+  expectNoExternalOrSecretLeaks,
   FAKE_PROVIDER_SECRET,
   FakeProviderServer,
   grantLocalChat,
@@ -18,10 +17,15 @@ import {
   test,
   type DaemonHandle,
 } from './llm-fixtures';
-import { openDestination, sendMessage, transcriptMessage } from './llm-helpers';
-import { observeNetwork, parseFrame, type NetworkObservation } from './practice-fixtures';
-
-const BASE_ORIGIN = new URL('http://localhost:4189').origin;
+import {
+  openDestination,
+  reconnectChat,
+  sendMessage,
+  sessionRow,
+  transcriptMessage,
+  waitForSessionRoute,
+} from './llm-helpers';
+import { observeNetwork, parseFrame } from './practice-fixtures';
 const PROVIDER_REASON =
   'The provider could not complete the reply. Check it in Models and try again.';
 
@@ -55,18 +59,6 @@ async function setupChat(
   await connectLlm(page, daemon.endpoint, daemon.token);
   await openDestination(page, 'Session workspace');
   await expect(page.getByRole('button', { name: 'Model: Alpha Model', exact: true })).toBeVisible();
-}
-
-async function expectNoExternalOrSecretLeaks(
-  page: Page,
-  observation: NetworkObservation,
-  daemon: DaemonHandle,
-  values: readonly string[] = [FAKE_PROVIDER_SECRET],
-): Promise<void> {
-  await observation.expectNoExternal([BASE_ORIGIN], daemon.endpoint);
-  await observation.expectNoCredentialLeak(daemon.token);
-  await expectNoLeaks(page, observation, values);
-  await expectNoLeaksInDaemonLog(daemon.dataDir, [daemon.token, ...values]);
 }
 
 interface TaskContentWire {
@@ -227,7 +219,7 @@ test('streams incremental text and collapsible reasoning excluded from copy and 
 
   await setupChat(page, daemon, provider, { reasoning: true });
   await sendMessage(page, firstPrompt);
-  await expect(page).toHaveURL(/\/sessions\/local-session-\d+$/);
+  const sessionId = await waitForSessionRoute(page);
   await provider.waitForChatRequests(1);
   const requestIndex = provider.chatRequests[0]?.index ?? 0;
   expect(requestIndex).toBe(1);
@@ -300,6 +292,13 @@ test('streams incremental text and collapsible reasoning excluded from copy and 
   await reasoning.click();
   await expect(reasoning).toHaveAttribute('aria-expanded', 'false');
 
+  await page.reload();
+  await reconnectChat(page, daemon);
+  await expect(sessionRow(page, sessionId)).toContainText(firstPrompt);
+  await expect(transcriptMessage(page, 'Assistant', finalAnswer)).toHaveCount(1);
+  await expect(reasoningBlocks(page)).toHaveCount(0);
+  await expect(page.locator('body')).not.toContainText(reasoningOne);
+  await expect(page.locator('body')).not.toContainText(reasoningTwo);
   await sendMessage(page, 'Follow-up after reasoning');
   await expect(
     transcriptMessage(page, 'Assistant', 'Reply to: Follow-up after reasoning'),
@@ -435,6 +434,14 @@ test('keeps stopped partials out of later history and clears unconfirmed partial
   await expect(transcriptMessage(page, 'You', stopPrompt)).toHaveCount(1);
   await provider.waitForAbortedChat(1);
 
+  await page.reload();
+  await reconnectChat(page, daemon);
+  await expect(transcriptMessage(page, 'You', stopPrompt)).toHaveCount(1);
+  await expect(
+    transcriptMessage(page, 'Assistant', 'Stopped partial').getByText('Stopped', { exact: true }),
+  ).toBeVisible();
+  await expect(lastAnswer(page)).toHaveText('Stopped partial ');
+
   // Next turn keeps the learner message once and excludes the stopped assistant partial.
   await sendMessage(page, 'After stop');
   await expect(transcriptMessage(page, 'Assistant', 'Reply to: After stop')).toBeVisible();
@@ -465,6 +472,13 @@ test('keeps stopped partials out of later history and clears unconfirmed partial
   await expect(page.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Send edited draft', exact: true })).toBeVisible();
 
+  await page.reload();
+  await reconnectChat(page, daemon);
+  await expect(transcriptMessage(page, 'Assistant', 'Reply to: After stop')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(4);
+  await expect(transcriptMessage(page, 'You', failurePrompt)).toHaveCount(0);
+  await expect(page.locator('body')).not.toContainText('Failure partial');
+  await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('');
   await expectNoExternalOrSecretLeaks(page, observation, daemon);
 });
 
@@ -564,4 +578,173 @@ test('redacts a configured secret split across live chunks everywhere', async ({
     firstHalf,
     secondHalf,
   ]);
+});
+
+test('streams stable Markdown formatting with source copy and history parity', async ({
+  page,
+  context,
+  daemon,
+  provider,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  const observation = observeNetwork(page);
+
+  const prompt = 'Markdown: stream formatted reply';
+  const chunks = [
+    '# Quadratic forms\n\n',
+    'Use **completing the square** and `vertex`:\n\n',
+    '1. Rewrite\n   - Group terms\n\n',
+    '```ts\nconst vertex = -b / (2 * a);\n',
+    '```\n\n',
+    'See [docs](https://exa',
+    'mple.com/vertex).',
+  ];
+  const markdown = chunks.join('');
+  const code = 'const vertex = -b / (2 * a);';
+  provider.streamPlan = (request) => {
+    if (lastUserMessage(request.messages) !== prompt) return null;
+    return { hold: true, ending: 'done', chunks: chunks.map((content) => ({ content })) };
+  };
+
+  await setupChat(page, daemon, provider);
+  await sendMessage(page, prompt);
+  const sessionId = await waitForSessionRoute(page);
+  await provider.waitForChatRequests(1);
+  const requestIndex = provider.chatRequests[0]?.index ?? 0;
+  expect(requestIndex).toBe(1);
+
+  provider.releaseStreamStep(requestIndex, 0);
+  await expect(
+    lastAnswer(page).getByRole('heading', { level: 1, name: 'Quadratic forms' }),
+  ).toBeVisible();
+
+  provider.releaseStreamStep(requestIndex, 1);
+  await expect(lastAnswer(page).locator('strong')).toHaveText('completing the square');
+  await expect(
+    lastAnswer(page).locator('code').filter({ hasText: 'vertex' }).first(),
+  ).toBeVisible();
+  expect(await lastAnswer(page).innerText()).not.toContain('**');
+
+  provider.releaseStreamStep(requestIndex, 2);
+  await expect(lastAnswer(page).locator('ol > li').first()).toContainText('Rewrite');
+  await expect(lastAnswer(page).locator('ol li ul li').first()).toContainText('Group terms');
+
+  provider.releaseStreamStep(requestIndex, 3);
+  await expect(lastAnswer(page).getByRole('button', { name: 'Copy code' })).toBeVisible();
+  await expect(lastAnswer(page)).toContainText(code);
+  expect(await lastAnswer(page).innerText()).not.toContain('```');
+
+  provider.releaseStreamStep(requestIndex, 4);
+  await lastAnswer(page).getByRole('button', { name: 'Copy code' }).click();
+  await expect(page.getByRole('button', { name: 'Copied' }).first()).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(code);
+
+  provider.releaseStreamStep(requestIndex, 5);
+  await expect(lastAnswer(page).locator('a[href^="https://example.com"]')).toHaveCount(0);
+  await expect(lastAnswer(page)).toContainText('docs');
+
+  provider.releaseStreamStep(requestIndex, 6);
+  const link = lastAnswer(page).getByRole('link', { name: 'docs', exact: true });
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute('href', 'https://example.com/vertex');
+
+  provider.releaseStreamStep(requestIndex, 7);
+  await expect(page.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
+  await expect(
+    lastAnswer(page).getByRole('heading', { level: 1, name: 'Quadratic forms' }),
+  ).toBeVisible();
+  await expect(lastAnswer(page).locator('strong')).toHaveText('completing the square');
+  await expect(lastAnswer(page).locator('ol > li').first()).toContainText('Rewrite');
+  await expect(lastAnswer(page).locator('a[href="https://example.com/vertex"]')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Copy turn', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(markdown);
+
+  await sendMessage(page, 'Follow-up after Markdown');
+  await expect(
+    transcriptMessage(page, 'Assistant', 'Reply to: Follow-up after Markdown'),
+  ).toBeVisible();
+  await provider.waitForChatRequests(2);
+  expect(provider.chatRequests[1]?.messages).toEqual([
+    { role: 'user', content: prompt },
+    { role: 'assistant', content: markdown },
+    { role: 'user', content: 'Follow-up after Markdown' },
+  ]);
+
+  await page.reload();
+  await reconnectChat(page, daemon);
+  await expect(sessionRow(page, sessionId)).toContainText(prompt);
+  const historyAnswer = page
+    .locator('[data-testid^="message-answer-"]')
+    .filter({ has: page.getByRole('heading', { level: 1, name: 'Quadratic forms' }) });
+  await expect(
+    historyAnswer.getByRole('heading', { level: 1, name: 'Quadratic forms' }),
+  ).toBeVisible();
+  await expect(historyAnswer.locator('strong')).toHaveText('completing the square');
+  await expect(historyAnswer.locator('ol li ul li').first()).toContainText('Group terms');
+  await expect(historyAnswer.locator('a[href="https://example.com/vertex"]')).toBeVisible();
+  await expect(historyAnswer.getByRole('button', { name: 'Copy code' })).toBeVisible();
+
+  await expectNoExternalOrSecretLeaks(page, observation, daemon);
+});
+
+test('keeps a stopped Markdown partial formatted and copyable as source', async ({
+  page,
+  context,
+  daemon,
+  provider,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  const observation = observeNetwork(page);
+
+  const prompt = 'Markdown: stop partial';
+  const chunks = ['# Partial heading\n\n', 'Keep **formatted** ', 'tail'];
+  provider.streamPlan = (request) => {
+    if (lastUserMessage(request.messages) !== prompt) return null;
+    return { hold: true, ending: 'hold', chunks: chunks.map((content) => ({ content })) };
+  };
+
+  await setupChat(page, daemon, provider);
+  await sendMessage(page, prompt);
+  await provider.waitForChatRequests(1);
+  const requestIndex = provider.chatRequests[0]?.index ?? 0;
+
+  provider.releaseStreamStep(requestIndex, 0);
+  await expect(
+    lastAnswer(page).getByRole('heading', { level: 1, name: 'Partial heading' }),
+  ).toBeVisible();
+  provider.releaseStreamStep(requestIndex, 1);
+  await expect(lastAnswer(page).locator('strong')).toHaveText('formatted');
+
+  await page.getByRole('button', { name: 'Stop', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
+  await expect(page.getByText('Stopped', { exact: true })).toBeVisible();
+  await expect(
+    lastAnswer(page).getByRole('heading', { level: 1, name: 'Partial heading' }),
+  ).toBeVisible();
+  await expect(lastAnswer(page).locator('strong')).toHaveText('formatted');
+  await expect(page.locator('body')).not.toContainText('tail');
+  await provider.waitForAbortedChat(1);
+
+  await page.getByRole('button', { name: 'Copy turn', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toContain('# Partial heading');
+  expect(copied).toContain('**formatted**');
+  expect(copied).not.toContain('tail');
+
+  await page.reload();
+  await reconnectChat(page, daemon);
+  await expect(
+    lastAnswer(page).getByRole('heading', { level: 1, name: 'Partial heading' }),
+  ).toBeVisible();
+  await expect(lastAnswer(page).locator('strong')).toHaveText('formatted');
+  await expect(page.getByText('Stopped', { exact: true })).toBeVisible();
+
+  await expectNoExternalOrSecretLeaks(page, observation, daemon);
 });

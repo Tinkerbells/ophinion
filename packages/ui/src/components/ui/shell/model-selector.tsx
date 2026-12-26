@@ -18,25 +18,21 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
+import { InterfaceText as NativeText } from '../../../theme/fonts';
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import {
-  Pressable,
-  Text as NativeText,
-  View,
-  type LayoutChangeEvent,
-  type PressableProps,
-} from 'react-native';
+import { Pressable, View, type LayoutChangeEvent, type PressableProps } from 'react-native';
 import Bot from 'lucide-react-native/icons/bot';
 import Brain from 'lucide-react-native/icons/brain';
 import Check from 'lucide-react-native/icons/check';
 import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import Pi from 'lucide-react-native/icons/pi';
+import Settings from 'lucide-react-native/icons/settings';
 import Sparkles from 'lucide-react-native/icons/sparkles';
 
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
 import { metrics, typography } from '../../../tokens';
-import { Button, PressHighlight } from '../controls/button';
+import { Button, IconButton, PressHighlight } from '../controls/button';
 import { SegmentedControl } from '../controls/selection';
 import { LoadingState, StatusBadge } from '../feedback';
 import { Text } from '../layout';
@@ -108,7 +104,6 @@ const NUMERIC_BUDGET_PATTERN = /^(\d+(?:\.\d+)?)([km])?$/;
 const PROVIDER_GLYPH_SIZE = 16;
 const CONTEXT_GAP = 8;
 const MODEL_TRIGGER_MIN_LABEL_WIDTH = 92;
-const PROVIDER_LABEL_MIN_WIDTH = 340;
 const REASONING_LABEL_MIN_WIDTH = 340;
 
 const MODEL_REASON_FALLBACK = 'This model is currently unavailable.';
@@ -219,21 +214,16 @@ function resolveSelection(models: readonly ModelOption[], selection: ModelSelect
     selection.modelId === undefined
       ? undefined
       : models.find((model) => model.id === selection.modelId);
-  const selectedMissing = selection.modelId !== undefined && selectedModel === undefined;
   const levels = selectedModel?.reasoningLevels ?? EMPTY_LEVELS;
   const selectedLevel = selection.reasoningLevel;
   const effectiveLevel =
     selectedLevel !== undefined && levels.includes(selectedLevel) ? selectedLevel : levels[0];
   const showReasoning = selectedModel?.status === 'ready' && levels.length > 0;
-  let modelLabel = 'Select a model';
-  if (selectedModel) modelLabel = selectedModel.label;
-  else if (selectedMissing) modelLabel = 'Unavailable model';
-  let unavailableReason: string | undefined;
-  if (selectedModel?.status === 'unavailable') {
-    unavailableReason = safeReason(selectedModel.unavailableReason);
-  } else if (selectedMissing) {
-    unavailableReason = 'The selected model is no longer available in this catalog.';
-  }
+  const modelLabel = selectedModel?.label ?? 'Select a model';
+  const unavailableReason =
+    selectedModel?.status === 'unavailable'
+      ? safeReason(selectedModel.unavailableReason)
+      : undefined;
   return {
     effectiveLevel,
     levels,
@@ -700,21 +690,11 @@ function resolveToolbarPresentation(input: {
   readonly controlHeight: number;
   readonly contextSize: number;
   readonly availableWidth: number | null;
-  readonly modelLabel: string;
-  readonly selectedModel: ModelOption | undefined;
   readonly showReasoning: boolean;
   readonly effectiveLevel: string | undefined;
   readonly reasoningChoices: readonly ReasoningChoice[];
 }) {
-  const {
-    compact,
-    controlHeight,
-    contextSize,
-    availableWidth,
-    modelLabel,
-    selectedModel,
-    showReasoning,
-  } = input;
+  const { compact, controlHeight, contextSize, availableWidth, showReasoning } = input;
   const showReasoningTrigger = !compact && showReasoning;
   const reasoningReservedWidth = showReasoningTrigger ? controlHeight + CONTEXT_GAP : 0;
   const modelBudget =
@@ -722,26 +702,16 @@ function resolveToolbarPresentation(input: {
       ? Number.POSITIVE_INFINITY
       : availableWidth - contextSize - CONTEXT_GAP - reasoningReservedWidth;
   const showModelLabel = modelBudget >= MODEL_TRIGGER_MIN_LABEL_WIDTH;
-  const providerLabel = selectedModel?.providerLabel?.trim();
-  const providerIsReady = selectedModel?.status === 'ready';
-  const wideEnoughForProvider =
-    availableWidth === null || availableWidth >= PROVIDER_LABEL_MIN_WIDTH;
-  const showProviderLabel = !compact && showModelLabel && providerIsReady && wideEnoughForProvider;
   const showReasoningLabel =
     showReasoningTrigger &&
     (availableWidth === null || availableWidth >= REASONING_LABEL_MIN_WIDTH);
-  const hasProviderLabel =
-    providerLabel !== undefined && providerLabel.length > 0 && showProviderLabel;
-  const modelValue = hasProviderLabel ? `${modelLabel} (${providerLabel})` : modelLabel;
   const reasoningLabel =
     input.effectiveLevel === undefined ? 'Default' : formatReasoningLabel(input.effectiveLevel);
   const reasoningValue = input.effectiveLevel ?? input.reasoningChoices[0]?.value ?? '';
   return {
-    modelValue,
     reasoningLabel,
     reasoningValue,
     showModelLabel,
-    showProviderLabel,
     showReasoningLabel,
     showReasoningTrigger,
   };
@@ -774,7 +744,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
             id: selection.modelId,
             label: selection.modelId,
             status: 'unavailable',
-            unavailableReason: 'The selected model is no longer available in this catalog.',
+            unavailableReason: 'missing',
           },
         ]
       : [];
@@ -855,7 +825,6 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
   }));
   const providerLabel = resolved.selectedModel?.providerLabel?.trim();
   const {
-    modelValue,
     reasoningLabel,
     reasoningValue,
     showModelLabel,
@@ -866,8 +835,6 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
     controlHeight,
     contextSize: smallHeight,
     availableWidth,
-    modelLabel: resolved.modelLabel,
-    selectedModel: resolved.selectedModel,
     showReasoning: resolved.showReasoning,
     effectiveLevel: resolved.effectiveLevel,
     reasoningChoices,
@@ -892,7 +859,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
             trigger={
               <SelectorTrigger
                 icon={<ProviderGlyph label={providerLabel} color={colors.foregroundMuted} />}
-                value={modelValue}
+                value={resolved.modelLabel}
                 accessibilityLabel={`Model: ${resolved.modelLabel}${resolved.modelState}`}
                 open={openMenu === 'model'}
                 disabled={disabled}
@@ -908,7 +875,20 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
             onSelect={selectModel}
             searchable
             searchLabel="Search models"
-            searchPlaceholder="Search by model or provider"
+            searchAction={
+              configure && (
+                <IconButton
+                  label="Model settings"
+                  size="sm"
+                  icon={<Settings size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
+                  onPress={() => {
+                    closeMenu('model');
+                    configure();
+                  }}
+                />
+              )
+            }
+            searchPlaceholder="Model or provider"
             emptyMessage="No matching models"
           />
           {showReasoningTrigger ? (
@@ -944,9 +924,11 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
         <View className="min-w-0 flex-row flex-wrap items-center gap-2">
           <StatusBadge label="Unavailable" tone="danger" />
           {resolved.selectedModel?.stale ? <StatusBadge label="Stale" tone="warning" /> : null}
-          <Text variant="caption" muted>
-            {resolved.unavailableReason}
-          </Text>
+          <View className="min-w-0 max-w-full shrink">
+            <Text variant="caption" muted>
+              {resolved.unavailableReason}
+            </Text>
+          </View>
           {configure ? (
             <Button variant="outline" size="sm" onPress={configure} disabled={inactive}>
               Configure

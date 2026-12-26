@@ -19,11 +19,19 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { InterfaceText as NativeText } from '../../../theme/fonts';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   ActivityIndicator,
   ScrollView,
-  Text as NativeText,
   useWindowDimensions,
   View,
   type LayoutChangeEvent,
@@ -36,9 +44,11 @@ import { useLayout } from '../../../environment';
 import { useReducedMotion } from '../../../motion';
 import { useTheme } from '../../../theme';
 import { metrics, shellMetrics, spacing, typography } from '../../../tokens';
-import { IconButton } from '../controls/button';
-import { EmptyState, StatusBadge } from '../feedback';
-import { Inline, Text } from '../layout';
+import { Button, IconButton } from '../controls/button';
+import { Alert, EmptyState, StatusBadge } from '../feedback';
+import { Inline, Stack, Text } from '../layout';
+import { MarkdownRenderer } from '../markdown';
+import { AssistantSelectionCopySurface } from '../markdown/selection-copy/surface';
 import { Composer } from './composer';
 import type { ComposerAttachment } from './composer-attachments';
 import type { ComposerRetryTarget } from './composer';
@@ -201,18 +211,25 @@ function transcriptAccessibilityLabel(message: ShellMessage): string {
 interface MessageBodyProps {
   readonly message: ShellMessage;
   readonly text: string;
+  readonly streaming: boolean;
   readonly reasoningExpanded: boolean;
   readonly onToggleReasoning?: (messageId: string, expanded: boolean) => void;
 }
 
-function MessageBody({ message, text, reasoningExpanded, onToggleReasoning }: MessageBodyProps) {
+function MessageBody({
+  message,
+  text,
+  streaming,
+  reasoningExpanded,
+  onToggleReasoning,
+}: MessageBodyProps) {
   const attachments = message.attachments ?? [];
   if (message.role === 'learner') {
     return (
       <View className="max-w-full break-words rounded-xl bg-messageUser p-4">
         <View className="gap-2">
           <MessageAttachments attachments={attachments} />
-          <Text variant="body">{text}</Text>
+          <MarkdownRenderer text={text} streaming={streaming} />
         </View>
       </View>
     );
@@ -235,9 +252,7 @@ function MessageBody({ message, text, reasoningExpanded, onToggleReasoning }: Me
       ) : null}
       {text.length > 0 ? (
         <View className="max-w-full" testID={`message-answer-${message.id}`}>
-          <Text variant="body" measure>
-            {text}
-          </Text>
+          <MarkdownRenderer text={text} streaming={streaming} />
         </View>
       ) : null}
     </View>
@@ -278,6 +293,7 @@ const TranscriptMessage = memo(function TranscriptMessage({
   return (
     <View
       role="article"
+      nativeID={`transcript-row-${message.id}`}
       accessibilityLabel={transcriptAccessibilityLabel(message)}
       className={learner ? 'max-w-full items-end gap-1' : 'max-w-full items-start gap-1'}
       onLayout={onRowLayout ? (event) => onRowLayout(message.id, event) : undefined}
@@ -285,6 +301,7 @@ const TranscriptMessage = memo(function TranscriptMessage({
       <MessageBody
         message={message}
         text={revealedText}
+        streaming={streaming}
         reasoningExpanded={reasoningExpanded}
         onToggleReasoning={onToggleReasoning}
       />
@@ -296,6 +313,36 @@ const TranscriptMessage = memo(function TranscriptMessage({
     </View>
   );
 });
+
+function MessageHistoryHeader({
+  atStart,
+  loading,
+  error,
+  onLoad,
+}: {
+  readonly atStart: boolean;
+  readonly loading: boolean;
+  readonly error: string | null | undefined;
+  readonly onLoad: () => void;
+}) {
+  if (atStart) {
+    return (
+      <Text variant="caption" muted>
+        Start of conversation
+      </Text>
+    );
+  }
+  return (
+    <Stack gap={2}>
+      <View className="items-center">
+        <Button variant="outline" size="sm" busy={loading} onPress={onLoad}>
+          Load older messages
+        </Button>
+      </View>
+      {error ? <Alert title="Older messages unavailable" message={error} /> : null}
+    </Stack>
+  );
+}
 
 function WorkingIndicator() {
   const colors = useTheme();
@@ -326,6 +373,10 @@ function WorkingIndicator() {
 export interface SessionWorkspaceProps {
   title: string;
   messages: readonly ShellMessage[];
+  hasOlderMessages?: boolean | undefined;
+  loadingOlderMessages?: boolean | undefined;
+  olderMessagesError?: string | null | undefined;
+  onLoadOlderMessages?: (() => void) | undefined;
   /** Learner turn shown while its reply is still being generated. */
   pendingMessage?: ShellMessage | null;
   /** In-progress assistant turn rendered after the pending learner turn. */
@@ -360,6 +411,10 @@ export interface SessionWorkspaceProps {
 export function SessionWorkspace({
   title,
   messages,
+  hasOlderMessages,
+  loadingOlderMessages = false,
+  olderMessagesError,
+  onLoadOlderMessages,
   pendingMessage = null,
   streamingMessage = null,
   isReasoningExpanded,
@@ -394,6 +449,7 @@ export function SessionWorkspace({
       ? { width: columnWidth, maxWidth: '100%' as const }
       : { width: '100%' as const, maxWidth: CONVERSATION_MAX_WIDTH };
   const transcriptRef = useRef<ScrollView>(null);
+  const columnRef = useRef<View>(null);
   const [anchor] = useState<ReadingAnchor>(createReadingAnchor);
   const [localReasoningExpansion, setLocalReasoningExpansion] = useState<
     ReadonlyMap<string, boolean>
@@ -504,6 +560,38 @@ export function SessionWorkspace({
     scrollTopRef.current = corrected;
   }, [anchor, applyDisclosureHold, applyScroll, applyScrollToEnd]);
   reconcileRef.current = reconcile;
+
+  function loadOlder() {
+    // Even a short tail that currently fits the viewport should stay put on prepend.
+    anchor.scroll(rowsCacheRef.current, scrollTopRef.current);
+    followingRef.current = false;
+    onLoadOlderMessages?.();
+  }
+
+  const firstId = messages[0]?.id;
+  // The final page can arrive before loading clears and the button becomes a caption.
+  const atStart = !hasOlderMessages && !loadingOlderMessages && !olderMessagesError;
+  useLayoutEffect(() => {
+    if (anchor.rowId === null || followingRef.current) return;
+    // RN Web observes resizes, not position-only changes. Read the same unscaled
+    // offsets as onLayout before paint; native rows already report when moved.
+    const column = columnRef.current;
+    if (typeof HTMLElement === 'undefined' || !(column instanceof HTMLElement)) return;
+    for (const row of column.querySelectorAll<HTMLElement>('[id^="transcript-row-"]')) {
+      rowsRef.current.set(row.id.slice('transcript-row-'.length), {
+        y: row.offsetTop,
+        height: row.offsetHeight,
+      });
+    }
+    refreshRows();
+    if (olderMessagesError) {
+      // Keep the retry control in view while the alert appears below it.
+      anchor.scroll(rowsCacheRef.current, scrollTopRef.current);
+      return;
+    }
+    const corrected = anchor.reconcile(rowsCacheRef.current, scrollTopRef.current);
+    if (Math.abs(corrected - scrollTopRef.current) > 0.5) applyScroll(corrected);
+  }, [anchor, firstId, atStart, olderMessagesError, applyScroll, refreshRows]);
 
   const handleRowLayout = useCallback(
     (id: string, event: LayoutChangeEvent) => {
@@ -659,6 +747,7 @@ export function SessionWorkspace({
         onContentSizeChange={handleContentSizeChange}
       >
         <View
+          ref={columnRef}
           className={['min-w-0 gap-4', empty ? 'flex-1 justify-center' : ''].join(' ').trim()}
           style={columnStyle}
           onLayout={handleColumnLayout}
@@ -666,7 +755,15 @@ export function SessionWorkspace({
           {empty ? (
             <EmptyState title={emptyTitle} message={emptyMessage} />
           ) : (
-            <>
+            <AssistantSelectionCopySurface style={{ gap: spacing[4] }}>
+              {onLoadOlderMessages && messages.length > 0 ? (
+                <MessageHistoryHeader
+                  atStart={atStart}
+                  loading={loadingOlderMessages}
+                  error={olderMessagesError}
+                  onLoad={loadOlder}
+                />
+              ) : null}
               {messages.map((message) => (
                 <TranscriptMessage
                   key={message.id}
@@ -696,7 +793,7 @@ export function SessionWorkspace({
                 />
               )}
               {busy && streamingMessage === null ? <WorkingIndicator /> : null}
-            </>
+            </AssistantSelectionCopySurface>
           )}
         </View>
       </ScrollView>

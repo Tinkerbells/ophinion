@@ -97,6 +97,8 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
   const fields = activeMetadata?.configFields ?? [];
   const visibleFields = visibleProviderFields(fields, draft.settings);
   const secretPresence = existing?.secretPresence ?? {};
+  const disabled = saving || llm.providerSaving || !llm.connected;
+  const firstField = visibleFields.find((field) => field.kind !== 'toggle');
 
   function updateSetting(key: string, value: string | boolean): void {
     setDraft((current) => ({
@@ -164,7 +166,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- validates then stores config and secrets
   async function save(): Promise<void> {
-    if (saving || llm.providerSaving) return;
+    if (disabled) return;
     setFormMessage(null);
     setSecretError(null);
     const built = buildProviderFormConfig({
@@ -243,8 +245,13 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- metadata field kinds render differently
-  function renderField(field: ProviderConfigField): ReactNode {
+  function renderField(field: ProviderConfigField, index: number): ReactNode {
     const path = `settings.${field.key}`;
+    let nextIndex = index + 1;
+    while (visibleFields[nextIndex]?.kind === 'toggle') nextIndex++;
+    const next = visibleFields[nextIndex];
+    const submit = () =>
+      next ? focusLater(fieldRefs.current[`settings.${next.key}`]) : void save();
     const description = formatFieldDescription(field);
     const error = fieldErrors[path] ?? null;
     const ref = (node: FieldInputHandle | null) => {
@@ -267,6 +274,8 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
               : 'Enter secret value'
           }
           inputRef={ref}
+          returnKeyType={next ? 'next' : 'done'}
+          onSubmitEditing={submit}
           testID={`provider-field-${field.key}`}
         />
       );
@@ -324,8 +333,8 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           inputMode="decimal"
           keyboardType="numeric"
           inputRef={ref}
-          returnKeyType="done"
-          onSubmitEditing={() => void save()}
+          returnKeyType={next ? 'next' : 'done'}
+          onSubmitEditing={submit}
           testID={`provider-field-${field.key}`}
         />
       );
@@ -344,15 +353,14 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
         inputRef={ref}
         autoCapitalize="none"
         autoCorrect={false}
-        returnKeyType={field.kind === 'command' ? 'done' : 'next'}
-        onSubmitEditing={field.kind === 'command' ? () => void save() : undefined}
+        returnKeyType={next ? 'next' : 'done'}
+        onSubmitEditing={submit}
         testID={`provider-field-${field.key}`}
       />
     );
   }
 
   const title = mode === 'create' ? 'Add provider' : 'Edit provider';
-  const disabled = saving || llm.providerSaving || !llm.connected;
   const typeLabel = activeMetadata?.label ?? draft.type;
 
   return (
@@ -423,6 +431,8 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
             }}
             autoCapitalize="none"
             autoCorrect={false}
+            returnKeyType="next"
+            onSubmitEditing={() => focusLater(fieldRefs.current.label)}
             testID="provider-id"
           />
         ) : null}
@@ -442,6 +452,10 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           inputRef={(node) => {
             fieldRefs.current.label = node;
           }}
+          returnKeyType={firstField ? 'next' : 'done'}
+          onSubmitEditing={() =>
+            firstField ? focusLater(fieldRefs.current[`settings.${firstField.key}`]) : void save()
+          }
           testID="provider-label"
         />
         <Switch

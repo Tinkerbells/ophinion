@@ -389,6 +389,8 @@ export class TaskStore {
   private readonly compactionThreshold: number;
   private readonly records = new Map<string, TaskRecord>();
   private readonly permissions = new Map<string, PendingPermissionRecord>();
+  private readonly activeChatSessionByTask = new Map<string, string>();
+  private readonly activeChatTasksBySession = new Map<string, Set<string>>();
   private usageRetentionGuard: ((taskId: string) => boolean) | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private recordsSinceCompaction = 0;
@@ -530,6 +532,7 @@ export class TaskStore {
     // Swap staged state only after reads, migration and repair all succeeded.
     this.records.clear();
     for (const [taskId, record] of records) this.records.set(taskId, record);
+    this.rebuildActiveChatIndex();
     this.permissions.clear();
     for (const [requestId, permission] of permissions) {
       this.permissions.set(requestId, permission);
@@ -737,6 +740,41 @@ export class TaskStore {
     return [...this.records.values()];
   }
 
+  /** True while any persisted queued, running or awaiting-permission chat task owns the session. */
+  isChatSessionActive(sessionId: string): boolean {
+    return (this.activeChatTasksBySession.get(sessionId)?.size ?? 0) > 0;
+  }
+
+  private rebuildActiveChatIndex(): void {
+    this.activeChatSessionByTask.clear();
+    this.activeChatTasksBySession.clear();
+    for (const record of this.records.values()) this.indexActiveChatTask(record);
+  }
+
+  private indexActiveChatTask(record: TaskRecord): void {
+    const sessionId = isActiveStatus(record.status) ? record.request?.chat?.sessionId : undefined;
+    if (this.activeChatSessionByTask.get(record.id) === sessionId) return;
+    this.unindexActiveChatTask(record.id);
+    if (sessionId === undefined) return;
+    this.activeChatSessionByTask.set(record.id, sessionId);
+    let tasks = this.activeChatTasksBySession.get(sessionId);
+    if (!tasks) {
+      tasks = new Set();
+      this.activeChatTasksBySession.set(sessionId, tasks);
+    }
+    tasks.add(record.id);
+  }
+
+  private unindexActiveChatTask(taskId: string): void {
+    const sessionId = this.activeChatSessionByTask.get(taskId);
+    if (sessionId === undefined) return;
+    this.activeChatSessionByTask.delete(taskId);
+    const tasks = this.activeChatTasksBySession.get(sessionId);
+    if (!tasks) return;
+    tasks.delete(taskId);
+    if (tasks.size === 0) this.activeChatTasksBySession.delete(sessionId);
+  }
+
   listPermissionRecords(): PendingPermissionRecord[] {
     return [...this.permissions.values()];
   }
@@ -787,9 +825,11 @@ export class TaskStore {
       this.records.set(storedRecord.id, storedRecord);
       for (const taskId of evicted) {
         this.records.delete(taskId);
+        this.unindexActiveChatTask(taskId);
         this.idempotency.deleteByTaskId(taskId);
         this.removePermissionsForTaskInMemory(taskId);
       }
+      this.indexActiveChatTask(storedRecord);
       // Remember only a retained record: a candidate evicted by its own save must not erase
       // the idempotency key of an older retained task, including one with the same key.
       if (this.records.get(storedRecord.id) === storedRecord) {
@@ -815,6 +855,7 @@ export class TaskStore {
       }
       await this.appendLines(lines);
       this.records.delete(taskId);
+      this.unindexActiveChatTask(taskId);
       this.idempotency.deleteByTaskId(taskId);
       this.removePermissionsForTaskInMemory(taskId);
       this.recordsSinceCompaction += 1 + (clearPermissions ? 1 : 0);
@@ -913,6 +954,8 @@ export class TaskStore {
       }
       await this.writeAtomic(this.logPath, snapshot);
       this.records.clear();
+      this.activeChatSessionByTask.clear();
+      this.activeChatTasksBySession.clear();
       this.permissions.clear();
       this.idempotency.clear();
       this.pendingSeparator = false;

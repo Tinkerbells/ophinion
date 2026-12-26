@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import {
   TaskSubmitRequestSchema,
   type CatalogModel,
+  type ChatTurn,
   type LlmErrorCode,
   type LlmErrorEnvelope,
   type LlmRecoveryStatus,
@@ -37,6 +38,7 @@ import {
   type SafeLogger,
   type StructuredLogSink,
 } from './errors.js';
+import type { ChatSessionCoordinator } from './chat-coordinator.js';
 import { TaskEventBuffer, TaskEventSubscriptions, type TaskEvent } from './events.js';
 import { GrantStore, requestedRequiresTools, type GrantRevocation } from './grants.js';
 import {
@@ -135,6 +137,7 @@ export interface LlmGatewayOptions {
   getRoutingConfig: () => RoutingConfig | undefined;
   grants: GrantStore;
   taskStore: TaskStore;
+  chat?: ChatSessionCoordinator;
   permissions?: PermissionEngine;
   queue?: TaskQueue;
   workspace?: WorkspaceManager;
@@ -297,6 +300,7 @@ export class LlmGateway {
     this.grants = options.grants;
     this.taskStore = options.taskStore;
     this.taskContent =
+      options.chat?.taskContent ??
       options.taskContent ??
       new TaskContentService({
         sequencer: new SyncSequencer(),
@@ -402,7 +406,13 @@ export class LlmGateway {
       const state: TaskQueueState = {
         get: (taskId) => this.taskStore.get(taskId),
         list: () => this.taskStore.list(),
-        save: (record) => this.taskStore.save(record),
+        save: (record) => {
+          if (record.request.chat) options.chat?.commitTerminal(record, record.request.chat);
+          return this.taskStore.save(record);
+        },
+        claimCancellation: (id) => options.chat?.claimCancellation(id),
+        recoverTerminal: (task) =>
+          task.request.chat && options.chat?.recovered(task, task.request.chat),
         clearPermissionsForTask: async (taskId) => {
           await this.taskStore.clearPermissionsForTask(taskId);
         },
@@ -1105,60 +1115,60 @@ export class LlmGateway {
   private handleQueueStateChange(record: TaskRecord): void {
     this.taskContent.updateStatus(record.id, record.status, record.attempts);
     const previous = this.lastStatus.get(record.id);
-    if (previous !== record.status) {
-      this.lastStatus.set(record.id, record.status);
+    this.scheduleRecoveryIfPaused();
+    if (previous === record.status) return;
+    this.lastStatus.set(record.id, record.status);
+    this.emitEvent(record.id, {
+      kind: 'status',
+      taskId: record.id,
+      status: record.status,
+      at: nowIso(this.clock),
+    });
+    if (
+      record.status === 'failed' ||
+      record.status === 'cancelled' ||
+      record.status === 'succeeded'
+    ) {
       this.emitEvent(record.id, {
-        kind: 'status',
+        kind: 'finished',
         taskId: record.id,
         status: record.status,
-        at: nowIso(this.clock),
+        at: record.finishedAt ?? nowIso(this.clock),
       });
-      if (
-        record.status === 'failed' ||
-        record.status === 'cancelled' ||
-        record.status === 'succeeded'
-      ) {
+      if (record.status === 'failed' && record.error) {
         this.emitEvent(record.id, {
-          kind: 'finished',
+          kind: 'error',
           taskId: record.id,
-          status: record.status,
+          error: record.error,
           at: record.finishedAt ?? nowIso(this.clock),
         });
-        if (record.status === 'failed' && record.error) {
-          this.emitEvent(record.id, {
-            kind: 'error',
-            taskId: record.id,
-            error: record.error,
-            at: record.finishedAt ?? nowIso(this.clock),
-          });
-        }
-        this.logger.info('llm.task.finished', {
-          taskId: record.id,
-          provider: record.routeSnapshot.configId,
-          providerType: record.routeSnapshot.providerType,
-          model: record.routeSnapshot.model,
-          status: record.status,
-          outcome: record.status,
-          attempts: record.attempts,
-          durationMs: record.finishedAt
-            ? Math.max(0, Date.parse(record.finishedAt) - Date.parse(record.createdAt))
-            : 0,
-          usage: record.usage,
-          toolCalls: record.toolCalls.total,
-          permissions: record.permissionSummary,
-          ...(record.error ? { errorCode: record.error.code } : {}),
-        });
-        this.lastStatus.delete(record.id);
-        this.eventSubscriptions.release(record.id);
-      } else if (record.status === 'running' || record.status === 'awaiting_permission') {
-        this.logger.debug('llm.task.status', {
-          taskId: record.id,
-          status: record.status,
-          attempts: record.attempts,
-        });
       }
+      this.logger.info('llm.task.finished', {
+        taskId: record.id,
+        provider: record.routeSnapshot.configId,
+        providerType: record.routeSnapshot.providerType,
+        model: record.routeSnapshot.model,
+        status: record.status,
+        outcome: record.status,
+        attempts: record.attempts,
+        durationMs: record.finishedAt
+          ? Math.max(0, Date.parse(record.finishedAt) - Date.parse(record.createdAt))
+          : 0,
+        usage: record.usage,
+        toolCalls: record.toolCalls.total,
+        permissions: record.permissionSummary,
+        ...(record.error ? { errorCode: record.error.code } : {}),
+      });
+      this.lastStatus.delete(record.id);
+      this.eventSubscriptions.release(record.id);
+      if (record.request.chat) this.options.chat?.settled(record.id, record.request.chat);
+    } else if (record.status === 'running' || record.status === 'awaiting_permission') {
+      this.logger.debug('llm.task.status', {
+        taskId: record.id,
+        status: record.status,
+        attempts: record.attempts,
+      });
     }
-    this.scheduleRecoveryIfPaused();
   }
 
   private handleGrantRevocation(event: GrantRevocation): void {
@@ -1329,7 +1339,7 @@ export class LlmGateway {
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity
-  private validateSubmitRequest(callerId: string, request: TaskSubmitRequest): void {
+  private validateSubmitRequest(callerId: string, request: TaskSubmitRequest): TaskSubmitRequest {
     if (typeof callerId !== 'string' || callerId.trim().length === 0) {
       throw new GatewayError({ code: 'invalid_request', message: 'Caller id is required' });
     }
@@ -1399,6 +1409,7 @@ export class LlmGateway {
       }
       throw error;
     }
+    return value;
   }
 
   private buildRoutingEnvironment(): RoutingEnvironment {
@@ -1612,16 +1623,41 @@ export class LlmGateway {
     if (error) throw gatewayErrorFromEnvelope(error);
   }
 
-  // eslint-disable-next-line sonarjs/cognitive-complexity
+  private assertAdmissionAvailable(): void {
+    if (!this.isStoragePaused()) return;
+    let operation = this.queue.storageFailure?.operation;
+    if (operation === undefined) {
+      if (this.pendingUsageSettlements.size > 0) operation = 'usage-replay';
+      else if (this.isUsageLedgerDegraded()) operation = 'usage-ledger';
+      else operation = 'permission-replay';
+    }
+    this.scheduleRecoveryIfPaused();
+    throw this.storageUnavailableError(operation);
+  }
+
+  private prepareChatSubmission(
+    chat: ChatSessionCoordinator,
+    request: TaskSubmitRequest,
+    turn: ChatTurn,
+  ): TaskSubmitRequest {
+    try {
+      chat.reserve(turn);
+      const stored = chat.forStorage(turn, request.messages[0]!);
+      return { ...request, chat: stored.chat, messages: [stored.message] };
+    } catch (error) {
+      chat.release(turn.sessionId);
+      throw gatewayErrorFromEnvelope(this.envelopeFor(error));
+    }
+  }
+
   private async submitInternal(
     callerId: string,
     request: TaskSubmitRequest,
-    existingIdempotencyKey?: string,
   ): Promise<TaskSubmitResponse> {
     if (this.shuttingDown) {
       throw new GatewayError({ code: 'llm_cancelled', message: 'The gateway is shutting down' });
     }
-    this.validateSubmitRequest(callerId, request);
+    const parsed = this.validateSubmitRequest(callerId, request);
     if (!this.grants.hasCallerGrant(callerId, 'llm.generate')) {
       throw new GatewayError({
         code: 'unauthorized',
@@ -1639,7 +1675,7 @@ export class LlmGateway {
         message: 'Task store is not loaded',
       });
     }
-    const idempotencyKey = existingIdempotencyKey ?? request.idempotencyKey;
+    const { idempotencyKey } = request;
     const payloadHash = hashTaskPayload(request);
     const check = this.taskStore.checkIdempotency(callerId, idempotencyKey, payloadHash);
     if (check.kind === 'conflict') {
@@ -1654,20 +1690,33 @@ export class LlmGateway {
         return { taskId: existing.id, status: existing.status, deduplicated: true };
       }
     }
-    if (this.isStoragePaused()) {
-      const failure = this.queue.storageFailure;
-      let operation = failure?.operation;
-      if (operation === undefined) {
-        if (this.pendingUsageSettlements.size > 0) operation = 'usage-replay';
-        else if (this.isUsageLedgerDegraded()) operation = 'usage-ledger';
-        else operation = 'permission-replay';
-      }
-      this.scheduleRecoveryIfPaused();
-      throw this.storageUnavailableError(operation);
+    this.assertAdmissionAvailable();
+    if (!parsed.chat) return this.admitTask(callerId, request, payloadHash, toolsUsed);
+    const chat = this.options.chat;
+    if (!chat)
+      throw new GatewayError({ code: 'unsupported', message: 'Chat sessions unavailable' });
+    const sanitized = this.prepareChatSubmission(chat, parsed, parsed.chat);
+    try {
+      return await this.admitTask(callerId, sanitized, payloadHash, toolsUsed);
+    } finally {
+      chat.release(parsed.chat.sessionId);
     }
+  }
+
+  // eslint-disable-next-line sonarjs/cognitive-complexity -- admission, capacity and durable enqueue
+  private async admitTask(
+    callerId: string,
+    request: TaskSubmitRequest,
+    payloadHash: string,
+    toolsUsed: boolean,
+  ): Promise<TaskSubmitResponse> {
     await this.admitExternalDispatch();
 
+    const { idempotencyKey } = request;
     const taskId = this.idFactory();
+    if (this.taskStore.get(taskId)) {
+      throw new GatewayError({ code: 'conflict', message: 'Task identifier already in use' });
+    }
     let routingConfig: RoutingConfig | undefined;
     try {
       routingConfig = this.options.getRoutingConfig();
@@ -1699,6 +1748,7 @@ export class LlmGateway {
     const sanitizedRequest: TaskRequest = {
       purpose: request.purpose,
       messages: request.messages,
+      ...(request.chat && { chat: request.chat }),
       ...(request.responseSchema !== undefined ? { responseSchema: request.responseSchema } : {}),
       ...(request.requiredCapabilities !== undefined
         ? { requiredCapabilities: request.requiredCapabilities }
@@ -1707,7 +1757,15 @@ export class LlmGateway {
       ...(request.toolPolicy !== undefined ? { toolPolicy: request.toolPolicy } : {}),
       ...(request.workspace !== undefined ? { workspace: request.workspace } : {}),
       ...(request.route !== undefined
-        ? { route: { configId: request.route.configId, model: request.route.model } }
+        ? {
+            route: {
+              configId: request.route.configId,
+              model: request.route.model,
+              ...(request.route.reasoningLevel !== undefined
+                ? { reasoningLevel: request.route.reasoningLevel }
+                : {}),
+            },
+          }
         : {}),
       budget: request.budget,
       deadlineAt: request.deadlineAt,
@@ -1807,14 +1865,17 @@ export class LlmGateway {
       );
     }
     this.pendingSubmissions += 1;
+    // Install the serialization barrier before a synchronous busy notification can reenter.
+    const previous = this.submitChain;
+    let advance!: () => void;
+    this.submitChain = new Promise<void>((resolve) => {
+      advance = resolve;
+    });
+    const run = this.pendingSubmissions === 1 ? work() : previous.then(work);
     const release = (): void => {
       this.pendingSubmissions -= 1;
+      advance();
     };
-    const run = this.submitChain.then(work, work);
-    this.submitChain = run.then(
-      () => undefined,
-      () => undefined,
-    );
     run.then(release, release);
     return run;
   }
@@ -2417,7 +2478,19 @@ export class LlmGateway {
     return { config, model, capabilities: snapshot.capabilities };
   }
 
-  private async runTask(record: TaskRecord, context: TaskRunContext): Promise<TaskRunOutcome> {
+  private async runTask(task: TaskRecord, context: TaskRunContext): Promise<TaskRunOutcome> {
+    let record = task;
+    if (task.request.chat) {
+      try {
+        if (!this.options.chat)
+          throw new GatewayError({ code: 'unsupported', message: 'Chat sessions unavailable' });
+        record = this.options.chat.forDispatch(task, task.request.chat);
+      } catch (error) {
+        this.grants.unbindTask(task.id);
+        this.activeMeta.delete(task.id);
+        return { kind: 'failed', error: this.envelopeFor(error) };
+      }
+    }
     const recoveredRouteKey = record.routeSnapshot.routeKey ?? this.deriveRouteKey(record.purpose);
     const routeKey = this.activeMeta.get(record.id)?.routeKey ?? recoveredRouteKey;
     let executionRef: TaskExecution | null = null;
@@ -2705,19 +2778,29 @@ export class LlmGateway {
             .catch((updateError) => this.report('failure-update', updateError, record.id));
           return { kind: 'failed', error };
         }
-        await this.updateRunContext(
-          context,
-          {
-            result: result.result,
-            usage: result.usage,
-            toolCalls: execution.snapshotToolCalls(),
-            permissionSummary: { ...execution.permissionSummary },
-            workspaceId: execution.workspace?.workspaceId ?? record.workspaceId ?? null,
-            error: null,
-          },
-          execution,
-          'result-update',
-        );
+        const update = {
+          result: result.result,
+          usage: result.usage,
+          toolCalls: execution.snapshotToolCalls(),
+          permissionSummary: { ...execution.permissionSummary },
+          workspaceId: execution.workspace?.workspaceId ?? record.workspaceId ?? null,
+          error: null,
+        };
+        if (task.request.chat) {
+          if (this.shuttingDown || execution.cancelled || context.signal.aborted)
+            return { kind: 'cancelled' };
+          if (execution.deadlineExceeded)
+            throw new GatewayError({
+              code: 'llm_timeout',
+              message: 'Task wall-clock deadline exceeded',
+            });
+          update.result = {
+            ...result.result,
+            text: this.taskContent.redactText(result.result.text),
+          };
+          return { kind: 'done', update };
+        }
+        await this.updateRunContext(context, update, execution, 'result-update');
         return { kind: 'done' };
       } catch (error) {
         if (execution.deadlineExceeded) {
@@ -2793,6 +2876,7 @@ export class LlmGateway {
   async shutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
+    this.options.chat?.shutdown();
     // eslint-disable-next-line sonarjs/cognitive-complexity
     this.shutdownPromise = (async () => {
       this.clearStorageRecoveryTimer();

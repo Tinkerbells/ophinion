@@ -7,8 +7,9 @@
  * React Native Reusables portions: MIT License. See THIRD_PARTY_NOTICES.md.
  */
 
+import { InterfaceText as Text } from '../../../theme/fonts';
 import { useState, type ReactNode } from 'react';
-import { Text, View, type PressableProps } from 'react-native';
+import { View, type PressableProps } from 'react-native';
 
 import { useLayout } from '../../../environment';
 import { useReducedMotion } from '../../../motion';

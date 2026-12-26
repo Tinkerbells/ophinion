@@ -43,6 +43,12 @@ test('picker preserves a selected model that is no longer in the catalog', async
   await openStory(page, 'stories-shell--unavailable-selection', 'Algebra foundations');
   const trigger = page.getByRole('button', { name: 'Model: missing-model, unavailable' });
   await expect(trigger).toBeVisible();
+  await expect(
+    page.getByText('The selected model is no longer configured. Choose another model.'),
+  ).toBeInViewport();
+  await expect(page.getByLabel(/^Assistant: A vertex/)).toBeVisible();
+  await page.getByRole('textbox', { name: 'Message' }).fill('Continue this chat');
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
   await trigger.click();
   const list = page.getByRole('listbox', { name: 'Model' });
   await expect(list.getByRole('option', { name: /missing-model/ })).toHaveAttribute(
@@ -146,6 +152,7 @@ test('provider detail renders status, diagnostics, model curation and secret pre
   const removeDialog = page.getByRole('dialog', { name: 'Remove provider' });
   await expect(removeDialog).toBeVisible();
   await expect(removeDialog).toContainText('Remove OMP local preview?');
+  await expect(removeDialog).toContainText('Saved chat transcripts remain in history.');
   await removeDialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(removeDialog).toHaveCount(0);
 });

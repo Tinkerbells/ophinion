@@ -7,7 +7,8 @@
  */
 
 import type { ReactNode } from 'react';
-import { ScrollView, Text as NativeText, View, type TextStyle, type ViewStyle } from 'react-native';
+import { InterfaceText as NativeText } from '../../../theme/fonts';
+import { ScrollView, View, type TextStyle, type ViewStyle } from 'react-native';
 import ArrowLeft from 'lucide-react-native/icons/arrow-left';
 
 import { useLayout } from '../../../environment';
@@ -17,7 +18,8 @@ import { Button } from '../controls/button';
 import { focusOnMount } from './focus-on-mount';
 
 type SpacingKey = keyof typeof spacing;
-export type TextVariant = 'title' | 'body' | 'caption' | 'label' | 'large';
+export type TextVariant =
+  'pageTitle' | 'sectionTitle' | 'title' | 'body' | 'caption' | 'label' | 'large';
 
 const GAP_CLASSES: Record<SpacingKey, string> = {
   0: 'gap-0',
@@ -47,6 +49,8 @@ function textStyle(size: TextSize, weight: keyof typeof typography.fontWeight): 
 }
 
 const TEXT_VARIANT_STYLES: Record<TextVariant, TextStyle> = {
+  pageTitle: textStyle('pageTitle', 'semibold'),
+  sectionTitle: textStyle('body', 'semibold'),
   title: textStyle('title', 'semibold'),
   large: textStyle('bodyLarge', 'medium'),
   body: textStyle('body', 'regular'),
@@ -156,6 +160,17 @@ export function Inline({ gap = 2, children }: InlineProps) {
   );
 }
 
+export function SettingsGroup({ children }: ScreenProps) {
+  const { compact } = useLayout();
+  return (
+    <View
+      className={`gap-3 rounded-lg border border-border bg-surface0 ${compact ? 'p-3' : 'p-4'}`}
+    >
+      {children}
+    </View>
+  );
+}
+
 export interface SectionProps {
   title: string;
   children: ReactNode;
@@ -181,6 +196,7 @@ export function Section({ title, children, trailing }: SectionProps) {
 export interface TextProps {
   children: ReactNode;
   focusOnMount?: boolean;
+  ink?: string;
   variant?: TextVariant;
   muted?: boolean;
   /** Constrains body copy to the reading measure declared in tokens. */
@@ -198,18 +214,23 @@ export function Text({
   muted = false,
   measure = false,
   focusOnMount: focus = false,
+  ink,
 }: TextProps) {
   return (
     <NativeText
       ref={focus ? focusOnMount : undefined}
       accessible={focus || undefined}
-      role={variant === 'title' ? 'heading' : undefined}
-      className={muted ? 'text-foregroundMuted' : 'text-foreground'}
-      style={
-        measure
-          ? [TEXT_VARIANT_STYLES[variant], measureStyle(variant)]
-          : TEXT_VARIANT_STYLES[variant]
+      role={
+        variant === 'title' || variant === 'pageTitle' || variant === 'sectionTitle'
+          ? 'heading'
+          : undefined
       }
+      className={[muted ? 'text-foregroundMuted' : 'text-foreground', 'break-words'].join(' ')}
+      style={[
+        TEXT_VARIANT_STYLES[variant],
+        measure && measureStyle(variant),
+        ink ? { color: ink } : null,
+      ]}
     >
       {children}
     </NativeText>

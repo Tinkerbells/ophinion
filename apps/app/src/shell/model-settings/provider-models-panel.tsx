@@ -32,7 +32,6 @@ import {
   filterProviderModels,
   hideModelId,
   isDefaultProviderModel,
-  providerFreshnessPresentation,
   removeManualModel,
   showModelId,
   validateManualModelInput,
@@ -71,7 +70,6 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
   const hidden = curation.hidden;
   const manual = curation.manual;
   const filtered = filterProviderModels(view.models, query);
-  const freshness = providerFreshnessPresentation(view);
 
   async function runCuration(
     actionId: string,
@@ -132,27 +130,22 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
   }
 
   return (
-    <Stack gap={4}>
+    <Stack gap={5}>
       <Section
         title="Models"
         trailing={
-          <Inline gap={2}>
-            <Button
-              size="sm"
-              variant="outline"
-              onPress={() => void llm.refreshProvider(view.configId)}
-              busy={view.refreshing}
-              disabled={!canMutate || view.busy || pending !== null}
-            >
-              Refresh
-            </Button>
-          </Inline>
+          <Button
+            size="sm"
+            variant="outline"
+            onPress={() => void llm.refreshProvider(view.configId)}
+            busy={view.refreshing}
+            disabled={!canMutate || view.busy || pending !== null}
+          >
+            Refresh
+          </Button>
         }
       >
         <Stack gap={3}>
-          <Text variant="caption" muted>
-            {`${freshness.checkedLabel}. ${freshness.detail}`}
-          </Text>
           {view.models.length > 0 ? (
             <SearchField
               label="Search provider models"
@@ -184,6 +177,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
                     key={model.id}
                     label={model.label.length > 0 ? model.label : model.id}
                     description={description}
+                    identifier
                     wrap
                     trailing={
                       <Button
@@ -229,6 +223,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
                   label={
                     entry.label !== undefined && entry.label.length > 0 ? entry.label : entry.id
                   }
+                  identifier
                   description={`${entry.id}${hidden.includes(entry.id) ? ' · Hidden' : ''}`}
                   wrap
                   trailing={
@@ -260,7 +255,6 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
                 <PressRow
                   key={id}
                   label={id}
-                  description="Hidden from model selection"
                   wrap
                   trailing={
                     <Button
@@ -319,6 +313,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="next"
+            onSubmitEditing={() => focusLater(addLabelRef.current)}
           />
           <Field
             label="Model label (optional)"

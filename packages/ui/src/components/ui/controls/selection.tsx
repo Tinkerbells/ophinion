@@ -12,8 +12,9 @@
  * Copyright (c) 2025 Founded Labs, MIT License. See THIRD_PARTY_NOTICES.md.
  */
 
+import { InterfaceText as Text } from '../../../theme/fonts';
 import { useState } from 'react';
-import { Text, View } from 'react-native';
+import { View } from 'react-native';
 
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';

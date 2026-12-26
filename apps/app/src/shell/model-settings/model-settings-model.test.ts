@@ -156,7 +156,7 @@ describe('provider status and freshness presentation', () => {
         connected: false,
       }),
     ).toEqual({
-      description: 'Oh My Pi · 2 models · Stale · Disconnected',
+      description: 'Oh My Pi · 2 models · Stale',
       statusLabel: 'Disconnected',
       tone: 'danger',
     });

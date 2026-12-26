@@ -133,7 +133,7 @@ describe('contrast validation', () => {
   });
 
   it('rejects a pressed action label that passes at rest but fails when composited', () => {
-    const reason = expectRejected({ ...light, onAccent: '#808080' });
+    const reason = expectRejected({ ...light, onAccent: '#dddddd' });
     expect(reason).toMatch(/onAccent on accent at (92|84)% over surface0/);
     expect(reason).toContain('4.5:1');
   });

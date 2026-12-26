@@ -27,7 +27,11 @@ export const DEFAULT_LLM_TASK_POLL_FACTOR = 2;
 
 export interface LlmTaskClient {
   getTask(taskId: string): Promise<{ task: TaskRecord }>;
-  cancelTask(taskId: string): Promise<{ taskId: string; status: TaskStatus; cancelled: boolean }>;
+  /** Generic cancellation omits `chatStop`; explicit chat Stop passes `true`. */
+  cancelTask(
+    taskId: string,
+    chatStop?: boolean,
+  ): Promise<{ taskId: string; status: TaskStatus; cancelled: boolean }>;
 }
 
 export interface LlmTaskSubmitClient extends LlmTaskClient {

@@ -20,6 +20,10 @@ export default tseslint.config(
       '**/release/**',
       '.agents/**',
       '.claude/**',
+      // Vendored upstream packages and generated runtime bundles keep their own formatting.
+      'packages/react-native-enriched-markdown/**',
+      'packages/highlight/**',
+      'packages/ui/src/components/ui/markdown/fence/mermaid/runtime/html.gen.ts',
     ],
   },
   js.configs.recommended,

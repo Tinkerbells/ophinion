@@ -915,6 +915,7 @@ export interface HarnessRunTask {
   preapproved: readonly ToolRef[];
   mcpEndpoint?: HarnessMcpEndpoint;
   model?: string;
+  reasoningLevel?: string;
   responseSchema?: JsonSchema;
   timeoutMs?: number;
   signal?: AbortSignal;

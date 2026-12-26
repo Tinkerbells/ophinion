@@ -5,18 +5,27 @@ import {
   LLM_MESSAGES_MAX_COUNT,
   LLM_MESSAGE_MAX_LENGTH,
   LLM_TASK_MAX_WALL_MS,
+  type ChatSessionFork,
+  type ChatSessionSummary,
+  type ChatSessionUpdate,
+  type ChatSessionsSnapshot,
+  type ChatTranscriptSnapshot,
+  type TaskCancelResponse,
   type TaskMessage,
   type TaskRoute,
   type TaskSubmitRequest,
+  type TaskSubmitResponse,
 } from '@ophinion/protocol/llm';
 import {
   LlmSettingsError,
   SyncRpcError,
   decodeLlmRouteId,
+  encodeLlmRouteId,
   runLlmTask,
   taskContentStateFromResult,
   type LlmTaskOutcome,
   type LlmTaskPollBackoff,
+  type LlmTaskRunOptions,
   type LlmTaskSubmitClient,
   type TaskContentState,
   type TaskContentStream,
@@ -37,18 +46,23 @@ import {
   WORKSPACE_TIMEOUT_REASON,
   WorkspaceSendError,
   type WorkspaceReply,
+  type WorkspaceSendTurn,
   type WorkspaceSession,
   type WorkspaceSource,
   type WorkspaceTurnObserver,
   type WorkspaceTurnUpdate,
 } from '../shell/workspace-source';
+import { chatId } from '../shell/session-history';
+import { HistoryBinding, historyFailure, workspaceSession } from './chat-history';
+import type { ChatHistoryConnection } from './connection';
 
 export const CHAT_TASK_PURPOSE = 'chat';
 export const CHAT_TASK_MAX_WALL_MS = 120_000;
-export const CHAT_SESSION_NOT_STORED_REASON = 'Chat sessions are kept in this window only.';
 
 export interface ChatTaskRuntime {
   readonly taskClient: LlmTaskSubmitClient | null;
+  readonly chatHistory?: ChatHistoryConnection | null;
+  subscribeChatConnection?(listener: () => void): () => void;
   reportChatUnauthorized(): void;
   /** Opens the ephemeral live content stream for an accepted task; null when unavailable. */
   openTaskContent?(taskId: string): TaskContentStream | null;
@@ -61,7 +75,6 @@ export interface DaemonChatWorkspaceOptions {
 }
 
 interface ActiveTurn {
-  readonly token: number;
   readonly signal: AbortSignal;
   binding: TaskContentStream | null;
   unsubscribeContent: (() => void) | null;
@@ -117,6 +130,17 @@ function fnv1a(text: string, seed: number): number {
   return hash >>> 0;
 }
 
+function taskRouteForSelection(selection: ModelSelection): TaskRoute {
+  if (!selection.modelId) throw new WorkspaceSendError('route', WORKSPACE_ROUTE_REASON);
+  try {
+    const route = decodeLlmRouteId(selection.modelId);
+    if (selection.reasoningLevel !== undefined) route.reasoningLevel = selection.reasoningLevel;
+    return route;
+  } catch {
+    throw new WorkspaceSendError('route', WORKSPACE_ROUTE_REASON);
+  }
+}
+
 /** Conversation-scoped idempotency key: stable across retries, distinct across sessions/turns. */
 export function chatIdempotencyKey(
   sessionId: string,
@@ -127,11 +151,59 @@ export function chatIdempotencyKey(
     sessionId,
     configId: route.configId,
     model: route.model,
+    reasoningLevel: route.reasoningLevel,
     messages: messages.map((message) => [message.role, message.content]),
   });
   const first = fnv1a(payload, 0x811c9dc5);
   const second = fnv1a(payload, 0x9e3779b9 ^ payload.length);
   return `chat-${first.toString(36)}-${second.toString(36)}-${payload.length.toString(36)}`;
+}
+
+/** runLlmTask cancels on every abort and does not await cancellation. Persisted turns instead
+ * survive teardown, and explicit Stop holds the session until even a late submit is cancelled. */
+async function runChatTask(
+  client: LlmTaskSubmitClient,
+  request: TaskSubmitRequest,
+  options: LlmTaskRunOptions,
+): Promise<LlmTaskOutcome> {
+  if (!request.chat) return runLlmTask(client, request, options);
+  let submission: Promise<TaskSubmitResponse> | undefined;
+  let cancellation: Promise<TaskCancelResponse> | undefined;
+  const scoped: LlmTaskSubmitClient = {
+    submitTask: (input) => {
+      submission = client.submitTask(input);
+      return submission;
+    },
+    getTask: (id) => client.getTask(id),
+    cancelTask: async (id) => {
+      if (options.signal?.reason !== 'stop')
+        throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON);
+      cancellation ??= client.cancelTask(id, true);
+      return cancellation;
+    },
+  };
+  try {
+    return await runLlmTask(scoped, request, options);
+  } catch (error) {
+    if (options.signal?.reason === 'stop' && submission) {
+      const accepted = await submission;
+      await scoped.cancelTask(accepted.taskId);
+    }
+    throw error;
+  }
+}
+
+function committedReply(outcome: LlmTaskOutcome): WorkspaceReply {
+  const { chat } = outcome.task.request;
+  const { text, usage } = outcome.result;
+  if (!chat) return { text };
+  const tokens = usage.totalTokens ?? usage.inputTokens;
+  return {
+    text,
+    learnerMessageId: chat.learnerMessageId,
+    assistantMessageId: chat.assistantMessageId,
+    ...(tokens !== null ? { contextUsedTokens: tokens } : {}),
+  };
 }
 
 function toTurnUpdate(state: TaskContentState): WorkspaceTurnUpdate {
@@ -206,6 +278,9 @@ function mapCode(code: string, runtime: ChatTaskRuntime, cause: unknown): Worksp
     runtime.reportChatUnauthorized();
     return new WorkspaceSendError('grant', WORKSPACE_GRANT_REASON, { cause });
   }
+  if (code === 'conflict') {
+    return new WorkspaceSendError('busy', WORKSPACE_BUSY_REASON, { cause });
+  }
   if (code === 'llm_timeout') {
     return new WorkspaceSendError('timeout', WORKSPACE_TIMEOUT_REASON, { cause });
   }
@@ -226,12 +301,17 @@ function mapCode(code: string, runtime: ChatTaskRuntime, cause: unknown): Worksp
   return new WorkspaceSendError('provider', WORKSPACE_PROVIDER_REASON, { cause });
 }
 
-/**
- * Chat workspace source over the shared LLM connection. Transcripts stay in `ShellModel`;
- * this source only submits conversations to daemon-configured providers and returns replies.
- */
+/** Chat tasks and transient views of daemon-owned history over the shared LLM connection. */
 export class DaemonChatWorkspaceSource implements WorkspaceSource {
   private readonly runtime: ChatTaskRuntime;
+  private readonly sessions = new HistoryBinding<ChatSessionsSnapshot>((connection) =>
+    connection.openSessions(),
+  );
+  private readonly transcripts = new Map<string, HistoryBinding<ChatTranscriptSnapshot>>();
+  private unobservedTranscript?: string;
+  private connection: ChatHistoryConnection | null = null;
+  private lastIdentity?: string;
+  private unsubscribeConnection?: () => void;
   private readonly now: () => number;
   private readonly maxWallMs: number;
   private readonly pollBackoff: LlmTaskPollBackoff | undefined;
@@ -240,7 +320,7 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
   private readonly retiredKeys = new Map<string, number>();
   /** Keeps the exact deadline for retries of an uncertain (transport-failed) submission. */
   private readonly pendingAttempts = new Map<string, PendingAttempt>();
-  private turnCounter = 0;
+  private readonly savedRequests = new Map<string, TaskSubmitRequest>();
   private disposed = false;
 
   constructor(runtime: ChatTaskRuntime, options: DaemonChatWorkspaceOptions = {}) {
@@ -254,25 +334,138 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     this.pollBackoff = options.pollBackoff;
   }
 
-  listSessions(): Promise<readonly ShellSessionSummary[]> {
-    return Promise.resolve([]);
+  get historyIdentity(): string | undefined {
+    return this.runtime.chatHistory?.identity ?? this.lastIdentity;
   }
 
-  loadSession(): Promise<WorkspaceSession> {
-    return Promise.reject(new Error(CHAT_SESSION_NOT_STORED_REASON));
+  async listSessions(): Promise<readonly ShellSessionSummary[]> {
+    return (await this.listSessionPage()).sessions;
   }
 
-  async sendMessage(
+  listSessionPage(): Promise<ChatSessionsSnapshot> {
+    return this.sessions.read(this.historyConnection(), false);
+  }
+
+  loadOlderSessions(): Promise<ChatSessionsSnapshot> {
+    return this.sessions.read(this.historyConnection(), true);
+  }
+
+  subscribeSessions(
+    listener: (state: ChatSessionsSnapshot | null, error?: unknown) => void,
+  ): () => void {
+    return this.sessions.subscribe(this.historyConnection(), listener);
+  }
+
+  async loadSession(id: string): Promise<WorkspaceSession> {
+    const connection = this.historyConnection();
+    return workspaceSession(await this.transcript(id, true).read(connection, false));
+  }
+
+  async loadOlderMessages(id: string): Promise<WorkspaceSession> {
+    const connection = this.historyConnection();
+    return workspaceSession(await this.transcript(id, true).read(connection, true));
+  }
+
+  subscribeSession(
     id: string,
-    text: string,
-    selection: ModelSelection,
-    signal: AbortSignal,
-    _attachments?: readonly ComposerAttachment[],
-    history: readonly ShellMessage[] = [],
-    observer?: WorkspaceTurnObserver,
-  ): Promise<WorkspaceReply> {
+    listener: (state: WorkspaceSession | null, error?: unknown) => void,
+  ): () => void {
+    const connection = this.historyConnection();
+    const binding = this.transcript(id);
+    const unsubscribe = binding.subscribe(connection, (state, error) => {
+      listener(state === null ? null : workspaceSession(state), error);
+    });
+    return () => {
+      unsubscribe();
+      if (!binding.observed && this.transcripts.get(id) === binding) this.transcripts.delete(id);
+    };
+  }
+
+  updateSession(args: ChatSessionUpdate): Promise<ChatSessionSummary> {
+    return this.command((settings) => settings.updateChatSession(args));
+  }
+
+  forkSession(args: ChatSessionFork): Promise<ChatSessionSummary> {
+    return this.command((settings) => settings.forkChatSession(args));
+  }
+
+  async deleteSession(id: string): Promise<void> {
+    await this.command((settings) => settings.deleteChatSession({ sessionId: id }));
+    const binding = this.transcripts.get(id);
+    if (binding && !binding.observed) {
+      binding.close();
+      this.transcripts.delete(id);
+    }
+  }
+
+  private async command<T>(
+    execute: (settings: ChatHistoryConnection['settings']) => Promise<T>,
+  ): Promise<T> {
+    const connection = this.historyConnection();
+    if (!connection) throw historyFailure();
+    try {
+      const result = await execute(connection.settings);
+      if (connection !== this.connection) throw historyFailure();
+      return result;
+    } catch (error) {
+      throw historyFailure(error);
+    }
+  }
+
+  private transcript(id: string, reading = false): HistoryBinding<ChatTranscriptSnapshot> {
+    let binding = this.transcripts.get(id);
+    // Standalone reads keep one page cursor. The shell's subscriptions own all other cursors.
+    if (reading && !binding?.observed) {
+      const previous = this.unobservedTranscript;
+      if (previous !== undefined && previous !== id) {
+        const stale = this.transcripts.get(previous);
+        if (stale && !stale.observed) {
+          stale.close();
+          this.transcripts.delete(previous);
+        }
+      }
+      this.unobservedTranscript = id;
+    }
+    if (!binding) {
+      binding = new HistoryBinding((connection) => connection.openTranscript(id));
+      this.transcripts.set(id, binding);
+    }
+    return binding;
+  }
+
+  private historyConnection(): ChatHistoryConnection | null {
+    if (this.disposed) return null;
+    this.unsubscribeConnection ??= this.runtime.subscribeChatConnection?.(() =>
+      this.rebindHistory(),
+    );
+    this.rebindHistory();
+    return this.connection;
+  }
+
+  private rebindHistory(): void {
+    const next = this.runtime.chatHistory ?? null;
+    if (this.disposed || this.connection === next) return;
+    this.connection = next;
+    if (next) {
+      const changed = this.lastIdentity !== undefined && next.identity !== this.lastIdentity;
+      this.lastIdentity = next.identity;
+      if (changed) {
+        this.pendingAttempts.clear();
+        this.savedRequests.clear();
+        this.retiredKeys.clear();
+        this.sessions.rebind(null);
+      }
+    }
+    this.sessions.rebind(next);
+    for (const [id, binding] of this.transcripts) {
+      binding.rebind(next);
+      if (!binding.observed) this.transcripts.delete(id);
+    }
+  }
+
+  private availableClient(id: string, signal: AbortSignal): LlmTaskSubmitClient {
     const existing = this.activeTurns.get(id);
-    if (existing !== undefined && !existing.signal.aborted) {
+    if (existing !== undefined && (!existing.signal.aborted || existing.signal.reason === 'stop')) {
       throw new WorkspaceSendError('busy', WORKSPACE_BUSY_REASON);
     }
     if (existing !== undefined) {
@@ -286,37 +479,34 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     if (client === null) {
       throw new WorkspaceSendError('provider', WORKSPACE_PROVIDER_REASON);
     }
-    if (selection.modelId === undefined || selection.modelId.length === 0) {
-      throw new WorkspaceSendError('route', WORKSPACE_ROUTE_REASON);
-    }
-    let route: TaskRoute;
-    try {
-      route = decodeLlmRouteId(selection.modelId);
-    } catch {
-      throw new WorkspaceSendError('route', WORKSPACE_ROUTE_REASON);
-    }
-    const messages = buildTaskMessages(history, text);
-    const baseKey = chatIdempotencyKey(id, route, messages);
-    const { attemptKey, idempotencyKey, deadlineMs } = this.prepareAttempt(id, baseKey);
-    const deadlineAt = new Date(deadlineMs).toISOString();
-    const request: TaskSubmitRequest = {
-      purpose: CHAT_TASK_PURPOSE,
-      messages,
-      route,
-      idempotencyKey,
-      budget: { maxWallMs: this.maxWallMs },
-      deadlineAt,
-    };
+    return client;
+  }
+
+  async sendMessage(
+    id: string,
+    text: string,
+    selection: ModelSelection,
+    signal: AbortSignal,
+    _attachments?: readonly ComposerAttachment[],
+    history: readonly ShellMessage[] = [],
+    observer?: WorkspaceTurnObserver,
+    metadata?: WorkspaceSendTurn,
+  ): Promise<WorkspaceReply> {
+    const client = this.availableClient(id, signal);
+    const route = taskRouteForSelection(selection);
+    const { attemptKey, request } = metadata
+      ? this.prepareSavedRequest(id, metadata, route, text)
+      : this.prepareRequest(id, route, buildTaskMessages(history, text));
+    const attempts = metadata ? this.savedRequests : this.pendingAttempts;
     let finished = false;
     let retired = false;
     const retire = (): void => {
       if (finished || retired) return;
       retired = true;
-      this.retiredKeys.set(attemptKey, (this.retiredKeys.get(attemptKey) ?? 0) + 1);
-      this.pendingAttempts.delete(attemptKey);
+      if (!metadata) this.retiredKeys.set(attemptKey, (this.retiredKeys.get(attemptKey) ?? 0) + 1);
+      attempts.delete(attemptKey);
     };
     const turn: ActiveTurn = {
-      token: ++this.turnCounter,
       signal,
       binding: null,
       unsubscribeContent: null,
@@ -326,15 +516,16 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
       stop: (notifyObserver) => this.stopActiveTurn(turn, observer, notifyObserver),
     };
     const onAbort = (): void => {
-      retire();
-      turn.stop(true);
+      const stopped = !metadata || signal.reason === 'stop';
+      if (stopped || signal.reason === 'committed') retire();
+      turn.stop(stopped && (!metadata || !!turn.lastUpdate?.text));
     };
     signal.addEventListener('abort', onAbort, { once: true });
     this.activeTurns.set(id, turn);
     try {
-      const outcome = await runLlmTask(client, request, {
+      const outcome = await runChatTask(client, request, {
         signal,
-        deadlineAt,
+        deadlineAt: request.deadlineAt,
         now: this.now,
         ...(this.pollBackoff ? { backoff: this.pollBackoff } : {}),
         onSubmitted: (submitted) => {
@@ -345,12 +536,13 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
         retire();
         throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON);
       }
-      this.pendingAttempts.delete(attemptKey);
+      attempts.delete(attemptKey);
       this.completeTurnStream(turn, outcome, observer);
-      return { text: outcome.result.text };
+      return committedReply(outcome);
     } catch (error) {
+      if (metadata && signal.reason === 'stop' && !this.disposed)
+        throw mapChatFailure(error, this.runtime);
       if (!this.isTurnActive(id, turn)) {
-        retire();
         throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON, { cause: error });
       }
       if (shouldRetireIdempotencyKey(error)) retire();
@@ -367,6 +559,14 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubscribeConnection?.();
+    this.connection = null;
+    this.sessions.close();
+    for (const binding of this.transcripts.values()) binding.close();
+    this.transcripts.clear();
+    this.pendingAttempts.clear();
+    this.savedRequests.clear();
+    this.retiredKeys.clear();
     const turns = Array.from(this.activeTurns.values());
     this.activeTurns.clear();
     for (const turn of turns) turn.stop(false);
@@ -513,12 +713,48 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     }
   }
 
-  private prepareAttempt(
+  private prepareSavedRequest(
     sessionId: string,
-    baseKey: string,
-  ): { readonly attemptKey: string; readonly idempotencyKey: string; readonly deadlineMs: number } {
-    const attemptKey = `${sessionId}\u0000${baseKey}`;
+    metadata: WorkspaceSendTurn,
+    route: TaskRoute,
+    text: string,
+  ) {
     const now = this.now();
+    for (const [key, pending] of this.savedRequests) {
+      if (Date.parse(pending.deadlineAt) <= now) this.savedRequests.delete(key);
+    }
+    // Only an unchanged shell retry has the same message ids. Replay the exact wire request,
+    // even if the live model selection or creation state changed after a lost response.
+    const { learnerMessageId, assistantMessageId, create, goal } = metadata;
+    const attemptKey = JSON.stringify([sessionId, learnerMessageId, assistantMessageId]);
+    const prior = this.savedRequests.get(attemptKey);
+    if (prior) return { attemptKey, request: prior };
+    const turnId = chatId('turn');
+    const request: TaskSubmitRequest = {
+      purpose: CHAT_TASK_PURPOSE,
+      messages: [{ role: 'user', content: clipMessage(text) }],
+      route,
+      chat: {
+        sessionId,
+        turnId,
+        learnerMessageId,
+        assistantMessageId,
+        create,
+        modelId: encodeLlmRouteId(route.configId, route.model),
+        ...(goal === undefined ? {} : { goal }),
+      },
+      idempotencyKey: turnId,
+      budget: { maxWallMs: this.maxWallMs },
+      deadlineAt: new Date(now + this.maxWallMs).toISOString(),
+    };
+    this.savedRequests.set(attemptKey, request);
+    return { attemptKey, request };
+  }
+
+  private prepareRequest(sessionId: string, route: TaskRoute, messages: TaskMessage[]) {
+    const baseKey = chatIdempotencyKey(sessionId, route, messages);
+    const now = this.now();
+    const attemptKey = `${sessionId}\u0000${baseKey}`;
     let attemptCount = this.retiredKeys.get(attemptKey) ?? 0;
     let idempotencyKey = attemptCount === 0 ? baseKey : `${baseKey}-c${attemptCount}`;
     let deadlineMs = now + this.maxWallMs;
@@ -533,6 +769,14 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
       }
     }
     this.pendingAttempts.set(attemptKey, { idempotencyKey, deadlineMs });
-    return { attemptKey, idempotencyKey, deadlineMs };
+    const request: TaskSubmitRequest = {
+      purpose: CHAT_TASK_PURPOSE,
+      messages,
+      route,
+      idempotencyKey,
+      budget: { maxWallMs: this.maxWallMs },
+      deadlineAt: new Date(deadlineMs).toISOString(),
+    };
+    return { attemptKey, request };
   }
 }

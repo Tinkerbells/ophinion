@@ -5,6 +5,11 @@
 
 import type {
   CallerGrant,
+  ChatSessionDelete,
+  ChatSessionDeleteResult,
+  ChatSessionFork,
+  ChatSessionSummary,
+  ChatSessionUpdate,
   LlmErrorEnvelope,
   LlmRecoveryStatus,
   LlmSyncArgs,
@@ -46,9 +51,15 @@ import type { CollectionState, SyncedStoreRegistry, SyncHost, SyncStore } from '
 import { SyncRpcError } from '../sync/index.js';
 import { LlmSettingsError } from './errors.js';
 import {
+  parseChatSessionDelete,
+  parseChatSessionDeleteResult,
+  parseChatSessionFork,
+  parseChatSessionSummary,
+  parseChatSessionUpdate,
   parseProviderModelCuration,
   parseProviderSnapshotResult,
   parseProviderTypesResult,
+  parseTaskCancelRequest,
   parseTaskCancelResult,
   parseTaskQueryResult,
   parseTaskSubmitRequest,
@@ -106,6 +117,9 @@ export const LLM_SETTINGS_ACTIONS = [
   'submitTask',
   'getTask',
   'cancelTask',
+  'updateChatSession',
+  'forkChatSession',
+  'deleteChatSession',
 ] as const;
 export type LlmSettingsAction = (typeof LLM_SETTINGS_ACTIONS)[number];
 
@@ -156,6 +170,9 @@ export interface LlmSettingsResults {
   submitTask: TaskSubmitResponse;
   getTask: { task: TaskRecord };
   cancelTask: { taskId: string; status: TaskStatus; cancelled: boolean };
+  updateChatSession: ChatSessionSummary;
+  forkChatSession: ChatSessionSummary;
+  deleteChatSession: ChatSessionDeleteResult;
 }
 
 export interface LlmSettingsClientOptions {
@@ -537,8 +554,44 @@ export class LlmSettingsClient {
     return this.request('getTask', { taskId: requireCommandId(taskId, 'taskId') });
   }
 
-  async cancelTask(taskId: string): Promise<LlmSettingsResults['cancelTask']> {
-    return this.request('cancelTask', { taskId: requireCommandId(taskId, 'taskId') });
+  async cancelTask(taskId: string, chatStop?: boolean): Promise<LlmSettingsResults['cancelTask']> {
+    const validated = validateCommandInput(() =>
+      parseTaskCancelRequest({
+        taskId: requireCommandId(taskId, 'taskId'),
+        ...(chatStop !== undefined ? { chatStop } : {}),
+      }),
+    );
+    return this.request(
+      'cancelTask',
+      validated.chatStop === true
+        ? { taskId: validated.taskId, chatStop: true }
+        : { taskId: validated.taskId },
+    );
+  }
+
+  async updateChatSession(
+    update: ChatSessionUpdate,
+  ): Promise<LlmSettingsResults['updateChatSession']> {
+    return this.request(
+      'updateChatSession',
+      validateCommandInput(() => parseChatSessionUpdate(update)),
+    );
+  }
+
+  async forkChatSession(fork: ChatSessionFork): Promise<LlmSettingsResults['forkChatSession']> {
+    return this.request(
+      'forkChatSession',
+      validateCommandInput(() => parseChatSessionFork(fork)),
+    );
+  }
+
+  async deleteChatSession(
+    deletion: ChatSessionDelete,
+  ): Promise<LlmSettingsResults['deleteChatSession']> {
+    return this.request(
+      'deleteChatSession',
+      validateCommandInput(() => parseChatSessionDelete(deletion)),
+    );
   }
 }
 
@@ -558,6 +611,12 @@ function validateResultForAction<A extends LlmSettingsAction>(
     }
     if (action === 'cancelTask') {
       return parseTaskCancelResult(result) as LlmSettingsResults[A];
+    }
+    if (action === 'updateChatSession' || action === 'forkChatSession') {
+      return parseChatSessionSummary(result) as LlmSettingsResults[A];
+    }
+    if (action === 'deleteChatSession') {
+      return parseChatSessionDeleteResult(result) as LlmSettingsResults[A];
     }
     if (
       action === 'setProviderConfig' ||
@@ -630,6 +689,19 @@ export {
   type LlmTaskWaitOptions,
 } from './tasks.js';
 export {
+  chatSessionsReducer,
+  chatTranscriptReducer,
+  createChatSessionsReducer,
+  createChatTranscriptReducer,
+  openChatSessionsStream,
+  openChatTranscriptStream,
+  type ChatHistoryReducerOptions,
+  type ChatHistoryStream,
+  type ChatSessionsReducer,
+  type ChatTranscriptReducer,
+  type ChatTranscriptState,
+} from './chat-history.js';
+export {
   createTaskContentReducer,
   openTaskContentStream,
   parseTaskContentDelta,
@@ -646,6 +718,17 @@ export type { AsyncKeyValueStorage, ManagedSyncPersistence } from '../sync/index
 export type {
   CallerGrants,
   CatalogModel,
+  ChatMessage,
+  ChatSessionDelete,
+  ChatSessionDeleteResult,
+  ChatSessionFork,
+  ChatSessionSummary,
+  ChatSessionUpdate,
+  ChatSessionsEvent,
+  ChatSessionsSnapshot,
+  ChatTranscriptEvent,
+  ChatTranscriptSnapshot,
+  ChatTurn,
   PermissionRequest,
   PermissionResponse,
   PermissionResolution,

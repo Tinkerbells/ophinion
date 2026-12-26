@@ -43,6 +43,7 @@ interface ShellDemoProps {
   readonly initialModels?: readonly ModelOption[];
   readonly initialSelection?: ModelSelection;
   readonly initialSessionsStatus?: 'ready' | 'loading' | 'error';
+  readonly savedHistory?: boolean;
   readonly loadingModels?: boolean;
   readonly scheduledSwitch?: boolean;
 }
@@ -107,6 +108,78 @@ function previewSendBlock(
   return draft.trim() ? null : 'Type a message before sending.';
 }
 
+const LOCAL_SESSION = { id: 'local', title: 'Unsent notes' };
+const SAVED_HISTORY = [...DEFAULT_SESSIONS, LOCAL_SESSION];
+const ARCHIVE = { id: 'archive', title: 'Number theory' };
+const RESTORED_MESSAGES: readonly ShellMessage[] = [
+  { id: 'earliest-question', role: 'learner', text: 'Which skill should I review?' },
+  { id: 'earliest-answer', role: 'assistant', text: 'Start with factoring quadratic expressions.' },
+  { id: 'saved-question', role: 'learner', text: 'Can we review factoring?' },
+  {
+    id: 'saved-answer',
+    role: 'assistant',
+    text: 'Start with the common factor.',
+    status: 'stopped',
+  },
+];
+
+function isPreviewSaved(id: string) {
+  return id === ARCHIVE.id || DEFAULT_SESSIONS.some((session) => session.id === id);
+}
+
+// Fail the first request so the same story exercises retry, loading, and exhaustion.
+function useHistoryPage() {
+  const [state, setState] = useState<'idle' | 'loading' | 'failed' | 'done'>('idle');
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  return {
+    hasOlder: state !== 'done',
+    loading: state === 'loading',
+    error: state === 'failed' ? 'Check the connection and try again.' : null,
+    load(append: () => void) {
+      if (state === 'loading' || state === 'done') return;
+      setState('loading');
+      timer.current = window.setTimeout(() => {
+        if (state === 'idle') {
+          setState('failed');
+          return;
+        }
+        append();
+        setState('done');
+      }, 400);
+    },
+  };
+}
+
+function usePreviewHistory(
+  enabled: boolean,
+  activeId: string,
+  appendSession: () => void,
+  prependMessages: () => void,
+) {
+  const sessionPage = useHistoryPage();
+  const messagePage = useHistoryPage();
+  if (!enabled) return {};
+  return {
+    sidebar: {
+      isSavedSession: isPreviewSaved,
+      hasOlderSessions: sessionPage.hasOlder,
+      loadingOlderSessions: sessionPage.loading,
+      olderSessionsError: sessionPage.error,
+      onLoadOlderSessions: () => sessionPage.load(appendSession),
+    },
+    workspace:
+      activeId === 'algebra'
+        ? {
+            hasOlderMessages: messagePage.hasOlder,
+            loadingOlderMessages: messagePage.loading,
+            olderMessagesError: messagePage.error,
+            onLoadOlderMessages: () => messagePage.load(prependMessages),
+          }
+        : undefined,
+  };
+}
+
 const ShellDemoContent = observer(function ShellDemoContent({
   initialSidebarOpen,
   initialContextRequested,
@@ -117,6 +190,7 @@ const ShellDemoContent = observer(function ShellDemoContent({
   initialModels = [READY_MODEL, SECOND_MODEL, UNAVAILABLE_MODEL],
   initialSelection = { modelId: 'model-a', reasoningLevel: 'medium' },
   initialSessionsStatus = 'ready',
+  savedHistory = false,
   loadingModels = false,
   scheduledSwitch = false,
 }: ShellDemoProps) {
@@ -139,6 +213,7 @@ const ShellDemoContent = observer(function ShellDemoContent({
   const [search, setSearch] = useState('');
   const [sessions, setSessions] = useState(initialSessions);
   const [sessionsStatus, setSessionsStatus] = useState(initialSessionsStatus);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [shell] = useState(() => {
     const model = new ShellModel();
     model.updateModelCatalog(initialModels);
@@ -151,6 +226,16 @@ const ShellDemoContent = observer(function ShellDemoContent({
   const [threads, setThreads] = useState<Record<string, readonly ShellMessage[]>>(() => ({
     [initialSessions[0]?.id ?? '']: initialMessages,
   }));
+  const history = usePreviewHistory(
+    savedHistory,
+    activeId,
+    () => setSessions((rows) => [...rows, ARCHIVE]),
+    () =>
+      setThreads((current) => ({
+        ...current,
+        algebra: [...RESTORED_MESSAGES, ...(current.algebra ?? [])],
+      })),
+  );
   const messages = threads[activeId] ?? [];
   function appendMessage(message: ShellMessage) {
     setThreads((current) => ({ ...current, [activeId]: [...(current[activeId] ?? []), message] }));
@@ -233,6 +318,24 @@ const ShellDemoContent = observer(function ShellDemoContent({
     closeSidebarIfCompact();
   }
 
+  function finishRemoteTurn() {
+    setSessions((current) => [
+      { id: 'cells', title: 'Cell respiration', busy: false },
+      ...current.filter(({ id }) => id !== 'cells'),
+    ]);
+  }
+
+  async function deleteSession(id: string) {
+    if (!deleteError) {
+      setDeleteError('The session could not be deleted. Try again.');
+      return false;
+    }
+    setDeleteError(null);
+    setSessions((current) => current.filter((row) => row.id !== id));
+    if (activeId === id) setActiveId('');
+    return true;
+  }
+
   function openContext(): void {
     if (!sidebarOpen) setOverlay('context');
     setContextRequested(true);
@@ -294,6 +397,9 @@ const ShellDemoContent = observer(function ShellDemoContent({
           onSearchChange={setSearch}
           status={sessionsStatus}
           onRetry={() => setSessionsStatus('ready')}
+          {...history.sidebar}
+          onDeleteSession={deleteSession}
+          deleteError={deleteError}
           destinations={destinations}
         />
       }
@@ -347,14 +453,26 @@ const ShellDemoContent = observer(function ShellDemoContent({
           key={activeId}
           title={activeSession?.title ?? 'New session'}
           messages={messages}
+          {...history.workspace}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
           actions={
-            <IconButton
-              label="Context"
-              icon={<PanelRight size={metrics.iconSize.md} color={colors.foregroundMuted} />}
-              onPress={openContext}
-            />
+            savedHistory ? (
+              <Button
+                variant="quiet"
+                size="sm"
+                disabled={!sessions.some((row) => row.id === 'cells' && row.busy)}
+                onPress={finishRemoteTurn}
+              >
+                Finish turn
+              </Button>
+            ) : (
+              <IconButton
+                label="Context"
+                icon={<PanelRight size={metrics.iconSize.md} color={colors.foregroundMuted} />}
+                onPress={openContext}
+              />
+            )
           }
           modelSelector={
             <ModelSelector
@@ -856,6 +974,17 @@ export const UnavailableModel: Story = {
   ),
 };
 
+export const SavedHistory: Story = {
+  render: () => (
+    <ShellDemo
+      savedHistory
+      initialSessions={SAVED_HISTORY}
+      initialMessages={LONG_MESSAGES}
+      initialContextRequested={false}
+    />
+  ),
+};
+
 export const HistoryLoading: Story = {
   render: () => (
     <ShellDemo
@@ -873,6 +1002,8 @@ export const HistoryError: Story = {
       initialSidebarOpen={true}
       initialContextRequested={false}
       initialSessionsStatus="error"
+      savedHistory
+      initialSessions={SAVED_HISTORY}
     />
   ),
 };

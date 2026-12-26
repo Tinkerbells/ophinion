@@ -46,20 +46,20 @@ export type Appearance = 'system' | 'light' | 'dark' | 'paper';
 
 const lightBases = {
   surface0: '#ffffff',
-  surface1: '#fafafa',
-  sidebar: '#fafafa',
-  foreground: '#0a0a0a',
-  accent: '#171717',
-  border: '#e5e5e5',
+  surface1: '#f7f7f7',
+  sidebar: '#f7f7f7',
+  foreground: '#1c1c1c',
+  accent: '#2154b8',
+  border: '#ebebeb',
 } as const;
 
 const lightStates = deriveNeutralColors('light', lightBases);
 
-/** Minimal Neutral light appearance with neutral ink, navigation and action colors. */
+/** Notion-inspired surfaces with blue adjusted for pressed-state contrast. */
 export const light: Colors = {
   surface0: lightBases.surface0,
   surface1: lightBases.surface1,
-  surface2: '#f5f5f5',
+  surface2: '#f1f1f1',
   sidebar: lightBases.sidebar,
   sidebarHover: lightStates.sidebarHover,
   sidebarSelected: lightStates.sidebarSelected,
@@ -69,17 +69,17 @@ export const light: Colors = {
   foreground: lightBases.foreground,
   foregroundMuted: '#555555',
   accent: lightBases.accent,
-  onAccent: '#fafafa',
+  onAccent: '#ffffff',
   accentSoft: lightStates.accentSoft,
   interactionPressed: lightStates.interactionPressed,
   border: lightBases.border,
   borderControl: '#737373',
   borderFocus: lightStates.borderFocus,
-  statusSuccess: '#2E6B45',
+  statusSuccess: '#285f3e',
   statusDanger: '#A23A32',
   stop: '#dc2626',
   onStop: '#ffffff',
-  statusWarning: '#7B5A10',
+  statusWarning: '#70500b',
   backdrop: '#0a0a0a',
   ocean: '#2F7074',
   mist: '#CDDCD7',
@@ -89,21 +89,21 @@ export const light: Colors = {
 };
 
 const darkBases = {
-  surface0: '#0a0a0a',
-  surface1: '#171717',
-  sidebar: '#171717',
-  foreground: '#fafafa',
-  accent: '#e5e5e5',
-  border: '#282828',
+  surface0: '#191919',
+  surface1: '#252525',
+  sidebar: '#202020',
+  foreground: '#f0efed',
+  accent: '#80bcff',
+  border: '#303030',
 } as const;
 
 const darkStates = deriveNeutralColors('dark', darkBases);
 
-/** Minimal Neutral dark appearance with reversed lightness and neutral interaction states. */
+/** Warm white ink and a brighter blue for dark surfaces. */
 export const dark: Colors = {
   surface0: darkBases.surface0,
   surface1: darkBases.surface1,
-  surface2: '#262626',
+  surface2: '#353535',
   sidebar: darkBases.sidebar,
   sidebarHover: darkStates.sidebarHover,
   sidebarSelected: darkStates.sidebarSelected,
@@ -111,16 +111,16 @@ export const dark: Colors = {
   composer: darkStates.composer,
   composerBorder: darkStates.composerBorder,
   foreground: darkBases.foreground,
-  foregroundMuted: '#bdbdbd',
+  foregroundMuted: '#c6c6c6',
   accent: darkBases.accent,
-  onAccent: '#171717',
+  onAccent: '#191919',
   accentSoft: darkStates.accentSoft,
   interactionPressed: darkStates.interactionPressed,
   border: darkBases.border,
-  borderControl: '#8a8a8a',
+  borderControl: '#949494',
   borderFocus: darkStates.borderFocus,
   statusSuccess: '#70C98E',
-  statusDanger: '#F08C82',
+  statusDanger: '#ff9e95',
   stop: '#dc2626',
   onStop: '#ffffff',
   statusWarning: '#E2B360',
@@ -211,6 +211,7 @@ export const typography = {
     body: 16,
     bodyLarge: 18,
     title: 14,
+    pageTitle: 22,
   },
   lineHeight: {
     caption: 16,
@@ -218,6 +219,7 @@ export const typography = {
     body: 24,
     bodyLarge: 28,
     title: 20,
+    pageTitle: 28,
   },
   fontWeight: {
     regular: '400',
@@ -252,3 +254,17 @@ export const shellMetrics = {
   minCenterWidth: 400,
   minWorkspaceBodyWidth: 360,
 } as const;
+
+export type FontChoice = { family: string; size: number };
+export const defaultFonts = {
+  interface: { family: '', size: 16 },
+  prompt: { family: '', size: 14 },
+  code: { family: '', size: 13 },
+  separate: false,
+  wrap: true,
+  smoothing: false,
+};
+export type FontPreferences = typeof defaultFonts;
+export type FontRole = 'interface' | 'prompt' | 'code';
+
+export { SYNTAX_ROLE_TOKENS, syntaxColors, type SyntaxColors } from './syntax.ts';

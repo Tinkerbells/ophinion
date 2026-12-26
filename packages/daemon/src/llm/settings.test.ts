@@ -19,6 +19,7 @@ import type {
   TaskSubmitRequest,
   ToolDefinition,
 } from '@ophinion/protocol/llm';
+import { ChatStoreError } from './chat-store.js';
 import { ConfigStore } from './config.js';
 import { GrantStore } from './grants.js';
 import { McpManager, type McpServerEntry } from './mcp.js';
@@ -1153,6 +1154,86 @@ describe('LLM settings permissions, tasks and error boundaries', () => {
         await unsupported.router.flush();
         await unsupported.projections.closeAndDrain();
         await unsupported.engine.shutdown();
+      }
+    } finally {
+      await h.router.flush();
+      await h.projections.closeAndDrain();
+      await h.engine.shutdown();
+    }
+  });
+
+  test('limits chat queries to the submitted turn and distinguishes explicit Stop after ownership checks', async () => {
+    const h = await createHarness();
+    const stops: string[] = [];
+    const chat = {
+      sessionId: 'session',
+      turnId: 'turn',
+      learnerMessageId: 'learner',
+      assistantMessageId: 'assistant',
+      create: false,
+      modelId: 'cfg/model',
+    };
+    const task = taskRecord('turn-task', 'local', 'running');
+    const message = { role: 'user' as const, content: 'next question' };
+    task.request = {
+      chat,
+      messages: [
+        ...Array.from({ length: 40 }, () => ({
+          role: 'assistant' as const,
+          content: 'x'.repeat(32000),
+        })),
+        message,
+      ],
+    };
+    h.tasks.set(task.id, task);
+    h.deps.chat = {
+      async stop(id, cancel) {
+        stops.push(id);
+        return cancel();
+      },
+      update() {
+        throw new ChatStoreError('conflict', 'private diagnostic');
+      },
+      fork() {
+        throw new ChatStoreError('internal', 'private diagnostic');
+      },
+      delete() {
+        throw new ChatStoreError('not_found', 'private diagnostic');
+      },
+    };
+    try {
+      const taskId = task.id;
+      const result = await expectOk(await h.call(request('getTask', { taskId })));
+      expect(result).toMatchObject({ task: { request: { chat, messages: [message] } } });
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(1024 * 1024);
+      expect(task.request.messages).toHaveLength(41);
+      const stop = request('cancelTask', { taskId, chatStop: true });
+      expect((await h.call(stop, { callerId: 'other' })).error?.code).toBe('not_found');
+      expect(
+        (await h.call(request('cancelTask', { taskId, chatStop: 'yes' } as never))).error?.code,
+      ).toBe('invalid_request');
+      expect(stops).toEqual([]);
+      expect(h.cancelled).toEqual([]);
+      for (const [id, args] of [
+        ['ordinary', {}],
+        ['false', { chatStop: false }],
+      ] as const) {
+        h.tasks.set(id, { ...task, id });
+        await expectOk(await h.call(request('cancelTask', { taskId: id, ...args })));
+      }
+      await expectOk(await h.call(stop));
+      await expectOk(await h.call(stop));
+      expect(stops).toEqual([taskId]);
+      expect(h.cancelled).toEqual(['ordinary', 'false', taskId]);
+      const { sessionId, modelId } = chat;
+      for (const [command, code] of [
+        [request('updateChatSession', { sessionId, modelId }), 'conflict'],
+        [request('forkChatSession', { sessionId, messageId: 'learner' }), 'internal'],
+        [request('deleteChatSession', { sessionId }), 'not_found'],
+      ] as const) {
+        const response = await h.call(command);
+        expect(response.error?.code).toBe(code);
+        expect(JSON.stringify(response)).not.toContain('private diagnostic');
       }
     } finally {
       await h.router.flush();

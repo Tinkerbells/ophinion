@@ -19,8 +19,12 @@ import {
   chooseModel,
   newChatSession,
   openDestination,
+  openSidebar,
+  reconnectChat,
   sendMessage,
+  sessionRow,
   transcriptMessage,
+  waitForSessionRoute,
 } from './llm-helpers';
 import { observeNetwork } from './practice-fixtures';
 
@@ -39,7 +43,7 @@ test('Models connection states, provider CRUD, secret presence, test/refresh and
 
   await page.goto('/settings/models');
   await expect(page.getByRole('heading', { name: 'Model configuration' })).toBeVisible();
-  await expect(page.getByText('Disconnected', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('connection-status')).toHaveText('Disconnected');
   await expect(page.getByRole('textbox', { name: 'Daemon endpoint' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Daemon endpoint' })).toHaveValue('');
   await expect(page.getByText('No model providers are connected yet.')).toBeVisible();
@@ -51,7 +55,7 @@ test('Models connection states, provider CRUD, secret presence, test/refresh and
   const failed = page.getByRole('alert').filter({ hasText: 'Connection failed' });
   await expect(failed).toContainText('Authentication failed');
   await expect(page.getByLabel('Access token', { exact: true })).toHaveValue('');
-  await expect(page.getByText('Connected', { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId('connection-status')).not.toHaveText('Connected');
   await observation.expectNoCredentialLeak(wrongToken);
 
   // Valid connection shows the loading state while provider sync is held, then the empty state.
@@ -62,9 +66,9 @@ test('Models connection states, provider CRUD, secret presence, test/refresh and
   await expect(page.getByRole('progressbar', { name: 'Loading providers' })).toBeVisible();
   await expect(page.getByLabel('Access token', { exact: true })).toHaveCount(0);
   providerRoute.release();
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
   await expect(page.getByText('No providers configured', { exact: true })).toBeVisible();
-  await expect(page.getByText('No providers are configured yet.')).toBeVisible();
+  await expect(page.getByText('Add a provider to make models available in chat.')).toBeVisible();
   await observation.expectNoCredentialLeak(daemon.token);
 
   // Add an OpenAI-compatible provider with a write-only secret through the metadata-driven form.
@@ -187,7 +191,6 @@ test('Models connection states, provider CRUD, secret presence, test/refresh and
   });
 
   // Default route form validates, saves and is used by un-routed daemon tasks.
-  await page.getByRole('button', { name: 'Default route', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Default route', exact: true })).toBeVisible();
   const providerSelect = page.getByRole('button', { name: /^Default provider:/ });
   const saveRoute = page.getByRole('button', { name: 'Save default route', exact: true });
@@ -266,7 +269,7 @@ test('chat sends multi-turn replies per session with picker states, explicit cha
     await page.getByRole('textbox', { name: 'Daemon endpoint' }).fill(daemon.endpoint);
     await page.getByLabel('Access token', { exact: true }).fill(daemon.token);
     await page.getByRole('button', { name: 'Connect', exact: true }).click();
-    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('connection-status')).toHaveText('Connected');
     await expect(page.getByText('No providers configured', { exact: true })).toBeVisible();
 
     await openDestination(page, 'Session workspace');
@@ -349,7 +352,7 @@ test('chat sends multi-turn replies per session with picker states, explicit cha
     // Missing chat grant fails safely, restores the draft and offers explicit Allow chat in Models.
     await message.fill('First question');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
-    await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+    const firstSessionId = await waitForSessionRoute(page);
     const grantAlert = page.getByRole('alert').filter({ hasText: 'Message not sent' });
     await expect(grantAlert).toContainText(
       'Chat access is not granted yet. Open Models and choose Allow chat, then try again.',
@@ -361,7 +364,10 @@ test('chat sends multi-turn replies per session with picker states, explicit cha
     await openDestination(page, 'Models');
     await expect(page.getByText('Chat access needed', { exact: true })).toBeVisible();
     await expect(
-      page.getByRole('alert').filter({ hasText: 'Chat access is not granted' }),
+      page
+        .getByRole('dialog', { name: 'Settings / Models' })
+        .getByRole('alert')
+        .filter({ hasText: 'Chat access is not granted' }),
     ).toContainText(
       'Chat stays blocked until this local client receives explicit generation access.',
     );
@@ -397,7 +403,7 @@ test('chat sends multi-turn replies per session with picker states, explicit cha
     ]);
 
     // Per-session model selection routes to that session's provider/model and keeps transcripts.
-    await newChatSession(page);
+    const secondSessionId = await newChatSession(page);
     await expect(page.getByRole('heading', { name: 'New session', exact: true })).toBeVisible();
     await chooseModel(page, 'Beta Model');
     await sendMessage(page, 'Other session question');
@@ -412,8 +418,8 @@ test('chat sends multi-turn replies per session with picker states, explicit cha
     });
     await message.fill('Draft kept in session two');
 
-    await page.locator('[data-testid="session-row-local-session-1"]').click();
-    await expect(page.getByRole('heading', { name: 'New session', exact: true })).toBeVisible();
+    await sessionRow(page, firstSessionId).click();
+    await expect(page.getByRole('heading', { name: 'First question', exact: true })).toBeVisible();
     await expect(transcriptMessage(page, 'You', 'First question')).toBeVisible();
     await expect(transcriptMessage(page, 'Assistant', 'Reply to: Second question')).toBeVisible();
     await expect(
@@ -421,7 +427,7 @@ test('chat sends multi-turn replies per session with picker states, explicit cha
     ).toBeVisible();
     await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('');
 
-    await page.locator('[data-testid="session-row-local-session-2"]').click();
+    await sessionRow(page, secondSessionId).click();
     await expect(transcriptMessage(page, 'You', 'Other session question')).toBeVisible();
     await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue(
       'Draft kept in session two',
@@ -430,20 +436,40 @@ test('chat sends multi-turn replies per session with picker states, explicit cha
       page.getByRole('button', { name: 'Model: Beta Model', exact: true }),
     ).toBeVisible();
 
+    const emptyId = await newChatSession(page);
+    await sessionRow(page, secondSessionId).click();
+    await expect(message).toHaveValue('Draft kept in session two');
+    await page.reload();
+    await expect(page.getByRole('alert').first()).toBeVisible();
+    await expect(transcriptMessage(page, 'You', 'Other session question')).toHaveCount(0);
+    await openSidebar(page);
+    await expect(page.getByText('Session history unavailable', { exact: true })).toBeVisible();
+    await expect(page.getByText('No sessions yet', { exact: true })).toHaveCount(0);
+    await reconnectChat(page, daemon);
+    await expect(transcriptMessage(page, 'You', 'Other session question')).toBeVisible();
+    await expect(sessionRow(page, emptyId)).toHaveCount(0);
+    await expect(sessionRow(page, firstSessionId)).toContainText('First question');
+    await expect(sessionRow(page, secondSessionId)).toContainText('Other session question');
+    await sessionRow(page, firstSessionId).click();
+    await expect(transcriptMessage(page, 'You', 'First question')).toBeVisible();
+    await expect(transcriptMessage(page, 'Assistant', 'Reply to: Second question')).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Model: Alpha Model', exact: true }),
+    ).toBeVisible();
+    await sessionRow(page, secondSessionId).click();
+    await expect(transcriptMessage(page, 'You', 'Other session question')).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('');
+    await expect(
+      page.getByRole('button', { name: 'Model: Beta Model', exact: true }),
+    ).toBeVisible();
     const sensitive = [
       FAKE_PROVIDER_SECRET,
       ...FAKE_PROVIDER_RAW_BODY.split(' ').filter((part) => part.length > 8),
     ];
-    await observation.expectNoExternal([baseOrigin], daemon.endpoint);
+    observation.expectNoExternal([baseOrigin], daemon.endpoint);
     await observation.expectNoCredentialLeak(daemon.token);
     await expectNoLeaks(page, observation, sensitive);
     await expectNoLeaksInDaemonLog(daemon.dataDir, [daemon.token, ...sensitive]);
-
-    // Reloading does not present completed transcripts as saved history.
-    await page.reload();
-    await expect(page.getByRole('alert').filter({ hasText: 'Session not found' })).toBeVisible();
-    await expect(transcriptMessage(page, 'You', 'First question')).toHaveCount(0);
-    await expect(transcriptMessage(page, 'Assistant', 'Reply to: First question')).toHaveCount(0);
   } finally {
     await broken.close();
   }
@@ -473,19 +499,20 @@ test('chat stops and cancels in-flight work, retries without duplicate messages,
   await page.getByRole('textbox', { name: 'Daemon endpoint' }).fill(daemon.endpoint);
   await page.getByLabel('Access token', { exact: true }).fill(daemon.token);
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
   await expect(page.getByTestId('provider-row-http-main')).toContainText('Ready');
 
   await openDestination(page, 'Session workspace');
   const message = page.getByRole('textbox', { name: 'Message' });
+  await openSidebar(page);
   await sendMessage(page, 'Hold: stopped reply');
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  const stoppedSessionId = await waitForSessionRoute(page);
   await provider.waitForChatRequests(1);
   const stop = page.getByRole('button', { name: 'Stop', exact: true });
   const send = page.getByRole('button', { name: 'Send', exact: true });
   await expect(stop).toBeVisible();
   await expect(send).toHaveCount(0);
-  await expect(page.locator('[data-testid="session-row-local-session-1"]')).toContainText('Busy');
+  await expect(sessionRow(page, stoppedSessionId)).toContainText('Busy');
 
   // Busy sessions accept drafts while Stop replaces Send and no second turn is dispatched.
   await message.fill('Next draft while waiting');
@@ -568,9 +595,34 @@ test('chat stops and cancels in-flight work, retries without duplicate messages,
   const removeDialog = page.getByRole('dialog', { name: 'Remove provider' });
   await expect(removeDialog).toBeVisible();
   await expect(removeDialog).toContainText('Remove Fake Main?');
+  await expect(removeDialog).toContainText('Saved chat transcripts remain in history.');
   await removeDialog.getByRole('button', { name: 'Remove provider', exact: true }).click();
   await expect(page.getByTestId('provider-row-http-main')).toHaveCount(0);
-  await expect(page.getByText('No providers are configured yet.')).toBeVisible();
+  await expect(page.getByText('Add a provider to make models available in chat.')).toBeVisible();
+
+  // The missing selection must survive a cold read, even with no provider left in the catalog.
+  await openDestination(page, 'Session workspace');
+  await page.reload();
+  await reconnectChat(page, daemon);
+  await expect(sessionRow(page, stoppedSessionId)).toContainText('FailOnce: retry question');
+  await expect(page.getByRole('article')).toHaveCount(2);
+  await expect(
+    transcriptMessage(page, 'Assistant', 'Reply to: FailOnce: retry question'),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Model: http-main/alpha, unavailable', exact: true }),
+  ).toBeVisible();
+  await expect(
+    page
+      .getByText('The selected model is no longer configured. Choose another model.', {
+        exact: true,
+      })
+      .first(),
+  ).toBeVisible();
+  await expect(message).toHaveValue('');
+  await message.fill('No dispatch after removal');
+  await expect(send).toBeDisabled();
+  expect(provider.chatRequests).toHaveLength(requestsBeforeBlocked);
 
   const sensitive = [
     FAKE_PROVIDER_SECRET,

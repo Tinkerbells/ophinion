@@ -6,3 +6,5 @@ export * from './row';
 export * from './select';
 export * from './selection';
 export * from './switch';
+export * from './appearance';
+export * from './font-settings';

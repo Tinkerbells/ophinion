@@ -13,7 +13,7 @@ export function useComposerFocusShortcut(
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
       if (event.key === 'Escape' && expanded && onExitExpanded !== undefined) {
         event.preventDefault();
         onExitExpanded();

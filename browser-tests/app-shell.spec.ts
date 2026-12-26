@@ -1,6 +1,16 @@
-import { expect, test } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { connectLlm, expect, test } from './llm-fixtures';
 
-const DARK_SURFACE = 'rgb(10, 10, 10)';
+async function newSessionRoute(page: Page, previous = '') {
+  await expect(page).toHaveURL(
+    (url) => /^\/sessions\/[^/]+$/.test(url.pathname) && url.href !== previous,
+  );
+  const url = page.url();
+  const id = new URL(url).pathname.split('/').at(-1);
+  return { url, row: `session-row-${id}` };
+}
+
+const DARK_SURFACE = 'rgb(25, 25, 25)';
 
 test('default route shows direct entry and preserves the home draft across configuration', async ({
   page,
@@ -29,7 +39,7 @@ test('default route shows direct entry and preserves the home draft across confi
   await page.getByRole('button', { name: 'Show sidebar' }).click();
   const nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
   await expect(nav).toBeVisible();
-  await expect(nav.getByText('No sessions yet')).toBeVisible();
+  await expect(nav.getByText('Session history unavailable')).toBeVisible();
   // Measure the content box without the divider or the in-flight drawer transform.
   await expect(nav).toHaveCSS('width', '319px');
 
@@ -46,19 +56,19 @@ test('default route shows direct entry and preserves the home draft across confi
   });
   await expect(page.getByRole('button', { name: /Remove.*lesson.txt/ })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
-  await expect(nav.getByText('No sessions yet')).toBeVisible();
+  await expect(nav.getByText('Session history unavailable')).toBeVisible();
 
   await page.getByRole('button', { name: 'Configure', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/models$/);
   await expect(page.getByRole('heading', { name: 'Model configuration' })).toBeVisible();
   await expect(page.getByText(/No model providers are connected yet/i)).toBeVisible();
-  await page.getByRole('button', { name: 'Back to session workspace' }).click();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
 
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole('heading', { name: 'Session workspace' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('Draft for next time');
   await expect(page.getByRole('button', { name: /Remove.*lesson.txt/ })).toBeVisible();
-  await expect(nav.getByText('No sessions yet')).toBeVisible();
+  await expect(nav.getByText('Session history unavailable')).toBeVisible();
   expect(calls).toEqual([]);
 });
 
@@ -72,24 +82,24 @@ test('session selection preserves per-session drafts and compact overlay closes 
   const nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
 
   await nav.getByTestId('new-session').click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  const first = await newSessionRoute(page);
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('');
   await nav.getByTestId('new-session').click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-2$/);
+  const second = await newSessionRoute(page, first.url);
   const message = page.getByRole('textbox', { name: 'Message' });
   await expect(message).toHaveValue('');
   await message.fill('Second session draft');
 
-  const firstRow = nav.locator('[data-testid="session-row-local-session-1"]');
-  const secondRow = nav.locator('[data-testid="session-row-local-session-2"]');
+  const firstRow = nav.getByTestId(first.row);
+  const secondRow = nav.getByTestId(second.row);
   await expect(firstRow).toBeVisible();
   await expect(secondRow).toBeVisible();
   await firstRow.click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await expect(page).toHaveURL(first.url);
   await expect(message).toHaveValue('');
 
   await secondRow.click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-2$/);
+  await expect(page).toHaveURL(second.url);
   await expect(message).toHaveValue('Second session draft');
 
   await nav.getByRole('button', { name: 'Search sessions' }).click();
@@ -114,9 +124,9 @@ test('session selection preserves per-session drafts and compact overlay closes 
 
   await page.getByRole('button', { name: 'Show sidebar' }).click();
   await expect(overlay).toBeVisible();
-  await overlay.locator('[data-testid="session-row-local-session-1"]').click();
+  await overlay.getByTestId(first.row).click();
   await expect(overlay).toHaveCount(0);
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await expect(page).toHaveURL(first.url);
   await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
 });
 
@@ -137,7 +147,7 @@ test('keyboard shortcuts open sidebar, focus search, start a session and focus m
 
   await page.getByRole('heading', { name: 'Session workspace' }).click();
   await page.keyboard.press('Control+Shift+O');
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  const first = await newSessionRoute(page);
   await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
   const message = page.getByRole('textbox', { name: 'Message' });
   await expect(message).toBeFocused();
@@ -146,7 +156,7 @@ test('keyboard shortcuts open sidebar, focus search, start a session and focus m
   await page.keyboard.press('Control+b');
   await expect(nav).toBeVisible();
   await page.keyboard.press('Control+Shift+O');
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await expect(page).toHaveURL(first.url);
   await expect(message).toHaveValue('Keep typing');
 
   await page.getByRole('heading', { name: 'New session' }).click();
@@ -170,10 +180,10 @@ test('compact keyboard-only navigation searches and selects a session', async ({
   const nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
   await page.getByRole('heading', { name: 'Session workspace' }).click();
   await page.keyboard.press('Control+Shift+O');
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  const first = await newSessionRoute(page);
   await page.getByRole('heading', { name: 'New session' }).click();
   await page.keyboard.press('Control+Shift+O');
-  await expect(page).toHaveURL(/\/sessions\/local-session-2$/);
+  await newSessionRoute(page, first.url);
   await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
   await page.keyboard.press('Shift+Tab');
   await expect(page.getByRole('button', { name: 'Context', exact: true })).toBeFocused();
@@ -190,19 +200,19 @@ test('compact keyboard-only navigation searches and selects a session', async ({
   const search = overlay.getByRole('textbox', { name: 'Search sessions' });
   await expect(search).toBeFocused();
   await search.fill('New');
-  await expect(overlay.getByRole('button', { name: 'Reading' })).toBeVisible();
+  await expect(overlay.getByRole('button', { name: 'Settings' })).toBeVisible();
 
   for (let step = 0; step < 8; step += 1) {
     const focusedTestId = await page.evaluate(() =>
       document.activeElement?.getAttribute('data-testid'),
     );
-    if (focusedTestId === 'session-row-local-session-1') break;
+    if (focusedTestId === first.row) break;
     await page.keyboard.press('Tab');
   }
-  await expect(overlay.locator('[data-testid="session-row-local-session-1"]')).toBeFocused();
+  await expect(overlay.getByTestId(first.row)).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(overlay).toHaveCount(0);
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await expect(page).toHaveURL(first.url);
   await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
   await expect
     .poll(() =>
@@ -254,10 +264,12 @@ test('reading destination shares the shell, keeps session draft and reading them
   await page.getByRole('button', { name: 'Show sidebar' }).click();
   const nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
   await nav.getByRole('button', { name: 'New session' }).click();
+  const session = await newSessionRoute(page);
   await page.getByRole('textbox', { name: 'Message' }).fill('Keep this draft');
   await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
 
-  await nav.getByRole('button', { name: 'Reading' }).click();
+  await nav.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Reading', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/reading$/);
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
@@ -266,27 +278,34 @@ test('reading destination shares the shell, keeps session draft and reading them
   const dialog = page.getByRole('dialog', { name: 'Edit reading preferences' });
   await dialog.getByRole('radio', { name: 'Dark' }).click();
   await dialog.getByRole('button', { name: 'Apply' }).click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
 
-  await nav.getByRole('button', { name: 'Session workspace' }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page).toHaveURL(session.url);
   await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('Keep this draft');
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
 
-  await nav.getByRole('button', { name: 'Reading' }).click();
+  await nav.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Reading', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
   await expect(page.getByText('Dark', { exact: true }).first()).toBeVisible();
-  await nav.getByRole('button', { name: 'Session workspace' }).click();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('Keep this draft');
 });
 
 test('missing session link identifies the missing session and offers recovery', async ({
   page,
+  daemon,
 }) => {
   await page.setViewportSize({ width: 1000, height: 760 });
   await page.goto('/sessions/missing-session-link');
+  await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+  await page.getByRole('button', { name: 'Show sidebar' }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await connectLlm(page, daemon.endpoint, daemon.token);
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Session not found' })).toBeVisible();
   await expect(
     page.getByText(
@@ -296,7 +315,7 @@ test('missing session link identifies the missing session and offers recovery', 
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Start a new session' }).click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await newSessionRoute(page, new URL('/sessions/missing-session-link', page.url()).href);
   await expect(page.getByRole('heading', { name: 'New session' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Message' })).toBeVisible();
 });

@@ -1,8 +1,9 @@
 // New file (not derived from Paseo or T3 Code): reasoning block composed from the shared
-// disclosure primitive and semantic text tokens.
+// disclosure primitive, Markdown renderer and semantic text tokens.
 
 import { Disclosure } from '../controls/disclosure';
-import { Text } from '../layout';
+import { MarkdownRenderer } from '../markdown';
+import { useRevealedText } from './use-revealed-text';
 
 export const THINKING_LABEL = 'Thinking';
 export const REASONING_LABEL = 'Reasoning';
@@ -29,6 +30,7 @@ export function ReasoningBlock({
   expanded,
   onToggle,
 }: ReasoningBlockProps) {
+  const revealed = useRevealedText(reasoning, streaming ? 'streaming' : 'complete');
   if (reasoning.trim().length === 0) return null;
 
   return (
@@ -40,9 +42,7 @@ export function ReasoningBlock({
       onToggle={() => onToggle(messageId)}
       testID={`reasoning-${messageId}`}
     >
-      <Text variant="body" muted>
-        {reasoning}
-      </Text>
+      <MarkdownRenderer text={revealed} streaming={streaming} compact muted />
     </Disclosure>
   );
 }

@@ -6,7 +6,8 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { ActivityIndicator, Text as NativeText, View, type TextStyle } from 'react-native';
+import { InterfaceText as NativeText } from '../../../theme/fonts';
+import { ActivityIndicator, View, type TextStyle } from 'react-native';
 
 import { useReducedMotion } from '../../../motion';
 import { useTheme } from '../../../theme';
@@ -81,13 +82,15 @@ const BADGE_TONE_COLORS: Record<BadgeTone, keyof Colors> = {
 export interface StatusBadgeProps {
   label: string;
   tone?: StatusBadgeTone;
+  testID?: string;
 }
 
-export function StatusBadge({ label, tone }: StatusBadgeProps) {
+export function StatusBadge({ label, tone, testID }: StatusBadgeProps) {
   const colors = useTheme();
   const resolved = tone ?? 'neutral';
   return (
     <View
+      testID={testID}
       className={[
         'flex-row items-center rounded-sm border px-2 py-1',
         BADGE_TONE_CLASSES[resolved],

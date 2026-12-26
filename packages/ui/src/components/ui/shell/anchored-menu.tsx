@@ -13,7 +13,14 @@
  */
 
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Pressable, ScrollView, View, type LayoutChangeEvent, type ViewProps } from 'react-native';
+import {
+  Pressable,
+  ScrollView,
+  View,
+  type LayoutChangeEvent,
+  type ViewProps,
+  type ViewStyle,
+} from 'react-native';
 import Check from 'lucide-react-native/icons/check';
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
@@ -25,6 +32,7 @@ import { useSurfaceMotion } from './surface-motion';
 import { Text } from '../layout';
 import { AdaptiveModalSheet } from '../overlays';
 import { filterMenuOptions, type AnchoredMenuOptions } from './anchored-menu-model';
+import { anchoredMenuUsesPortal, AnchoredMenuPopover } from './anchored-menu-popover';
 
 export type { AnchoredMenuOption } from './anchored-menu-model';
 
@@ -36,8 +44,9 @@ export interface AnchoredMenuProps {
   options: AnchoredMenuOptions;
   value?: string;
   onSelect(value: string): void;
-  /** Extra controls rendered below the primary list when the adaptive sheet is used. */
+  /** Extra controls rendered above the primary list when the adaptive sheet is used. */
   sheetExtra?: ReactNode;
+  searchAction?: ReactNode;
   /** Shows a search field over label, description and group text. */
   searchable?: boolean;
   searchLabel?: string;
@@ -45,6 +54,8 @@ export interface AnchoredMenuProps {
   emptyMessage?: string;
   /** Fills the trigger host width, for form selects rather than toolbar triggers. */
   fullWidth?: boolean;
+  /** Horizontal padding and border between the trigger host and its fullWidth field frame. */
+  fullWidthInset?: number;
 }
 type KeyEvent = { key: string; preventDefault(): void; stopPropagation(): void };
 type FocusableNode = { focus?: () => void };
@@ -104,6 +115,7 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     searchPlaceholder,
     emptyMessage = 'No matches',
     fullWidth = false,
+    fullWidthInset = 0,
   } = props;
   const layout = useLayout();
   const { compact, controlHeight, height: viewportHeight, insets, keyboardInset, width } = layout;
@@ -111,6 +123,7 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
   const useSheet = compact;
   const dropdown = useSurfaceMotion(open && !useSheet);
   const rootRef = useRef<View>(null);
+  const menuRef = useRef<View>(null);
   const triggerHostRef = useRef<View>(null);
   const optionRefs = useRef<Array<FocusableNode | null>>([]);
   const [openUpward, setOpenUpward] = useState(true);
@@ -121,11 +134,14 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [anchor, setAnchor] = useState({ width: 0, height: 0 });
-  const menuWidth = Math.min(
-    Math.max(anchor.width, MENU_MIN_WIDTH),
-    MENU_MAX_WIDTH,
-    width - insets.left - insets.right - spacing[4],
-  );
+  const [popoverOrigin, setPopoverOrigin] = useState({ x: 0, y: 0, height: 0 });
+  const fieldInset = fullWidth ? fullWidthInset : 0;
+  const triggerWidth = Math.min(Math.max(anchor.width, MENU_MIN_WIDTH), MENU_MAX_WIDTH);
+  const popoverWidth = searchable ? MENU_MAX_WIDTH : triggerWidth;
+  const preferredMenuWidth = fullWidth
+    ? Math.max(anchor.width + 2 * fieldInset, MENU_MIN_WIDTH)
+    : popoverWidth;
+  const menuWidth = Math.min(preferredMenuWidth, width - insets.left - insets.right - spacing[4]);
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
   const [keyboardFocus, setKeyboardFocus] = useState(false);
   const [query, setQuery] = useState('');
@@ -248,9 +264,10 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     let cancelled = false;
     triggerHostRef.current?.measureInWindow((x, y, _width, height) => {
       if (cancelled) return;
+      setPopoverOrigin({ x, y, height });
       const safeTop = insets.top;
       const safeBottom = viewportHeight - insets.bottom - keyboardInset;
-      setOffset(Math.min(0, width - insets.right - spacing[2] - x - menuWidth));
+      setOffset(Math.min(0, width - insets.right - spacing[2] - (x - fieldInset) - menuWidth));
       const above = Math.max(0, y - safeTop - spacing[2]);
       const below = Math.max(0, safeBottom - y - height - spacing[2]);
       const openUp = below < MENU_MAX_HEIGHT && above > below;
@@ -276,13 +293,12 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
   useEffect(() => {
     if (!open || useSheet || typeof document === 'undefined') return undefined;
     const handlePointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return;
       const root = rootRef.current as unknown as { contains?: (node: Node) => boolean } | null;
-      const inside =
-        root !== null &&
-        typeof root.contains === 'function' &&
-        event.target instanceof Node &&
-        root.contains(event.target);
-      if (!inside) onCloseRef.current();
+      const menuNode = menuRef.current as unknown as { contains?: (node: Node) => boolean } | null;
+      const insideRoot = root?.contains?.(event.target) === true;
+      const insideMenu = menuNode?.contains?.(event.target) === true;
+      if (!insideRoot && !insideMenu) onCloseRef.current();
     };
     document.addEventListener('pointerdown', handlePointerDown, true);
     return () => document.removeEventListener('pointerdown', handlePointerDown, true);
@@ -375,6 +391,7 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     <View className={useSheet ? undefined : 'border-b border-border p-2'}>
       <SearchField
         label={resolvedSearchLabel}
+        labelAccessory={props.searchAction}
         value={query}
         onChangeText={setQuery}
         placeholder={searchPlaceholder}
@@ -391,46 +408,62 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
         </Text>
       </View>
     ) : null;
-  const menu = dropdown.present ? (
+  const menuPositionStyle: ViewStyle = anchoredMenuUsesPortal
+    ? ({
+        position: 'fixed',
+        backgroundColor: colors.surface0,
+        top: openUpward ? undefined : popoverOrigin.y + popoverOrigin.height + spacing[2],
+        bottom: openUpward ? viewportHeight - popoverOrigin.y + spacing[2] : undefined,
+        left: popoverOrigin.x - fieldInset + offset,
+        width: menuWidth,
+        zIndex: 2000,
+        boxShadow: '0 4px 16px rgba(0, 0, 0, 0.14)',
+        pointerEvents: open ? 'auto' : 'none',
+        transformOrigin: openUpward ? 'left bottom' : 'left top',
+      } as unknown as ViewStyle)
+    : {
+        position: 'absolute',
+        backgroundColor: colors.surface0,
+        top: openUpward ? undefined : anchor.height + spacing[2],
+        bottom: openUpward ? anchor.height + spacing[2] : undefined,
+        left: offset,
+        width: menuWidth,
+        zIndex: 20,
+        boxShadow: '0 4px 16px rgba(0, 0, 0, 0.14)',
+        pointerEvents: open ? 'auto' : 'none',
+        transformOrigin: openUpward ? 'left bottom' : 'left top',
+      };
+  const anchoredMenu = dropdown.present ? (
     <AnimatedView
-      {...listboxProps}
+      ref={menuRef}
+      {...({ role: 'listbox' } as unknown as ViewProps)}
       accessibilityLabel={label}
       aria-hidden={!open}
       className="overflow-hidden rounded-lg border border-border bg-surface0"
-      style={[
-        {
-          position: 'absolute',
-          top: openUpward ? undefined : anchor.height + spacing[2],
-          bottom: openUpward ? anchor.height + spacing[2] : undefined,
-          left: offset,
-          width: menuWidth,
-          zIndex: 20,
-          boxShadow: '0 4px 16px rgba(0, 0, 0, 0.14)',
-          pointerEvents: open ? 'auto' : 'none',
-          transformOrigin: openUpward ? 'left bottom' : 'left top',
-        },
-        dropdown.style,
-      ]}
+      style={[menuPositionStyle, dropdown.style, { maxHeight: maxMenuHeight }]}
     >
-      <ScrollView
-        keyboardShouldPersistTaps="handled"
-        style={{ maxHeight: Math.max(0, maxMenuHeight - 2 * metrics.borderWidth) }}
-      >
-        {searchControl}
-        {items}
+      {searchControl}
+      <ScrollView keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }}>
+        <View {...({ onKeyDown: handleKeyDown } as unknown as ViewProps)}>{items}</View>
         {emptyResult}
       </ScrollView>
     </AnimatedView>
   ) : null;
+  const menu =
+    anchoredMenu !== null && anchoredMenuUsesPortal ? (
+      <AnchoredMenuPopover anchor={triggerHostRef.current}>{anchoredMenu}</AnchoredMenuPopover>
+    ) : (
+      anchoredMenu
+    );
   const sheet = useSheet ? (
     <AdaptiveModalSheet open={open} title={label} onClose={onClose}>
       <View className="gap-4">
+        {sheetExtra}
         {searchControl}
         <View {...listboxProps} accessibilityLabel={label} className="gap-1">
           {items}
           {emptyResult}
         </View>
-        {sheetExtra}
       </View>
     </AdaptiveModalSheet>
   ) : null;

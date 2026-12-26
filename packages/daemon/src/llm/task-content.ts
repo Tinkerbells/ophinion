@@ -449,6 +449,19 @@ export class TaskContentService implements SyncBackend<
     if (secretValues) this.secretValues = secretValues;
   }
 
+  /** Applies the configured redactor to text before durable storage. */
+  redactText(text: string): string {
+    return redactSecretValues(this.redact(text), this.secretValues());
+  }
+
+  /** Finish redaction across pending chunks and the secret-prefix carry before cancellation. */
+  assistantText(taskId: string): string {
+    const buffer = this.entries.get(taskId)?.buffer;
+    if (!buffer) return '';
+    buffer.flush({ final: true });
+    return buffer.snapshot().text;
+  }
+
   get activeEntryCount(): number {
     return this.entries.size;
   }

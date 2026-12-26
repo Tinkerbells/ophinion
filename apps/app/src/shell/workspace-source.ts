@@ -1,6 +1,12 @@
 // New file (not derived from Paseo): workspace data seam for the app-local shell model.
 
-import type { TaskContentSnapshot } from '@ophinion/protocol/llm';
+import type {
+  ChatSessionFork,
+  ChatSessionSummary,
+  ChatSessionUpdate,
+  ChatSessionsSnapshot,
+  TaskContentSnapshot,
+} from '@ophinion/protocol/llm';
 import type {
   ComposerAttachment,
   ModelSelection,
@@ -29,11 +35,25 @@ export interface WorkspaceSession {
   readonly title: string;
   readonly messages: readonly ShellMessage[];
   readonly contextUsedTokens?: number;
+  readonly summary?: ChatSessionSummary;
+  readonly hasOlder?: boolean;
+}
+
+/** Stable shell identities for a turn that the daemon will commit. */
+export interface WorkspaceSendTurn {
+  readonly create: boolean;
+  readonly learnerMessageId: string;
+  readonly assistantMessageId: string;
+  readonly goal?: string;
 }
 
 /** Assistant reply returned by a source that completes a turn; omitted by sources that do not. */
 export interface WorkspaceReply {
   readonly text: string;
+  readonly learnerMessageId?: string;
+  readonly assistantMessageId?: string;
+  readonly contextUsedTokens?: number;
+  readonly stopped?: boolean;
 }
 
 export type WorkspaceSendFailureKind =
@@ -98,13 +118,30 @@ export function workspaceSendReason(error: unknown, fallback: string): string {
 }
 
 export interface WorkspaceSource {
+  /** Last active daemon identity; retained through a transient disconnect. */
+  readonly historyIdentity?: string | undefined;
   listSessions(): Promise<readonly ShellSessionSummary[]>;
   loadSession(id: string): Promise<WorkspaceSession>;
+  /** Saved history only. Older reads and live snapshots include all currently loaded pages. */
+  listSessionPage?(): Promise<ChatSessionsSnapshot>;
+  loadOlderSessions?(): Promise<ChatSessionsSnapshot>;
+  loadOlderMessages?(id: string): Promise<WorkspaceSession>;
+  subscribeSessions?(
+    listener: (state: ChatSessionsSnapshot | null, error?: unknown) => void,
+  ): () => void;
+  subscribeSession?(
+    id: string,
+    listener: (state: WorkspaceSession | null, error?: unknown) => void,
+  ): () => void;
+  updateSession?(args: ChatSessionUpdate): Promise<ChatSessionSummary>;
+  forkSession?(args: ChatSessionFork): Promise<ChatSessionSummary>;
+  deleteSession?(id: string): Promise<void>;
   /**
    * Sends one learner turn. `history` is the session transcript before this turn. Returning a
    * `WorkspaceReply` appends the learner turn and the assistant reply to the transcript; sources
    * that return nothing keep transcript ownership on the source side. When provided, `observer`
-   * receives live accumulated content and terminal/stop notifications.
+   * receives live accumulated content and terminal/stop notifications. With `turn`, the daemon
+   * supplies committed history and only abort reason `stop` requests explicit learner Stop.
    */
   sendMessage(
     id: string,
@@ -114,6 +151,7 @@ export interface WorkspaceSource {
     attachments?: readonly ComposerAttachment[],
     history?: readonly ShellMessage[],
     observer?: WorkspaceTurnObserver,
+    turn?: WorkspaceSendTurn,
   ): Promise<WorkspaceReply | void>;
   /** Releases source-owned live resources when the shell model is disposed. */
   dispose?(): void;

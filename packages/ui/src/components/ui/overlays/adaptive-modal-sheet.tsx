@@ -39,6 +39,7 @@ export function AdaptiveModalSheet({
   footer,
   dismissible = true,
   snapPoints,
+  sidebar,
 }: AdaptiveModalSheetProps) {
   const layout = useLayout();
   const titleId = useId();
@@ -80,6 +81,7 @@ export function AdaptiveModalSheet({
         <View className="flex-1">
           <AdaptiveModalSheetView
             compact={compact}
+            sidebar={sidebar}
             shown={shown}
             title={title}
             subtitle={subtitle}

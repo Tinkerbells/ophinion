@@ -1,7 +1,16 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
+import { openDaemonDatabase } from '../database/index.js';
+import { ChatSessionCoordinator } from './chat-coordinator.js';
+import { ChatSessionStore, chatSessionsModule, ChatStoreError } from './chat-store.js';
+import { TaskContentService } from './task-content.js';
+import {
+  CHAT_MESSAGE_MAX_BYTES,
+  LLM_MESSAGE_MAX_LENGTH,
+  LLM_MESSAGES_MAX_COUNT,
+} from '@ophinion/protocol/llm';
 import type {
   JsonSchema,
   PermissionRequest,
@@ -242,6 +251,7 @@ function toolPolicy(patch: Partial<ToolPolicy> = {}): ToolPolicy {
 }
 
 interface TestEnvironment {
+  chat?: ChatSessionCoordinator;
   dir: string;
   clock: { now: number };
   scheduler: FakeScheduler;
@@ -290,6 +300,7 @@ async function setupEnvironment(
     removeDirOnCleanup?: boolean;
     retention?: { maxCompleted?: number; ttlMs?: number };
     taskStoreFs?: TaskStoreFs;
+    chatStore?: ChatSessionStore;
   } = {},
 ): Promise<TestEnvironment> {
   const dir = options.dataDir ?? (await mkdtemp(join(tmpdir(), 'ophinion-gateway-')));
@@ -420,11 +431,24 @@ async function setupEnvironment(
   if (options.client) clients.set('p1', options.client);
   for (const [id, client] of Object.entries(options.clients ?? {})) clients.set(id, client);
 
+  const chat =
+    options.chatStore &&
+    new ChatSessionCoordinator(
+      options.chatStore,
+      taskStore,
+      new TaskContentService({
+        sequencer: new SyncSequencer(),
+        scheduler,
+        now: () => clock.now,
+        resolveTask: (id) => taskStore.get(id),
+      }),
+    );
   const gateway = new LlmGateway({
+    chat,
     clock: () => clock.now,
     scheduler,
     idFactory: (() => {
-      let next = 0;
+      let next = taskStore.recordCount;
       return () => `task-${++next}`;
     })(),
     providers: registry,
@@ -458,6 +482,7 @@ async function setupEnvironment(
     logs,
     errors,
     gateway,
+    chat,
     clients,
     routing,
     cleanup: async () => {
@@ -468,6 +493,406 @@ async function setupEnvironment(
     },
   };
 }
+
+function chatRequest(index: number, sessionId = 'lesson') {
+  const chat = {
+    sessionId,
+    turnId: `turn-${index}`,
+    learnerMessageId: `question-${index}`,
+    assistantMessageId: `answer-${index}`,
+    modelId: 'p1/model-a',
+    create: index === 1,
+  };
+  return {
+    ...submitRequest({
+      idempotencyKey: `${sessionId}-${index}`,
+      route: { configId: 'p1', model: 'model-a' },
+      messages: [{ role: 'user', content: `Question ${index}` }],
+    }),
+    chat,
+  };
+}
+
+async function chatEnvironment(
+  provider: FakeProviderSetup,
+  options: Parameters<typeof setupEnvironment>[0] = {},
+) {
+  const db = await openDaemonDatabase({ path: ':memory:', modules: [chatSessionsModule] });
+  const store = new ChatSessionStore(db);
+  const env = await setupEnvironment({
+    client: provider.client,
+    chatStore: store,
+    capabilities: { ...CAPS, streaming: true, reasoningStream: true },
+    ...options,
+  });
+  return {
+    ...env,
+    store,
+    chat: env.chat!,
+    cleanup: async () => {
+      await env.cleanup();
+      db.close();
+    },
+  };
+}
+
+describe('persisted chat lifecycle', () => {
+  test('reserves before admission, commits after disconnect, and deduplicates the original request', async () => {
+    const reply = new Deferred<ProviderResponse>();
+    const provider = makeClient(() => reply.promise);
+    const env = await chatEnvironment(provider);
+    try {
+      const first = chatRequest(1);
+      env.store.commit({
+        chat: first.chat,
+        learnerText: 'First question',
+        assistantText: 'First answer',
+        stopped: false,
+      });
+      const request = chatRequest(2);
+      const submitting = env.gateway.submitTask('caller', request);
+      expect(env.chat.list().sessions[0]?.busy).toBe(true);
+      expect(() => env.chat.delete('lesson')).toThrow(/busy/);
+      expect(() => env.chat.update({ sessionId: 'lesson', modelId: 'p1/model-a' })).toThrow(/busy/);
+      const { taskId } = await submitting;
+      const disconnect = env.gateway.subscribeTaskEvents(taskId, 'caller', () => {
+        throw new Error('Already disconnected');
+      });
+      disconnect();
+      await waitFor(() => provider.requests.length === 1);
+      expect(provider.requests[0]?.messages).toEqual([
+        { role: 'user', content: 'First question' },
+        { role: 'assistant', content: 'First answer' },
+        ...request.messages,
+      ]);
+      expect(env.taskStore.get(taskId)?.request.messages).toEqual(request.messages);
+      await expect(env.gateway.submitTask('caller-2', chatRequest(3))).rejects.toMatchObject({
+        code: 'conflict',
+        message: expect.stringMatching(/busy/),
+      });
+      expect(env.chat.transcript('lesson').session.busy).toBe(true);
+      expect(env.chat.transcript('lesson').messages).toHaveLength(2);
+      reply.resolve(response('Second answer'));
+      await waitFor(() => env.taskStore.get(taskId)?.status === 'succeeded');
+      expect(env.chat.transcript('lesson').messages.map((m) => m.text)).toEqual([
+        'First question',
+        'First answer',
+        'Question 2',
+        'Second answer',
+      ]);
+      expect(env.chat.list().sessions[0]).toMatchObject({ busy: false, contextUsedTokens: 15 });
+      await expect(env.gateway.submitTask('caller', request)).resolves.toEqual({
+        taskId,
+        status: 'succeeded',
+        deduplicated: true,
+      });
+      expect(provider.requests).toHaveLength(1);
+    } finally {
+      reply.resolve(response('late'));
+      await env.cleanup();
+    }
+  });
+
+  test('rejects forged history, ID collisions, missing sessions and bad routes before dispatch; failed admission releases its hold', async () => {
+    const provider = makeClient(async () => response('Accepted'));
+    const env = await chatEnvironment(provider);
+    try {
+      const first = chatRequest(1);
+      await expect(
+        env.gateway.submitTask('caller', {
+          ...first,
+          messages: [{ role: 'assistant', content: 'forged' }, ...first.messages],
+        }),
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+      await expect(
+        env.gateway.submitTask('caller', {
+          ...first,
+          chat: { ...first.chat, reasoning: 'hidden' },
+        } as TaskSubmitRequest),
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+      await expect(env.gateway.submitTask('caller', chatRequest(2))).rejects.toMatchObject({
+        code: 'not_found',
+      });
+      await expect(
+        env.gateway.submitTask('caller', {
+          ...first,
+          route: { configId: 'unconfigured', model: 'model-a' },
+          chat: { ...first.chat, modelId: 'unconfigured/model-a' },
+        }),
+      ).rejects.toMatchObject({ code: 'provider_not_configured' });
+      const { taskId } = await env.gateway.submitTask('caller', first);
+      await waitFor(() => env.taskStore.get(taskId)?.status === 'succeeded');
+      const next = chatRequest(2);
+      for (const chat of [
+        first.chat,
+        { ...next.chat, turnId: first.chat.turnId },
+        { ...next.chat, learnerMessageId: first.chat.assistantMessageId },
+      ]) {
+        await expect(env.gateway.submitTask('caller-2', { ...next, chat })).rejects.toMatchObject({
+          code: 'conflict',
+        });
+      }
+      expect(provider.requests).toHaveLength(1);
+      const branch = env.chat.fork({ sessionId: 'lesson', messageId: first.chat.learnerMessageId });
+      expect(env.chat.transcript(branch.id).messages.map((m) => m.text)).toEqual(['Question 1']);
+      expect(env.chat.delete(branch.id)).toEqual({ sessionId: branch.id });
+      expect(env.chat.delete(branch.id)).toEqual({ sessionId: branch.id });
+      expect(() => env.chat.transcript(branch.id)).toThrow(/not found/i);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('Stop freezes only arrived assistant text before buffer release; later history excludes stopped output and reasoning', async () => {
+    const late = new Deferred<ProviderResponse>();
+    const provider = makeClient(async (_request, attempt, options) => {
+      if (attempt > 1) return response('Done');
+      options?.onEvent?.({ type: 'reasoning_delta', text: 'private thoughts' });
+      options?.onEvent?.({ type: 'output_delta', text: 'Partial secret-' });
+      options?.onEvent?.({ type: 'output_delta', text: 'token' });
+      const result = await late.promise;
+      options?.onEvent?.({ type: 'output_delta', text: 'too late' });
+      return result;
+    });
+    const env = await chatEnvironment(provider, {
+      gatewayExtras: { redactionSecrets: ['secret-token'] },
+    });
+    try {
+      const first = chatRequest(1);
+      first.messages[0]!.content = 'Ask secret-token';
+      const { taskId } = await env.gateway.submitTask('caller', first);
+      await waitFor(() => provider.requests.length === 1);
+      expect(env.chat.list().sessions).toEqual([]);
+      expect(
+        await env.chat.stop(
+          taskId,
+          async () => (await env.gateway.cancelTask('caller', taskId)).cancelled,
+        ),
+      ).toBe(true);
+      expect(env.gateway.taskContent.hasActiveEntry(taskId)).toBe(false);
+      expect(provider.requests[0]?.messages).toEqual([{ role: 'user', content: 'Ask [redacted]' }]);
+      expect(await readFile(join(env.dir, 'llm', 'tasks.log'), 'utf8')).not.toContain(
+        'secret-token',
+      );
+      late.resolve(response('late answer'));
+      const next = await env.gateway.submitTask('caller-2', chatRequest(2));
+      await waitFor(() => env.taskStore.get(next.taskId)?.status === 'succeeded');
+      expect(provider.requests[1]?.messages).toEqual([
+        { role: 'user', content: 'Ask [redacted]' },
+        { role: 'user', content: 'Question 2' },
+      ]);
+      expect(env.chat.transcript('lesson').messages).toMatchObject([
+        { text: 'Ask [redacted]' },
+        { text: 'Partial [redacted]', status: 'stopped' },
+        { text: 'Question 2' },
+        { text: 'Done' },
+      ]);
+    } finally {
+      late.resolve(response('late'));
+      await env.cleanup();
+    }
+  });
+
+  test.each(['reasoning only', 'cancel', 'failure', 'timeout', 'shutdown'])(
+    '%s does not create an empty session or commit transient output',
+    async (mode) => {
+      const gate = new Deferred<ProviderResponse>();
+      const provider = makeClient(async (_request, _attempt, options) => {
+        options?.onEvent?.({ type: 'reasoning_delta', text: 'private' });
+        if (mode !== 'reasoning only')
+          options?.onEvent?.({ type: 'output_delta', text: 'discard me' });
+        if (mode === 'failure') throw providerError('llm_auth_failed', 'denied');
+        return gate.promise;
+      });
+      const env = await chatEnvironment(provider);
+      try {
+        const { taskId } = await env.gateway.submitTask('caller', chatRequest(1));
+        await waitFor(() => provider.requests.length === 1);
+        if (mode === 'reasoning only')
+          await env.chat.stop(taskId, () => env.gateway.queue.cancel(taskId));
+        if (mode === 'cancel') await env.gateway.cancelTask('caller', taskId);
+        if (mode === 'shutdown') await env.gateway.shutdown();
+        if (mode === 'timeout') {
+          env.clock.now += 60001;
+          env.scheduler.runAll();
+        }
+        await waitFor(() => Boolean(env.taskStore.get(taskId)?.finishedAt));
+        const record = env.taskStore.get(taskId);
+        expect(record?.status).toBe(['failure', 'timeout'].includes(mode) ? 'failed' : 'cancelled');
+        if (mode === 'timeout') expect(record?.error?.code).toBe('llm_timeout');
+        expect(env.chat.list().sessions).toEqual([]);
+        expect(env.taskStore.isChatSessionActive('lesson')).toBe(false);
+      } finally {
+        gate.resolve(response('late'));
+        await env.cleanup();
+      }
+    },
+  );
+
+  test('a SQL winner survives a racing Stop and terminal WAL failure, replays once and publishes only committed text', async () => {
+    const provider = makeClient(async () => response('Answer secret-token'));
+    const env = await chatEnvironment(provider, {
+      gatewayExtras: { redactionSecrets: ['secret-token'] },
+    });
+    try {
+      const save = env.taskStore.save.bind(env.taskStore);
+      let fail = true;
+      env.taskStore.save = async (record) => {
+        if (record.status === 'succeeded' && fail) throw new Error('log unavailable');
+        await save(record);
+      };
+      const events: string[] = [];
+      env.chat.subscribe((_event, transcript) => {
+        if (transcript?.kind === 'append')
+          events.push(env.chat.transcript('lesson').messages[1]!.text);
+      });
+      const { taskId } = await env.gateway.submitTask('caller', chatRequest(1));
+      await waitFor(() => env.gateway.getRecoveryStatus().state === 'degraded');
+      expect(events).toEqual(['Answer [redacted]']);
+      expect(env.taskStore.get(taskId)).toMatchObject({ status: 'running', result: null });
+      expect(await env.chat.stop(taskId, () => env.gateway.queue.cancel(taskId))).toBe(false);
+      fail = false;
+      expect(await env.gateway.reopenStorage()).toBe(true);
+      expect(env.taskStore.get(taskId)).toMatchObject({
+        status: 'succeeded',
+        result: { text: 'Answer [redacted]' },
+      });
+      expect(events).toEqual(['Answer [redacted]']);
+      expect(env.chat.transcript('lesson').session.busy).toBe(false);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('bounds prior provider history and returns exactly the persisted truncated answer', async () => {
+    const provider = makeClient(async () => response('x'.repeat(CHAT_MESSAGE_MAX_BYTES + 100)));
+    const env = await chatEnvironment(provider);
+    try {
+      const count = LLM_MESSAGES_MAX_COUNT / 2 + 1;
+      for (let index = 1; index <= count; index++) {
+        env.store.commit({
+          chat: chatRequest(index).chat,
+          learnerText: `Q${index}`,
+          assistantText: index === count ? 'z'.repeat(LLM_MESSAGE_MAX_LENGTH + 10) : `A${index}`,
+          stopped: false,
+        });
+      }
+      const next = chatRequest(count + 1);
+      const { taskId } = await env.gateway.submitTask('caller', next);
+      await waitFor(() => env.taskStore.get(taskId)?.status === 'succeeded');
+      const history = provider.requests[0]!.messages;
+      expect(history).toHaveLength(LLM_MESSAGES_MAX_COUNT);
+      expect(history[0]?.content).toBe('A2');
+      expect(history.at(-2)?.content).toHaveLength(LLM_MESSAGE_MAX_LENGTH);
+      expect(history.at(-1)).toEqual(next.messages[0]);
+      const answer = env.chat.transcript('lesson').messages.at(-1)!;
+      expect(answer.truncated).toBe(true);
+      expect((await env.gateway.getTask('caller', taskId)).result?.text).toBe(answer.text);
+      expect(env.taskStore.get(taskId)?.result?.text).toBe(answer.text);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('a Stop during the successful terminal log write cannot overwrite the SQL winner', async () => {
+    const provider = makeClient(async (_request, _attempt, options) => {
+      options?.onEvent?.({ type: 'output_delta', text: 'winner' });
+      return response('winner');
+    });
+    const env = await chatEnvironment(provider);
+    const gate = new Deferred<void>();
+    try {
+      const save = env.taskStore.save.bind(env.taskStore);
+      let writing = false;
+      env.taskStore.save = async (record) => {
+        if (record.status === 'succeeded') {
+          writing = true;
+          await gate.promise;
+        }
+        await save(record);
+      };
+      const { taskId } = await env.gateway.submitTask('caller', chatRequest(1));
+      await waitFor(() => writing);
+      expect(env.chat.transcript('lesson').messages[1]?.text).toBe('winner');
+      const stopping = env.chat.stop(taskId, () => env.gateway.queue.cancel(taskId));
+      gate.resolve();
+      expect(await stopping).toBe(false);
+      expect(env.taskStore.get(taskId)?.status).toBe('succeeded');
+      expect(env.chat.transcript('lesson').messages[1]?.status).toBeUndefined();
+    } finally {
+      gate.resolve();
+      await env.cleanup();
+    }
+  });
+
+  test('a transient SQL write failure retains the explicit Stop until storage replay', async () => {
+    const gate = new Deferred<ProviderResponse>();
+    const provider = makeClient((_request, _attempt, options) => {
+      options?.onEvent?.({ type: 'output_delta', text: 'Keep this' });
+      return gate.promise;
+    });
+    const env = await chatEnvironment(provider);
+    try {
+      const { taskId } = await env.gateway.submitTask('caller', chatRequest(1));
+      await waitFor(() => provider.requests.length === 1);
+      vi.spyOn(env.store, 'commit').mockImplementationOnce(() => {
+        throw new ChatStoreError('internal', 'Storage unavailable');
+      });
+      expect(await env.chat.stop(taskId, () => env.gateway.queue.cancel(taskId))).toBe(false);
+      expect(env.chat.list().sessions).toEqual([]);
+      expect(env.taskStore.get(taskId)?.status).toBe('running');
+      expect(await env.gateway.reopenStorage()).toBe(true);
+      expect(env.taskStore.get(taskId)?.status).toBe('cancelled');
+      expect(env.chat.transcript('lesson').messages[1]).toMatchObject({
+        status: 'stopped',
+        text: 'Keep this',
+      });
+    } finally {
+      gate.resolve(response('late'));
+      await env.cleanup();
+    }
+  });
+
+  test.each(['queued', 'running', 'awaiting_permission'] as const)(
+    'reload indexes %s and reconciles SQL before retry or permission recovery',
+    async (status) => {
+      const provider = makeClient(async () => response('Unexpected call'));
+      const env = await chatEnvironment(provider);
+      try {
+        const { taskId } = await env.gateway.submitTask('caller', chatRequest(1));
+        await waitFor(() => env.taskStore.get(taskId)?.status === 'succeeded');
+        const previous = env.taskStore.get(taskId)!;
+        await env.gateway.shutdown();
+        await env.taskStore.save({ ...previous, status, finishedAt: null, result: null });
+        const reopened = await setupEnvironment({
+          dataDir: env.dir,
+          removeDirOnCleanup: false,
+          chatStore: env.store,
+          client: provider.client,
+        });
+        try {
+          expect(reopened.chat!.list().sessions[0]?.busy).toBe(true);
+          expect(() => reopened.chat!.delete('lesson')).toThrow(/busy/);
+          await expect(
+            reopened.gateway.submitTask('caller-2', chatRequest(2)),
+          ).rejects.toMatchObject({ code: 'conflict', message: expect.stringMatching(/busy/) });
+          await reopened.gateway.recover();
+          expect(reopened.taskStore.get(taskId)).toMatchObject({
+            status: 'succeeded',
+            result: { text: 'Unexpected call' },
+          });
+          expect(reopened.chat!.list().sessions[0]?.busy).toBe(false);
+          expect(reopened.chat!.transcript('lesson').messages).toHaveLength(2);
+          expect(provider.requests).toHaveLength(1);
+        } finally {
+          await reopened.cleanup();
+        }
+      } finally {
+        await env.cleanup();
+      }
+    },
+  );
+});
 
 describe('LlmGateway submission and lifecycle', () => {
   test('accepts, rejects malformed/unauthorized submissions, enforces idempotency and ownership', async () => {
@@ -554,7 +979,7 @@ describe('LlmGateway submission and lifecycle', () => {
         'caller',
         submitRequest({
           idempotencyKey: 'explicit-route',
-          route: { configId: 'p2', model: 'org/model:latest' },
+          route: { configId: 'p2', model: 'org/model:latest', reasoningLevel: 'high' },
         }),
       );
       await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
@@ -566,7 +991,11 @@ describe('LlmGateway submission and lifecycle', () => {
         model: 'org/model:latest',
         fallbacks: [],
       });
-      expect(record.request.route).toEqual({ configId: 'p2', model: 'org/model:latest' });
+      expect(record.request.route).toEqual({
+        configId: 'p2',
+        model: 'org/model:latest',
+        reasoningLevel: 'high',
+      });
       expect(explicitProvider.requests).toHaveLength(1);
       expect(defaultProvider.requests).toHaveLength(0);
 

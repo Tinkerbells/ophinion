@@ -2,11 +2,19 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { observer } from 'mobx-react-lite';
-import { Slot, usePathname, useRouter } from 'expo-router';
+import { Navigator, usePathname, useRouter } from 'expo-router';
+import Settings from 'lucide-react-native/icons/settings';
+import MessagesSquare from 'lucide-react-native/icons/messages-square';
+import Network from 'lucide-react-native/icons/network';
+import ClipboardCheck from 'lucide-react-native/icons/clipboard-check';
+import GraduationCap from 'lucide-react-native/icons/graduation-cap';
+import { metrics } from '@ophinion/ui/tokens';
+import { ShellRoutes } from './settings';
 import {
   ShellFrame,
   ShellSidebar,
   useLayout,
+  useTheme,
   type SearchInputHandle,
   type ShellSidebarDestination,
 } from '@ophinion/ui';
@@ -17,11 +25,18 @@ import { SessionContext } from './session-context';
 const ROUTE_DESTINATIONS = [
   { id: 'sessions', label: 'Session workspace', href: '/', order: 0 },
   { id: 'practice', label: 'Practice', href: '/practice', order: 1 },
-  { id: 'reading', label: 'Reading', href: '/settings/reading', order: 2 },
-  { id: 'models', label: 'Models', href: '/settings/models', order: 3 },
   { id: 'graph', label: 'Graph', href: '/graph', order: 4 },
   { id: 'placement', label: 'Placement', href: '/placement', order: 5 },
+  { id: 'settings', label: 'Settings', href: '/settings', order: 6 },
 ] as const;
+
+const icons: Record<string, typeof Settings> = {
+  sessions: MessagesSquare,
+  practice: GraduationCap,
+  graph: Network,
+  placement: ClipboardCheck,
+  settings: Settings,
+};
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
@@ -44,9 +59,12 @@ export const AppShell = observer(function AppShell() {
   const router = useRouter();
   const pathname = usePathname();
   const layout = useLayout();
+  const colors = useTheme();
+  const settings = pathname === '/settings' || pathname.startsWith('/settings/');
   const searchInputRef = useRef<SearchInputHandle | null>(null);
   const [searchFocusRequest, setSearchFocusRequest] = useState(0);
   const previousPathnameRef = useRef<string | null>(null);
+  const deletedRouteRef = useRef<string | null>(null);
 
   useEffect(() => {
     void model.loadSessions();
@@ -70,13 +88,24 @@ export const AppShell = observer(function AppShell() {
 
   useEffect(() => {
     const exact = model.destinations.find((destination) => destination.href === pathname);
-    model.selectDestination(exact?.id ?? 'sessions');
-  }, [model, pathname]);
+    if (!settings && model.selectedDestinationId !== (exact?.id ?? 'sessions'))
+      model.selectDestination(exact?.id ?? 'sessions');
+  }, [model, pathname, settings]);
 
   useEffect(() => {
     const previousPathname = previousPathnameRef.current;
     previousPathnameRef.current = pathname;
-    if (previousPathname === null || previousPathname === pathname) return;
+    // The sidebar restores focus to New session when its delete trigger disappears.
+    const deletedRoute = deletedRouteRef.current;
+    deletedRouteRef.current = null;
+    if (deletedRoute && previousPathname === deletedRoute && pathname === '/') return;
+    if (
+      previousPathname === null ||
+      previousPathname === pathname ||
+      pathname.startsWith('/settings') ||
+      previousPathname.startsWith('/settings')
+    )
+      return;
     focusWorkspace();
   }, [pathname]);
 
@@ -94,7 +123,7 @@ export const AppShell = observer(function AppShell() {
       return undefined;
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.isComposing || isEditableTarget(event.target)) return;
+      if (settings || event.isComposing || isEditableTarget(event.target)) return;
       if (
         typeof document !== 'undefined' &&
         document.querySelector('dialog[open], [role="dialog"], [role="listbox"]') !== null
@@ -133,7 +162,7 @@ export const AppShell = observer(function AppShell() {
         window.removeEventListener('keydown', handleKeyDown);
       }
     };
-  }, [model, router, layout.compact]);
+  }, [model, router, layout.compact, settings]);
 
   function closeSidebarOnCompact(): void {
     if (layout.compact) model.setSidebarOpen(false);
@@ -147,26 +176,51 @@ export const AppShell = observer(function AppShell() {
     focusWorkspace();
   }
 
+  async function deleteSession(id: string): Promise<boolean> {
+    const removed = await model.deleteSession(id);
+    if (removed && previousPathnameRef.current === `/sessions/${id}`) {
+      deletedRouteRef.current = previousPathnameRef.current;
+      router.replace('/');
+    }
+    return removed;
+  }
+
   function navigate(destinationId: string, href?: string): void {
-    model.selectDestination(destinationId);
+    if (destinationId !== 'settings') model.selectDestination(destinationId);
     closeSidebarOnCompact();
+    if (destinationId === 'settings') {
+      router.push(layout.compact ? '/settings' : '/settings/models');
+      return;
+    }
     if (href) router.navigate(href);
     focusWorkspace();
   }
 
-  const destinations: readonly ShellSidebarDestination[] = model.destinations.map(
-    (destination) => ({
+  const destinations: readonly ShellSidebarDestination[] = model.destinations.map((destination) => {
+    const Icon = icons[destination.id];
+    return {
       id: destination.id,
       label: destination.label,
       selected: model.selectedDestinationId === destination.id,
-      icon: destination.icon,
+      icon:
+        destination.icon ??
+        (Icon && (
+          <Icon
+            size={metrics.iconSize.sm}
+            color={
+              model.selectedDestinationId === destination.id
+                ? colors.foreground
+                : colors.foregroundMuted
+            }
+          />
+        )),
       onPress: () => navigate(destination.id, destination.href),
-    }),
-  );
+    };
+  });
 
   return (
     <ShellFrame
-      sidebarOpen={model.sidebarOpen}
+      sidebarOpen={model.sidebarOpen && !(settings && layout.compact)}
       contextRequested={model.contextRequested}
       sidebar={
         <ShellSidebar
@@ -184,6 +238,14 @@ export const AppShell = observer(function AppShell() {
           onSearchChange={(value) => model.setSearch(value)}
           status={model.sessionsStatus === 'idle' ? 'loading' : model.sessionsStatus}
           onRetry={() => void model.loadSessions()}
+          sessionsError={model.sessionsError}
+          hasOlderSessions={model.hasOlderSessions}
+          loadingOlderSessions={model.loadingOlderSessions}
+          olderSessionsError={model.olderSessionsError}
+          onLoadOlderSessions={() => void model.loadOlderSessions()}
+          isSavedSession={(id) => model.isSavedSession(id)}
+          onDeleteSession={deleteSession}
+          deleteError={model.deleteError}
           destinations={destinations}
           searchInputRef={searchInputRef}
         />
@@ -192,7 +254,11 @@ export const AppShell = observer(function AppShell() {
       onCloseSidebar={() => model.setSidebarOpen(false)}
       onCloseContext={() => model.closeContext()}
     >
-      {model.selectedDestination?.screen ?? <Slot />}
+      {model.selectedDestination?.screen ?? (
+        <Navigator>
+          <ShellRoutes />
+        </Navigator>
+      )}
     </ShellFrame>
   );
 });

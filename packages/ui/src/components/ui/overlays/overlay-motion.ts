@@ -33,8 +33,8 @@ export interface OverlayPresenceOptions {
 }
 
 function exitDurationFor(reduced: boolean, compact: boolean): number {
-  if (!compact) return DIALOG_FADE_MS;
-  return reduced ? motion.micro : motion.fast;
+  if (reduced) return compact ? motion.micro : 0;
+  return compact ? motion.fast : DIALOG_FADE_MS;
 }
 
 /**

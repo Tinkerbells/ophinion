@@ -156,12 +156,18 @@ describe('omp adapter', () => {
     expect(headlessInvocation.stdin).toBe('Check my understanding');
     expect(headlessInvocation.closeStdin).toBe(true);
 
-    const noTools = headless.buildInvocation({ ...baseTask, tier: 'no_tools' });
+    const noTools = headless.buildInvocation({
+      ...baseTask,
+      tier: 'no_tools',
+      reasoningLevel: 'xhigh',
+    });
+    expect(noTools.args).toContain('--thinking=xhigh');
     expect(noTools.args).toContain('--no-tools');
     expect(noTools.args).not.toContain('--allowed-tool');
     expect(noTools.envOverrides?.OPHINION_MCP_TOKEN).toBeUndefined();
 
-    const host = rpc.buildInvocation({ ...baseTask, tier: 'host' });
+    const host = rpc.buildInvocation({ ...baseTask, tier: 'host', reasoningLevel: 'high' });
+    expect(host.args).toContain('--thinking=high');
     expect(host.args).toEqual(expect.arrayContaining(['--permission-mode', 'host']));
 
     const noConsent = createOmpAdapter();
@@ -783,7 +789,7 @@ describe('omp no_tools CLI compatibility', () => {
           thinkingOptions: ['low', 'high'],
         },
         { provider: 'provider-a', id: 'model-1', selector: 'provider-a/model-1' },
-        { provider: 'provider-b', id: 'model-2' },
+        { provider: 'provider-b', id: 'model-2', thinking: ['high', 'xhigh'] },
         { id: 'bare-model', name: 'Bare Model' },
         { provider: 'missing-id' },
       ],
@@ -812,7 +818,12 @@ describe('omp no_tools CLI compatibility', () => {
         supportsVision: true,
         thinkingOptions: ['low', 'high'],
       },
-      { id: 'provider-b/model-2', label: 'provider-b/model-2', supportsTools: true },
+      {
+        id: 'provider-b/model-2',
+        label: 'provider-b/model-2',
+        supportsTools: true,
+        thinkingOptions: ['high', 'xhigh'],
+      },
       { id: 'bare-model', label: 'Bare Model', supportsTools: true },
     ]);
     expect(port.spawns.map((record) => record.args)).toEqual([

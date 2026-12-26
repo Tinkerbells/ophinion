@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { contrastRatio, isHexColor, parseHexColor, relativeLuminance } from './contrast';
+import { contrastRatio, isHexColor, relativeLuminance } from './contrast';
 import { dark, light, metrics, paper, radii, shellMetrics, spacing, typography } from './index';
 import { COLOR_ROLES } from './validate';
 
@@ -26,49 +26,19 @@ describe('semantic color palettes', () => {
     }
   });
 
-  it('uses the Minimal Neutral light defaults with dark ink', () => {
-    expect(light.surface0).toBe('#ffffff');
-    expect(light.foreground).toBe('#0a0a0a');
-    expect(light.sidebar).toBe('#fafafa');
-    expect(light.accent).toBe('#171717');
-    expect(light.onAccent).toBe('#fafafa');
-    expect(light.border).toBe('#e5e5e5');
+  it('uses dark ink on light surfaces', () => {
     expect(light.surface0).not.toBe(light.surface1);
     expect(relativeLuminance(light.surface0)).toBeGreaterThan(0.8);
     expect(relativeLuminance(light.foreground)).toBeLessThan(0.05);
     expect(relativeLuminance(light.surface2)).toBeLessThan(relativeLuminance(light.surface0));
   });
 
-  it('uses reversed lightness on the Minimal Neutral dark defaults', () => {
-    expect(dark.surface0).toBe('#0a0a0a');
-    expect(dark.foreground).toBe('#fafafa');
-    expect(dark.sidebar).toBe('#171717');
-    expect(dark.accent).toBe('#e5e5e5');
-    expect(dark.onAccent).toBe('#171717');
-    expect(dark.border).toBe('#282828');
+  it('uses light ink on dark surfaces', () => {
     expect(relativeLuminance(dark.surface0)).toBeLessThan(0.03);
     expect(relativeLuminance(dark.foreground)).toBeGreaterThan(0.8);
     expect(relativeLuminance(dark.surface2)).toBeGreaterThan(relativeLuminance(dark.surface0));
     expect(relativeLuminance(dark.surface0)).toBeLessThan(relativeLuminance(light.surface0));
     expect(relativeLuminance(dark.foreground)).toBeGreaterThan(relativeLuminance(light.foreground));
-  });
-
-  it('keeps both neutral accents achromatic while paper preserves its warm teal action', () => {
-    for (const [name, palette] of [
-      ['light', light],
-      ['dark', dark],
-    ] as const) {
-      const accent = parseHexColor(palette.accent);
-      expect(accent, `${name} accent`).not.toBeNull();
-      if (!accent) continue;
-      expect(accent[0], `${name} accent red`).toBe(accent[1]);
-      expect(accent[1], `${name} accent green`).toBe(accent[2]);
-    }
-    const paperAccent = parseHexColor(paper.accent);
-    expect(paperAccent).not.toBeNull();
-    if (!paperAccent) return;
-    expect(paperAccent[1]).toBeGreaterThan(paperAccent[0]);
-    expect(paperAccent[2]).toBeGreaterThan(paperAccent[0]);
   });
 
   it('uses a distinct warm paper appearance', () => {

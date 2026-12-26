@@ -4,11 +4,13 @@
  * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
  * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
  * Upstream file: packages/app/src/agent-stream/text-reveal.ts
- * Modifications: plain-text Ophinion transcript pacing without markdown parsing or
- * closing-fence withholding; a new segment or first non-empty text starts whole, and
- * completion or reduced motion reveals the full arrived text.
+ * Modifications: Ophinion grapheme-safe trimming loop and markdown-aware closing-fence
+ * withholding restored from Paseo for rendered streaming Markdown; reduced-motion and
+ * no-rAF paths still paint arrived text whole.
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
+
+import { createMarkdownParser } from '../markdown/utils/markdown-parser';
 
 /**
  * Paced reveal for streaming assistant text.
@@ -172,6 +174,35 @@ export function isTextRevealSettled(state: TextRevealState): boolean {
   return state.revealed >= state.target.length;
 }
 
+// Only parse block context when the current line can still become a closer.
+const UNFINISHED_FENCE_RUN = /^ {0,3}(`+|~+)$/;
+const fenceParser = createMarkdownParser({ linkify: false }).disable('inline');
+
+/**
+ * Hold back the closing fence of a code block while it is still being typed.
+ * Inside an open fence, a last line holding fewer markers than its opener is code
+ * until the closing fence arrives, so painting it would add a line that vanishes
+ * a frame later.
+ */
+export function withholdPartialClosingFence(text: string): string {
+  const lineStart = text.lastIndexOf('\n') + 1;
+  if (lineStart === 0) return text;
+  const run = UNFINISHED_FENCE_RUN.exec(text.slice(lineStart))?.[1];
+  if (!run) return text;
+  const lastLine = text.split('\n').length - 1;
+  const open = fenceParser
+    .parse(text, {})
+    .findLast(
+      (token) =>
+        token.type === 'fence' &&
+        token.map !== null &&
+        token.map[0] < lastLine &&
+        token.map[1] === lastLine + 1,
+    );
+  if (!open || open.markup[0] !== run[0] || run.length >= open.markup.length) return text;
+  return text.slice(0, lineStart);
+}
+
 function countTrailingRegionalIndicators(text: string): number {
   let count = 0;
   let cursor = text.length;
@@ -220,9 +251,14 @@ export function visibleRevealedText(
     return state.target;
   }
   if (state.revealed >= state.target.length) {
-    return options?.streaming ? trimIncompleteTrailingCluster(state.target) : state.target;
+    return options?.streaming
+      ? withholdPartialClosingFence(trimIncompleteTrailingCluster(state.target))
+      : state.target;
   }
-  return trimIncompleteTrailingCluster(
-    state.target.slice(0, clampToSafeRevealBoundary(state.target, state.revealed)),
+  // More text is already here, so a partial fence at the cut is certainly unfinished.
+  return withholdPartialClosingFence(
+    trimIncompleteTrailingCluster(
+      state.target.slice(0, clampToSafeRevealBoundary(state.target, state.revealed)),
+    ),
   );
 }

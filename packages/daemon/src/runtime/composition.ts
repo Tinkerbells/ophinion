@@ -1,7 +1,20 @@
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { PluginCapability } from '@ophinion/protocol/plugin';
-import { llmSyncResources, type RoutingConfig } from '@ophinion/protocol/llm';
+import {
+  CHAT_PAGE_MAX_BYTES,
+  CHAT_SESSIONS_PAGE_LIMIT_MAX,
+  CHAT_TRANSCRIPT_PAGE_LIMIT_MAX,
+  ChatSessionsSyncArgsSchema,
+  ChatTranscriptSyncArgsSchema,
+  llmSyncResources,
+  type RoutingConfig,
+} from '@ophinion/protocol/llm';
+import { openDaemonDatabase, type DaemonDatabase } from '../database/index.js';
+import { ChatSessionCoordinator } from '../llm/chat-coordinator.js';
+import { chatSessionsModule, ChatSessionStore } from '../llm/chat-store.js';
+import { createChatSync } from '../llm/chat-sync.js';
+import { redactSecrets } from '../llm/errors.js';
 import type { SyncPageRequest } from '@ophinion/protocol/sync/descriptor';
 import { PluginHost } from '@ophinion/plugin-host';
 import {
@@ -12,8 +25,8 @@ import {
   createLlmSyncProjections,
   createSafeLogger,
   GrantStore,
-  LOCAL_RUNTIME_CALLER_ID,
   LlmGateway,
+  LOCAL_RUNTIME_CALLER_ID,
   McpManager,
   PermissionEngine,
   ProviderSnapshotCache,
@@ -37,6 +50,7 @@ import type { RuntimeConnectionIdentity, RuntimeConnectionPort } from './connect
 import { createBoundedFileLogSink, createRedactingLogSink } from './logging.js';
 import {
   createInMemorySyncDelivery,
+  SyncDomainError,
   SyncSequencer,
   type InMemorySyncDelivery,
   type SyncDeliveryMessage,
@@ -107,7 +121,7 @@ export interface DaemonRuntimeOptions {
   storageRecovery?: StorageRecoveryOptions;
   /** Overrides the bounded local log sink; defaults to `<dataDir>/runtime/daemon.log`. */
   logSink?: StructuredLogSink;
-  /** Derives resource authorization identity from the authenticated connection. */
+  /** Derives resource and command authorization from the authenticated connection. */
   connectionIdentity?: (connection: RuntimeConnectionPort) => RuntimeConnectionIdentity;
 }
 
@@ -158,6 +172,19 @@ function contextWithTask(base: string, taskId: string | undefined): string {
   return taskId === undefined ? base : `${base}:${taskId}`;
 }
 
+function isLocalAdmin(identity: RuntimeConnectionIdentity): boolean {
+  return identity.admin && identity.callerId === LOCAL_RUNTIME_CALLER_ID;
+}
+
+function authorizeChat(identity: RuntimeConnectionIdentity, validArgs: boolean): void {
+  if (!isLocalAdmin(identity)) {
+    throw new SyncDomainError({ code: 'unauthorized', message: 'Local chat access required' });
+  }
+  if (!validArgs) {
+    throw new SyncDomainError({ code: 'invalid_request', message: 'Invalid chat arguments' });
+  }
+}
+
 function createReporter(
   onError: ((error: unknown, context: string) => void) | undefined,
   fallback: (error: unknown, context: string) => void,
@@ -194,15 +221,6 @@ async function boundedStep(
   } finally {
     clearTimeout(handle);
   }
-}
-
-async function resolveAuthenticator(
-  options: DaemonRuntimeOptions,
-  dataDir: string,
-): Promise<RuntimeTokenAuthenticator> {
-  if (options.token !== undefined) return createRuntimeTokenAuthenticator(options.token);
-  const token = await loadOrCreateRuntimeToken(dataDir);
-  return createRuntimeTokenAuthenticator(token);
 }
 
 async function preloadPersistedConfig(
@@ -283,6 +301,8 @@ function createStopController(deps: {
   learning: LearningCore;
   gateway: LlmGateway;
   projections: LlmSyncProjections;
+  database: DaemonDatabase;
+  detachChat: () => void;
   providerRegistry: ProviderRegistry;
   pluginHost: PluginHost;
   delivery: InMemorySyncDelivery;
@@ -336,6 +356,7 @@ function createStopController(deps: {
         deps.shutdownTimeoutMs,
         deps.report,
       );
+      await boundedStep('chat', deps.detachChat, deps.shutdownTimeoutMs, deps.report);
       await boundedStep(
         'projections',
         () => deps.projections.closeAndDrain(),
@@ -348,6 +369,12 @@ function createStopController(deps: {
         deps.shutdownTimeoutMs,
         deps.report,
       );
+      await boundedStep(
+        'database',
+        () => deps.database.close(),
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
     })();
     return stopPromise;
   };
@@ -355,6 +382,7 @@ function createStopController(deps: {
 
 interface ResolvedRuntimeInstance {
   dataDir: string;
+  database: DaemonDatabase;
   endpoint: RuntimeEndpoint;
   identity: RuntimeInstanceIdentity;
 }
@@ -369,12 +397,29 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
   }
   const dataDir = resolve(options.dataDir);
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const identity = createInstanceIdentity(options.now ?? Date.now);
+  const now = options.now ?? Date.now;
+  const identity = createInstanceIdentity(now);
   await acquireInstanceLock(dataDir, identity);
+  let database: DaemonDatabase | undefined;
+  const report = createReporter(options.onError, (_error, context) => {
+    console.error(`[ophinion/daemon] ${context}`);
+  });
   try {
     const endpoint = await resolveRuntimeEndpoint(dataDir, options.endpoint);
-    return await createDaemonRuntimeInstance(options, { dataDir, endpoint, identity });
+    database = await openDaemonDatabase({
+      path: join(dataDir, 'daemon.db'),
+      modules: [chatSessionsModule],
+      now: () => new Date(now()),
+      onCheckpointError: (error) => report(error, 'database:checkpoint'),
+      onWarning: (message, error) => report(error, `database:${message}`),
+    });
+    return await createDaemonRuntimeInstance(options, { dataDir, endpoint, identity, database });
   } catch (error) {
+    try {
+      database?.close();
+    } catch (closeError) {
+      report(closeError, 'startup:database-close');
+    }
     await releaseInstanceLock(dataDir, identity).catch(() => undefined);
     throw error;
   }
@@ -388,7 +433,7 @@ async function createDaemonRuntimeInstance(
   options: DaemonRuntimeOptions,
   resolved: ResolvedRuntimeInstance,
 ): Promise<DaemonRuntime> {
-  const { dataDir, endpoint, identity } = resolved;
+  const { dataDir, endpoint, identity, database } = resolved;
   const now = options.now ?? Date.now;
   const baseLogSink =
     options.logSink ??
@@ -416,7 +461,8 @@ async function createDaemonRuntimeInstance(
   const daemonId = await loadOrCreateDaemonIdentity(dataDir, (error, context) => {
     report(error, context);
   });
-  const authenticator = await resolveAuthenticator(options, dataDir);
+  const runtimeToken = options.token ?? (await loadOrCreateRuntimeToken(dataDir));
+  const authenticator = createRuntimeTokenAuthenticator(runtimeToken);
 
   const sequencer = new SyncSequencer();
   const delivery = createInMemorySyncDelivery({
@@ -447,7 +493,7 @@ async function createDaemonRuntimeInstance(
     errorReporter: (error, context) => report(error, `secrets:${context}`),
   });
   await secrets.reload();
-  redactLogText = (text) => secrets.redact(text);
+  redactLogText = (text) => redactSecrets(secrets.redact(text), [runtimeToken]);
   const configStore = new ConfigStore({
     dataDir,
     secrets,
@@ -547,7 +593,10 @@ async function createDaemonRuntimeInstance(
     },
     onError: (error, taskId) => report(error, contextWithTask('task-content', taskId)),
   });
+  const chat = new ChatSessionCoordinator(new ChatSessionStore(database), taskStore, taskContent);
   const gateway = new LlmGateway({
+    chat,
+    redactionSecrets: [runtimeToken],
     clock: now,
     providers: providerRegistry,
     getRoutingConfig: () => routingConfig,
@@ -570,6 +619,7 @@ async function createDaemonRuntimeInstance(
   gatewayRef.current = gateway;
 
   const settingsRouter = createLlmSettingsRouter({
+    chat,
     configStore,
     secrets,
     registry: providerRegistry,
@@ -587,11 +637,11 @@ async function createDaemonRuntimeInstance(
     daemonId,
   });
   await settingsRouter.initializeProjections();
-  const handleSettings = async (request: unknown): Promise<unknown> => {
-    const response = await settingsRouter.handle(request, {
-      callerId: LOCAL_RUNTIME_CALLER_ID,
-      admin: true,
-    });
+  const handleSettings = async (
+    request: unknown,
+    caller: RuntimeConnectionIdentity,
+  ): Promise<unknown> => {
+    const response = await settingsRouter.handle(request, caller);
     if (response.action === 'setRouting' && response.error === null) {
       try {
         await refreshRoutingConfig();
@@ -603,6 +653,7 @@ async function createDaemonRuntimeInstance(
   };
 
   const shutdownHandler: { request?: () => Promise<void> } = {};
+  const resolveCaller = options.connectionIdentity;
   const dispatcher: RuntimeDispatcher = createRuntimeDispatcher({
     delivery,
     handleSettings,
@@ -617,9 +668,12 @@ async function createDaemonRuntimeInstance(
       ? { transactionLimits: options.transactionLimits }
       : {}),
     now,
-    ...(options.connectionIdentity !== undefined
-      ? { resolveConnectionIdentity: options.connectionIdentity }
-      : {}),
+    resolveConnectionIdentity:
+      resolveCaller &&
+      ((connection) => {
+        const caller = resolveCaller(connection);
+        return { callerId: caller.callerId, admin: isLocalAdmin(caller) };
+      }),
     onError: report,
   });
   dispatcher.registerResource({
@@ -651,6 +705,26 @@ async function createDaemonRuntimeInstance(
     backend: taskContent,
     authorize: (args, identity) => taskContent.authorize(args.taskId, identity),
     allow: (args, identity) => taskContent.allow(args.taskId, identity),
+  });
+
+  const chatSync = createChatSync(chat, sequencer);
+  dispatcher.registerResource({
+    resource: llmSyncResources.chatSessions,
+    backend: chatSync.sessions,
+    authorize: (args, caller) =>
+      authorizeChat(caller, ChatSessionsSyncArgsSchema.safeParse(args).success),
+    allow: (_args, caller) => isLocalAdmin(caller),
+    maxPageSize: CHAT_SESSIONS_PAGE_LIMIT_MAX,
+    maxResponseBytes: CHAT_PAGE_MAX_BYTES,
+  });
+  dispatcher.registerResource({
+    resource: llmSyncResources.chatTranscript,
+    backend: chatSync.transcript,
+    authorize: (args, caller) =>
+      authorizeChat(caller, ChatTranscriptSyncArgsSchema.safeParse(args).success),
+    allow: (_args, caller) => isLocalAdmin(caller),
+    maxPageSize: CHAT_TRANSCRIPT_PAGE_LIMIT_MAX,
+    maxResponseBytes: CHAT_PAGE_MAX_BYTES,
   });
 
   learning.register({
@@ -711,6 +785,8 @@ async function createDaemonRuntimeInstance(
   };
 
   const stopController = createStopController({
+    database,
+    detachChat: chatSync.detach,
     server,
     dispatcher,
     settingsRouter,

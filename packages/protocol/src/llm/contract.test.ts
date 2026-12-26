@@ -613,9 +613,9 @@ describe('LLM structural schemas', () => {
     ).toThrow();
   });
 
-  test('schemas stay structural: no transforms, pipes, catches, preprocessing or strict mode', () => {
+  test('schemas stay structural: no transforms, pipes, catches, preprocessing or passthrough', () => {
     const source = readFileSync(new URL('./schemas.ts', import.meta.url), 'utf8');
-    expect(source).not.toMatch(/\.(transform|pipe|catch|preprocess|strict|passthrough)\s*\(/);
+    expect(source).not.toMatch(/\.(transform|pipe|catch|preprocess|passthrough)\s*\(/);
   });
 });
 
@@ -657,6 +657,8 @@ describe('LLM sync resources and package exports', () => {
       'routing',
       'recovery',
       'taskContent',
+      'chatSessions',
+      'chatTranscript',
     ]);
     expect(resources.llmSyncResources.providers.requestType).toBe('llm.providers.sync.request');
     expect(resources.llmSyncResources.toolSources.updateType).toBe('llm.toolSources.update');

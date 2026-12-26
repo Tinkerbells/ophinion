@@ -12,7 +12,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint . --max-warnings=0",
-    "build": "tsc -b packages/protocol packages/daemon packages/client packages/plugin-sdk packages/plugin-host && pnpm --filter @ophinion/desktop run build && pnpm --filter @ophinion/ui --filter @ophinion/app run typecheck",
+    "build": "pnpm --filter @ophinion/highlight run build && tsc -b packages/protocol packages/daemon packages/client packages/plugin-sdk packages/plugin-host && pnpm --filter @ophinion/desktop run build && pnpm --filter @ophinion/ui --filter @ophinion/app run typecheck",
     "build:desktop": "pnpm --filter @ophinion/daemon run build && pnpm --filter @ophinion/desktop run build",
     "dev:desktop": "pnpm --filter @ophinion/daemon run build && pnpm --filter @ophinion/desktop run dev",
     "package:desktop": "pnpm run export:web && pnpm run build:desktop && pnpm --filter @ophinion/desktop run package",

@@ -10,7 +10,7 @@
 
 import { useState, type ReactNode } from 'react';
 import { observer } from 'mobx-react-lite';
-import { PressRow, SearchField, Stack, StatusBadge, Text } from '@ophinion/ui';
+import { Inline, PressRow, SearchField, Stack, StatusBadge, Text } from '@ophinion/ui';
 
 import type { LlmSettingsModel } from '../../llm/model';
 import { buildModelBrowserGroups } from './model-settings-model';
@@ -38,29 +38,35 @@ export const ModelBrowser = observer(function ModelBrowser({ llm }: ModelBrowser
     body = <Text muted>No models match this search.</Text>;
   } else {
     body = (
-      <Stack gap={4}>
-        {groups.map((group, index) => (
-          <Stack key={`${group.providerLabel}-${index}`} gap={1}>
-            <Text variant="label" muted>
-              {group.providerLabel}
-            </Text>
-            <Stack gap={0}>
-              {group.rows.map((row) => {
-                const description =
-                  row.reason !== null ? `${row.modelId} · ${row.reason}` : row.modelId;
-                return (
+      <Stack gap={5}>
+        {groups.map((group, index) => {
+          return (
+            <Stack key={`${group.providerLabel}-${index}`} gap={2}>
+              <Stack gap={1}>
+                <Inline gap={2}>
+                  <Text variant="sectionTitle">{group.providerLabel}</Text>
+                  {group.rows[0]?.statusLabel !== 'Ready' ? (
+                    <StatusBadge
+                      label={group.rows[0]?.statusLabel ?? ''}
+                      tone={group.rows[0]?.tone}
+                    />
+                  ) : null}
+                </Inline>
+              </Stack>
+              <Stack gap={0}>
+                {group.rows.map((row) => (
                   <PressRow
                     key={row.key}
                     label={row.label}
-                    description={description}
+                    description={row.modelId}
+                    identifier
                     wrap
-                    trailing={<StatusBadge label={row.statusLabel} tone={row.tone} />}
                   />
-                );
-              })}
+                ))}
+              </Stack>
             </Stack>
-          </Stack>
-        ))}
+          );
+        })}
       </Stack>
     );
   }

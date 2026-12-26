@@ -12,9 +12,9 @@
  * Copyright (c) 2025 Founded Labs, MIT License. See THIRD_PARTY_NOTICES.md.
  */
 
+import { InterfaceText as Text, useFontStyle } from '../../../theme/fonts';
 import { useId, useState, type ReactNode, type Ref } from 'react';
 import {
-  Text,
   TextInput,
   View,
   type StyleProp,
@@ -43,6 +43,7 @@ export interface FieldProps {
   onChangeText: (value: string) => void;
   error?: string | null;
   description?: string;
+  compactLabel?: boolean;
   labelAccessory?: ReactNode;
   multiline?: boolean;
   secureTextEntry?: boolean;
@@ -54,6 +55,9 @@ export interface FieldProps {
   keyboardType?: TextInputProps['keyboardType'];
   returnKeyType?: TextInputProps['returnKeyType'];
   onSubmitEditing?: () => void;
+  onBlur?: () => void;
+  maxLength?: number;
+  onEscape?: () => void;
   autoCapitalize?: TextInputProps['autoCapitalize'];
   autoCorrect?: boolean;
   inputRef?: Ref<FieldInputHandle>;
@@ -147,6 +151,7 @@ function inputStyle(large: boolean, multiline: boolean): TextStyle {
 interface FieldFrameProps {
   label: string;
   description?: string;
+  compactLabel?: boolean;
   labelAccessory?: ReactNode;
   error?: string | null;
   errorId: string;
@@ -159,6 +164,7 @@ interface FieldFrameProps {
 function FieldFrame({
   label,
   description,
+  compactLabel,
   labelAccessory,
   error,
   errorId,
@@ -183,15 +189,17 @@ function FieldFrame({
 
   return (
     <View className="gap-2" testID={testID}>
-      <View className="gap-1">
-        <View className="flex-row flex-wrap items-center justify-between gap-2">
-          <Text className={fieldLabelVariants()}>{label}</Text>
-          {labelAccessory ?? null}
+      {!compactLabel && (
+        <View className="gap-1">
+          <View className="flex-row flex-wrap items-center justify-between gap-2">
+            <Text className={fieldLabelVariants()}>{label}</Text>
+            {labelAccessory ?? null}
+          </View>
+          {description ? (
+            <Text className="text-caption text-foregroundMuted">{description}</Text>
+          ) : null}
         </View>
-        {description ? (
-          <Text className="text-caption text-foregroundMuted">{description}</Text>
-        ) : null}
-      </View>
+      )}
       <AnimatedView className={fieldFrameVariants({ state })} style={[frameStyle, motionStyle]}>
         {children}
       </AnimatedView>
@@ -219,6 +227,7 @@ export function Field({
   onChangeText,
   error = null,
   description,
+  compactLabel,
   labelAccessory,
   multiline = false,
   secureTextEntry = false,
@@ -230,6 +239,9 @@ export function Field({
   keyboardType,
   returnKeyType,
   onSubmitEditing,
+  onBlur,
+  maxLength,
+  onEscape,
   autoCapitalize,
   autoCorrect,
   inputRef,
@@ -238,12 +250,14 @@ export function Field({
   const colors = useTheme();
   const { controlHeight } = useLayout();
   const [focused, setFocused] = useState(false);
+  const font = useFontStyle('interface', large ? 18 : 16, large ? 28 : 24);
   const errorId = `field-error-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   return (
     <FieldFrame
       label={label}
       description={description}
+      compactLabel={compactLabel}
       labelAccessory={labelAccessory}
       error={error}
       errorId={errorId}
@@ -270,9 +284,24 @@ export function Field({
         autoCorrect={secureTextEntry ? false : autoCorrect}
         autoFocus={autoFocus}
         onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
+        onKeyPress={
+          onEscape
+            ? (event) => {
+                if (event.nativeEvent.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onEscape();
+                }
+              }
+            : undefined
+        }
+        maxLength={maxLength}
+        onBlur={() => {
+          setFocused(false);
+          onBlur?.();
+        }}
         className={inputVariants({ size: large ? 'large' : 'default', multiline })}
-        style={inputStyle(large, multiline)}
+        style={[inputStyle(large, multiline), font]}
         {...errorAccessibility(error, errorId)}
       />
     </FieldFrame>
@@ -285,6 +314,7 @@ export function SearchField({
   onChangeText,
   error = null,
   description,
+  compactLabel,
   labelAccessory,
   placeholder,
   large = false,
@@ -296,6 +326,7 @@ export function SearchField({
   const colors = useTheme();
   const { controlHeight, smallHeight } = useLayout();
   const [focused, setFocused] = useState(false);
+  const font = useFontStyle('interface', large ? 18 : 16, large ? 28 : 24);
   const errorId = `search-error-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const iconSize = large ? metrics.iconSize.lg : metrics.iconSize.md;
 
@@ -303,6 +334,7 @@ export function SearchField({
     <FieldFrame
       label={label}
       description={description}
+      compactLabel={compactLabel}
       labelAccessory={labelAccessory}
       error={error}
       errorId={errorId}
@@ -326,7 +358,7 @@ export function SearchField({
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         className={inputVariants({ size: large ? 'large' : 'default', multiline: false })}
-        style={inputStyle(large, false)}
+        style={[inputStyle(large, false), font]}
         onKeyPress={
           onKeyDown
             ? (event) => {

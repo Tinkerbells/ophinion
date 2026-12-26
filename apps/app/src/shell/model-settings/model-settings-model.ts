@@ -167,9 +167,6 @@ export interface ProviderRowSummaryInput {
 export function providerRowSummary(view: ProviderRowSummaryInput): ProviderRowSummary {
   const status = providerStatusPresentation(view.enabled ? view.status : 'disabled');
   const parts = [view.typeLabel ?? view.configType, formatModelCount(view.modelCount)];
-  if (view.stale) parts.push('Stale');
-  if (view.refreshing) parts.push('Refreshing');
-  if (!view.connected) parts.push('Disconnected');
   let statusLabel = status.label;
   let tone = status.tone;
   if (view.enabled && !view.connected) {
@@ -179,6 +176,9 @@ export function providerRowSummary(view: ProviderRowSummaryInput): ProviderRowSu
     statusLabel = 'Stale';
     tone = 'warning';
   }
+  if (view.stale && statusLabel !== 'Stale') parts.push('Stale');
+  if (view.refreshing) parts.push('Refreshing');
+  if (!view.connected && statusLabel !== 'Disconnected') parts.push('Disconnected');
   return { description: parts.join(' · '), statusLabel, tone };
 }
 

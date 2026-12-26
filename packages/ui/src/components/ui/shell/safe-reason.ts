@@ -1,6 +1,8 @@
 // Catalog diagnostics are not public copy. Only known reasons may reach a label or announcement.
 export function safeModelReason(reason: string | undefined, fallback: string): string {
   switch (reason) {
+    case 'missing':
+      return 'The selected model is no longer configured. Choose another model.';
     case 'unreachable':
       return 'Provider is unreachable.';
     case 'disabled':

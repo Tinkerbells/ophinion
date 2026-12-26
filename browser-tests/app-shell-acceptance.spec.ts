@@ -1,7 +1,7 @@
 import { expect, test, type Locator } from '@playwright/test';
 
 const LIGHT_SURFACE = 'rgb(255, 255, 255)';
-const DARK_SURFACE = 'rgb(10, 10, 10)';
+const DARK_SURFACE = 'rgb(25, 25, 25)';
 
 async function controlHeight(locator: Locator): Promise<number> {
   const box = await locator.boundingBox();
@@ -43,7 +43,7 @@ test('production shell stays unavailable without fixture models and keeps deskto
   await expect(nav).toBeVisible();
   expect(await controlHeight(nav.getByRole('button', { name: 'New session' }))).toBe(28);
   expect(await controlHeight(nav.getByRole('button', { name: 'Search sessions' }))).toBe(28);
-  for (const label of ['Session workspace', 'Practice', 'Reading', 'Models']) {
+  for (const label of ['Session workspace', 'Practice', 'Settings']) {
     expect(await controlHeight(nav.getByRole('button', { name: label, exact: true }))).toBe(32);
   }
 
@@ -51,21 +51,19 @@ test('production shell stays unavailable without fixture models and keeps deskto
   await expect(page).toHaveURL(/\/settings\/models$/);
   await expect(page.getByRole('heading', { name: 'Model configuration' })).toBeVisible();
   await expect(page.getByText(/No model providers are connected yet/i)).toBeVisible();
-  await expect(page.getByRole('main')).toBeFocused();
-  expect(await controlHeight(page.getByRole('button', { name: 'Back to session workspace' }))).toBe(
-    32,
-  );
-  await page.getByRole('button', { name: 'Back to session workspace' }).click();
+  await expect(page.getByRole('dialog', { name: 'Settings / Models' })).toBeFocused();
+  expect(await controlHeight(page.getByRole('button', { name: 'Close', exact: true }))).toBe(28);
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(message).toHaveValue('Draft in production');
-  await expect(message).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Configure', exact: true })).toBeFocused();
   await expect(page.getByRole('button', { name: /^Model: / })).toHaveCount(0);
 
   await page.emulateMedia({ colorScheme: 'dark' });
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
   await expect(nav).toBeVisible();
   nav = page.getByRole('navigation', { name: 'Sessions and navigation' });
-  await nav.getByRole('button', { name: 'Models', exact: true }).click();
+  await nav.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/models$/);
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
   await page.emulateMedia({ colorScheme: 'light' });
@@ -73,11 +71,11 @@ test('production shell stays unavailable without fixture models and keeps deskto
   expect(calls).toEqual([]);
 });
 
-test('direct reading load keeps the first tab stop on Show sidebar', async ({ page }) => {
+test('direct reading load keeps the first tab stop on settings search', async ({ page }) => {
   await page.setViewportSize({ width: 1000, height: 760 });
   await page.emulateMedia({ colorScheme: 'light' });
   await page.goto('/settings/reading');
   await expect(page.getByRole('heading', { name: 'Reading preferences' })).toBeVisible();
   await page.keyboard.press('Tab');
-  await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
+  await expect(page.getByRole('textbox', { name: 'Search settings' })).toBeFocused();
 });

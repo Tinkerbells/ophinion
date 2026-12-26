@@ -37,7 +37,7 @@ test('omp provider form comes from daemon metadata, discovers harness models, va
     await page.getByRole('textbox', { name: 'Daemon endpoint' }).fill(daemon.endpoint);
     await page.getByLabel('Access token', { exact: true }).fill(daemon.token);
     await page.getByRole('button', { name: 'Connect', exact: true }).click();
-    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('connection-status')).toHaveText('Connected');
 
     // Add an omp provider using fields generated from the daemon metadata.
     await page.getByRole('button', { name: 'Add provider', exact: true }).click();
@@ -258,7 +258,7 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   await page.getByRole('textbox', { name: 'Daemon endpoint' }).fill(daemon.endpoint);
   await page.getByLabel('Access token', { exact: true }).fill(daemon.token);
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
   const row = page.getByTestId('provider-row-http-main');
   await expect(row).toContainText('Ready');
   await expect(row).toContainText('2 models');
@@ -268,7 +268,9 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   provider.holdModels = true;
   provider.modelsMode = 'fail';
   await daemon.restart();
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected', {
+    timeout: 20_000,
+  });
   await expect
     .poll(() => provider.modelsRequests.length, { timeout: 20_000 })
     .toBeGreaterThan(requestsBeforeRestart);
@@ -314,7 +316,11 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(row).toContainText('Ready');
   await expect(row).not.toContainText('Stale');
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole('dialog', { name: 'Settings / Models' })
+      .getByText('Alpha Model', { exact: true }),
+  ).toBeVisible();
 
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
   await observation.expectNoCredentialLeak(daemon.token);
@@ -351,7 +357,7 @@ test('opening the picker while stale coalesces to one refresh and keeps rows vis
   await page.getByLabel('Access token', { exact: true }).fill(daemon.token);
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await wire.waitForWelcome(1);
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
   await expect(page.getByTestId('provider-row-http-main')).toContainText('Ready');
   await expect(page.getByTestId('provider-row-http-main')).toContainText('2 models');
 
@@ -446,7 +452,7 @@ test('cold start with an unreachable daemon shows the persistent cached catalog 
     await page.getByRole('textbox', { name: 'Daemon endpoint' }).fill(daemon.endpoint);
     await page.getByLabel('Access token', { exact: true }).fill(daemon.token);
     await page.getByRole('button', { name: 'Connect', exact: true }).click();
-    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('connection-status')).toHaveText('Connected');
     await expect(page.getByTestId('provider-row-http-main')).toContainText('2 models');
     await expect(page.getByTestId('provider-row-omp-local')).toContainText('2 models');
 
@@ -484,7 +490,7 @@ test('cold start with an unreachable daemon shows the persistent cached catalog 
     await coldPage.setViewportSize({ width: 1280, height: 900 });
     await coldPage.emulateMedia({ colorScheme: 'light' });
     await coldPage.goto('/settings/models');
-    await expect(coldPage.getByText('Disconnected', { exact: true })).toBeVisible();
+    await expect(coldPage.getByTestId('connection-status')).toHaveText('Disconnected');
     const httpRow = coldPage.getByTestId('provider-row-http-main');
     const ompRow = coldPage.getByTestId('provider-row-omp-local');
     await expect(httpRow).toContainText('Stale');
@@ -591,7 +597,7 @@ test('switching daemon connections clears the previous catalog view and scopes c
     expect(identityA).not.toBeNull();
 
     await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
-    await expect(page.getByText('Disconnected', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('connection-status')).toHaveText('Disconnected');
     await expect(page.getByTestId('provider-row-provider-a')).toHaveCount(0);
     await expect(page.getByText('No model providers are connected yet.')).toBeVisible();
 

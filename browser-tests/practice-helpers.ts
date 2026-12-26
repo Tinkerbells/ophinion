@@ -1,7 +1,7 @@
 import { expect, type Locator, type Page } from '@playwright/test';
 
 export const LIGHT_SURFACE = 'rgb(255, 255, 255)';
-export const DARK_SURFACE = 'rgb(10, 10, 10)';
+export const DARK_SURFACE = 'rgb(25, 25, 25)';
 
 export function escapeRegExp(value: string): string {
   return value.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -9,7 +9,7 @@ export function escapeRegExp(value: string): string {
 
 export async function openDestination(
   page: Page,
-  label: 'Practice' | 'Session workspace' | 'Reading' | 'Models',
+  label: 'Practice' | 'Session workspace' | 'Settings',
 ): Promise<void> {
   const showSidebar = page.getByRole('button', { name: 'Show sidebar', exact: true });
   if (await showSidebar.isVisible()) {

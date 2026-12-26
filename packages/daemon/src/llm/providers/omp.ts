@@ -98,7 +98,8 @@ function readOmpPositiveInt(
 
 function readOmpThinkingOptions(entry: Record<string, unknown>): string[] | undefined {
   let raw: unknown;
-  if (Array.isArray(entry.thinkingOptions)) raw = entry.thinkingOptions;
+  if (Array.isArray(entry.thinking)) raw = entry.thinking;
+  else if (Array.isArray(entry.thinkingOptions)) raw = entry.thinkingOptions;
   else if (Array.isArray(entry.thinking_options)) raw = entry.thinking_options;
   if (!Array.isArray(raw)) return undefined;
   const thinking: string[] = [];
@@ -380,6 +381,7 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         configuredMode === 'rpc' ? ['--mode', 'rpc'] : ['-p', '--mode', 'json'];
       args.push('--no-session', '--no-title');
       if (taskModel !== undefined) args.push('--model', taskModel);
+      if (task.reasoningLevel !== undefined) args.push(`--thinking=${task.reasoningLevel}`);
       args.push(...OMP_NO_TOOLS_ARGS);
       const stdin =
         configuredMode === 'rpc'
@@ -403,6 +405,7 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         ? ['--rpc', '--output-format', 'jsonl']
         : ['--headless', '--output-format', 'jsonl'];
     if (taskModel !== undefined) args.push('--model', taskModel);
+    if (task.reasoningLevel !== undefined) args.push(`--thinking=${task.reasoningLevel}`);
     args.push('--permission-mode', task.tier === 'workspace' ? 'workspace' : 'host');
     args.push(task.network ? '--network' : '--no-network');
     for (const tool of ompPreapprovedTools(task)) args.push('--allowed-tool', tool);

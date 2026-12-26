@@ -124,6 +124,7 @@ function OpenAdaptiveModalSheet({
   dismissible = true,
   snapPoints,
   onExited,
+  sidebar,
 }: OpenAdaptiveModalSheetProps) {
   const layout = useLayout();
   const { compact } = layout;
@@ -206,7 +207,7 @@ function OpenAdaptiveModalSheet({
         ref={dialogRef}
         data-ophinion-dialog=""
         className="pointer-events-auto"
-        style={DIALOG_STYLE}
+        style={sidebar ? { ...DIALOG_STYLE, backdropFilter: 'blur(3px)' } : DIALOG_STYLE}
         tabIndex={-1}
         aria-modal="true"
         aria-labelledby={titleId}
@@ -218,6 +219,7 @@ function OpenAdaptiveModalSheet({
       >
         <AdaptiveModalSheetView
           compact={compact}
+          sidebar={sidebar}
           shown={shown}
           title={title}
           subtitle={subtitle}

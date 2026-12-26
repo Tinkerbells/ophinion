@@ -49,6 +49,7 @@ import type { AsyncKeyValueStorage } from '@ophinion/client/llm';
 import type { SharedHostSource } from '../learning/connection-source';
 import {
   LlmConnection,
+  type ChatHistoryConnection,
   type LlmConnectionHandle,
   type LlmConnectionStatus,
   type LlmSettingsCommands,
@@ -405,6 +406,14 @@ export class LlmSettingsModel {
   get taskClient(): LlmTaskSubmitClient | null {
     if (!this.connected) return null;
     return this.connection.settings ?? null;
+  }
+
+  get chatHistory(): ChatHistoryConnection | null {
+    return this.connection.chatHistory ?? null;
+  }
+
+  subscribeChatConnection(listener: () => void): () => void {
+    return this.connection.addChangeListener(listener);
   }
 
   /** Opens the ephemeral live content stream for an accepted task while connected. */

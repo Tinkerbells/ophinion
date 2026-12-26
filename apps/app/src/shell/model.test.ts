@@ -1094,7 +1094,7 @@ describe('ShellModel', () => {
     shell.setAttachments('remote-1', [FIRST_ATTACHMENT]);
     shell.selectModel('remote-1', { modelId: SECOND_MODEL.id });
 
-    const forkId = shell.forkSession('remote-1', 'm2');
+    const forkId = await shell.forkSession('remote-1', 'm2');
 
     expect(forkId).toBe('local-session-1');
     expect(shell.activeSessionId).toBe(forkId);
@@ -1140,7 +1140,7 @@ describe('ShellModel', () => {
     expect(shell.activeContextUsedTokens).toBe(12000);
     expect(shell.contextUsedTokensFor('remote-1')).toBe(12000);
 
-    const forkId = shell.forkSession('remote-1', 'm1');
+    const forkId = await shell.forkSession('remote-1', 'm1');
     expect(forkId).toBe('local-session-1');
     expect(shell.activeSessionTitle).toBe('Branch of Algebra foundations');
     expect(shell.sessions[1]?.title).toBe('Algebra foundations');
@@ -1168,8 +1168,8 @@ describe('ShellModel', () => {
     await shell.loadSessions();
     await shell.selectSession('remote-1');
 
-    expect(shell.forkSession('remote-1', 'missing-message')).toBeNull();
-    expect(shell.forkSession('missing-source', 'm1')).toBeNull();
+    expect(await shell.forkSession('remote-1', 'missing-message')).toBeNull();
+    expect(await shell.forkSession('missing-source', 'm1')).toBeNull();
     expect(shell.activeSessionId).toBe('remote-1');
     expect(shell.sessions.map((session) => session.id)).toEqual(['remote-1']);
     expect(shell.messagesFor('remote-1')).toEqual(messages);
@@ -1193,7 +1193,7 @@ describe('ShellModel', () => {
     const sending = shell.send();
     expect(shell.isBusy('remote-1')).toBe(true);
 
-    const forkId = shell.forkSession('remote-1', 'm2');
+    const forkId = await shell.forkSession('remote-1', 'm2');
     expect(forkId).toBe('local-session-1');
     expect(shell.activeSessionId).toBe(forkId);
     expect(shell.activeBusy).toBe(false);

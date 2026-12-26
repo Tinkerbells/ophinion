@@ -245,7 +245,8 @@ test('paced reveal paints only arrived text, starts whole, snaps on completion a
     REDUCED_MOTION_FULL_TEXT,
   );
   const reducedSamples = await readRevealSamples(page);
-  expect(reducedSamples).toEqual([FIRST_TEXT.length, REDUCED_MOTION_FULL_TEXT.length]);
+  // The Markdown renderer trims the source's trailing space from rendered paragraph text.
+  expect(reducedSamples).toEqual([FIRST_TEXT.length, REDUCED_MOTION_FULL_TEXT.trimEnd().length]);
 });
 
 test('follow stays near bottom, keeps a far reader anchored, preserves disclosure position and memoizes history', async ({
@@ -274,7 +275,7 @@ test('follow stays near bottom, keeps a far reader anchored, preserves disclosur
   await page.getByRole('button', { name: 'Emit long burst', exact: true }).click();
   await expect
     .poll(async () => (await answerLocator(page).textContent())?.length ?? 0)
-    .toBe(FIRST_TEXT.length + LONG_REPLY_TEXT.length);
+    .toBe((FIRST_TEXT + LONG_REPLY_TEXT).trimEnd().length);
   await expect.poll(nearBottom).toBe(true);
 
   await scroller.evaluate((element) => {
@@ -283,12 +284,11 @@ test('follow stays near bottom, keeps a far reader anchored, preserves disclosur
     metrics.dispatchEvent(new Event('scroll', { bubbles: true }));
   });
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(0);
-  const beforeFarBurst = (await answerLocator(page).textContent())?.length ?? 0;
 
   await page.getByRole('button', { name: 'Emit burst', exact: true }).click();
   await expect
     .poll(async () => (await answerLocator(page).textContent())?.length ?? 0)
-    .toBe(beforeFarBurst + BURST_SUFFIX.length);
+    .toBe((FIRST_TEXT + LONG_REPLY_TEXT + BURST_SUFFIX).trimEnd().length);
   expect(await scroller.evaluate((element) => element.scrollTop)).toBeLessThanOrEqual(1);
   expect(
     await page.evaluate(() =>

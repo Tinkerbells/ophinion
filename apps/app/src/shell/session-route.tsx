@@ -40,9 +40,9 @@ const WorkspaceModelSelector = observer(function WorkspaceModelSelector({
       models={model.modelCatalog}
       selection={model.activeModelSelection}
       onChange={(next) =>
-        sessionId === null ? model.selectHomeModel(next) : model.selectModel(sessionId, next)
+        sessionId === null ? model.selectHomeModel(next) : void model.selectModel(sessionId, next)
       }
-      onConfigure={() => router.navigate('/settings/models')}
+      onConfigure={() => router.push('/settings/models')}
       busy={model.activeBusy}
       openSignal={model.modelMenuRequest}
       contextUsedTokens={sessionId === null ? undefined : model.contextUsedTokensFor(sessionId)}
@@ -112,46 +112,57 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
   };
   const forkFromMessage = useCallback(
     (messageId: string) => {
-      const forkId = model.forkSession(id, messageId);
-      if (forkId === null) return;
-      router.navigate(`/sessions/${forkId}`);
+      void model.forkSession(id, messageId).then((forkId) => {
+        if (forkId && model.activeSessionId === forkId) router.navigate(`/sessions/${forkId}`);
+      });
     },
     [id, model, router],
   );
+  const actionError = model.activeActionError;
   return (
-    <SessionWorkspace
-      title={model.activeSessionTitle ?? 'New session'}
-      messages={messages}
-      pendingMessage={model.activePendingMessage}
-      streamingMessage={streamingMessage}
-      isReasoningExpanded={(messageId) => model.isReasoningExpanded(messageId)}
-      onToggleReasoningExpanded={model.toggleReasoningExpanded}
-      actions={
-        <IconButton
-          ref={openers?.context}
-          label={model.contextRequested ? 'Hide context' : 'Context'}
-          onPress={model.contextRequested ? model.closeContext : model.requestContext}
-          icon={<PanelRight size={metrics.iconSize.md} color={colors.foregroundMuted} />}
-        />
-      }
-      sidebarOpen={model.sidebarOpen}
-      onToggleSidebar={model.toggleSidebar}
-      modelSelector={<WorkspaceModelSelector sessionId={id} />}
-      draft={model.draftFor(id)}
-      onDraftChange={(value) => model.setDraft(id, value)}
-      attachments={model.attachmentsFor(id)}
-      onAttachmentsChange={(items) => model.setAttachments(id, items)}
-      onSend={send}
-      onStop={() => model.stop(id)}
-      onRetrySend={() => void model.retry(id)}
-      retryTarget={model.activeRetryTarget ?? undefined}
-      retryDisabledReason={model.activeRetryDisabledReason}
-      onForkMessage={forkFromMessage}
-      busy={model.activeBusy}
-      canSend={model.canSend}
-      disabledReason={model.activeBusy || model.usableModel ? model.sendDisabledReason : null}
-      failureMessage={model.activeSendError}
-    />
+    <Stack gap={0} fill>
+      {actionError ? <Alert title="Session change failed" message={actionError} /> : null}
+      {model.activeBusy && !model.activeSending ? (
+        <LoadingState label="Waiting for the current response to finish" />
+      ) : null}
+      <SessionWorkspace
+        title={model.activeSessionTitle ?? 'New session'}
+        messages={messages}
+        hasOlderMessages={model.activeHasOlderMessages}
+        loadingOlderMessages={model.activeLoadingOlderMessages}
+        olderMessagesError={model.activeOlderMessagesError}
+        onLoadOlderMessages={() => void model.loadOlderMessages(id)}
+        pendingMessage={model.activePendingMessage}
+        streamingMessage={streamingMessage}
+        isReasoningExpanded={(messageId) => model.isReasoningExpanded(messageId)}
+        onToggleReasoningExpanded={model.toggleReasoningExpanded}
+        actions={
+          <IconButton
+            ref={openers?.context}
+            label={model.contextRequested ? 'Hide context' : 'Context'}
+            onPress={model.contextRequested ? model.closeContext : model.requestContext}
+            icon={<PanelRight size={metrics.iconSize.md} color={colors.foregroundMuted} />}
+          />
+        }
+        sidebarOpen={model.sidebarOpen}
+        onToggleSidebar={model.toggleSidebar}
+        modelSelector={<WorkspaceModelSelector sessionId={id} />}
+        draft={model.draftFor(id)}
+        onDraftChange={(value) => model.setDraft(id, value)}
+        attachments={model.attachmentsFor(id)}
+        onAttachmentsChange={(items) => model.setAttachments(id, items)}
+        onSend={send}
+        onStop={() => model.stop(id)}
+        onRetrySend={() => void model.retry(id)}
+        retryTarget={model.activeRetryTarget ?? undefined}
+        retryDisabledReason={model.activeRetryDisabledReason}
+        onForkMessage={forkFromMessage}
+        busy={model.activeSending}
+        canSend={model.canSend}
+        disabledReason={model.activeBusy || model.usableModel ? model.sendDisabledReason : null}
+        failureMessage={model.activeSendError}
+      />
+    </Stack>
   );
 });
 
@@ -265,30 +276,25 @@ const MissingSession = observer(function MissingSession() {
 export const SessionRoute = observer(function SessionRoute({ sessionId }: SessionRouteProps) {
   const model = useShellModel();
 
+  const id = sessionId ?? model.activeSessionId;
   useEffect(() => {
-    if (sessionId === undefined) return;
-    const exists = model.sessions.some((session) => session.id === sessionId);
-    if (exists && model.activeSessionId !== sessionId) void model.selectSession(sessionId);
-  }, [model, sessionId, model.sessions]);
+    model.setWorkspaceMounted(true, id);
+    return () => model.setWorkspaceMounted(false, id);
+  }, [model, id]);
+  const status = id === null ? null : model.sessionRouteStatus(id);
+  useEffect(() => {
+    if (id === null || (status !== 'available' && status !== 'lookup')) return;
+    if (model.activeSessionId !== id || model.activeSessionStatus === 'idle')
+      void model.selectSession(id);
+  }, [model, id, status, model.historyIdentity]);
 
-  if (sessionId === undefined) {
-    const activeId = model.activeSessionId;
-    if (activeId === null) return <HomeWorkspace />;
-    const summary = model.sessions.find((session) => session.id === activeId);
-    if (summary === undefined && model.sessionsStatus === 'ready') return <MissingSession />;
-    return (
-      <ActiveSessionContent
-        id={activeId}
-        title={summary?.title ?? model.activeSessionTitle ?? 'Session workspace'}
-      />
-    );
-  }
-
-  const summary = model.sessions.find((session) => session.id === sessionId);
-  if (summary === undefined) {
-    if (model.sessionsStatus === 'error') return <SessionsLoadError />;
-    if (model.sessionsStatus === 'ready') return <MissingSession />;
-    return <LoadingSession title="Session workspace" />;
-  }
-  return <ActiveSessionContent id={sessionId} title={summary.title} />;
+  if (id === null) return <HomeWorkspace />;
+  if (status === 'missing') return <MissingSession />;
+  if (status === 'error') return <SessionsLoadError />;
+  if (status === 'loading') return <LoadingSession title="Session workspace" />;
+  const title =
+    model.activeSessionId === id
+      ? model.activeSessionTitle
+      : model.sessions.find((session) => session.id === id)?.title;
+  return <ActiveSessionContent id={id} title={title ?? 'Session workspace'} />;
 });

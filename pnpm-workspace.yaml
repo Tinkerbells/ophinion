@@ -6,3 +6,5 @@ allowBuilds:
   electron: true
   # electron-winstaller is only used for Squirrel.Windows packaging; the desktop host targets NSIS.
   electron-winstaller: false
+  react-native-enriched-markdown: true
+  '@ophinion/highlight': true

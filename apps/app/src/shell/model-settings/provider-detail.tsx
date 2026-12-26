@@ -46,7 +46,6 @@ function uniqueMessages(values: readonly (string | null | undefined)[]): readonl
   return messages;
 }
 
-// eslint-disable-next-line sonarjs/cognitive-complexity -- provider status, actions and sheets
 export const ProviderDetail = observer(function ProviderDetail({
   llm,
   view,
@@ -87,10 +86,9 @@ export const ProviderDetail = observer(function ProviderDetail({
   return (
     <Stack gap={5}>
       <Stack gap={2}>
-        <Text variant="title">{view.label}</Text>
+        <Text variant="sectionTitle">{view.label}</Text>
         <Inline gap={2}>
           <StatusBadge label={status.label} tone={status.tone} />
-          {view.enabled ? <StatusBadge label="Enabled" /> : null}
           {view.readOnly ? <StatusBadge label="Read only" tone="warning" /> : null}
           {freshness.badges.map((badge) => (
             <StatusBadge key={badge.label} label={badge.label} tone={badge.tone} />
@@ -137,14 +135,6 @@ export const ProviderDetail = observer(function ProviderDetail({
           <Inline gap={2}>
             <Button
               variant="outline"
-              onPress={() => void llm.testProvider(view.configId)}
-              busy={view.testing}
-              disabled={!view.canMutate || view.busy}
-            >
-              Test
-            </Button>
-            <Button
-              variant="outline"
               onPress={() => setEditOpen(true)}
               disabled={!canMutate || view.busy}
             >
@@ -152,6 +142,14 @@ export const ProviderDetail = observer(function ProviderDetail({
             </Button>
             <Button
               variant="outline"
+              onPress={() => void llm.testProvider(view.configId)}
+              busy={view.testing}
+              disabled={!view.canMutate || view.busy}
+            >
+              Test
+            </Button>
+            <Button
+              variant="quiet"
               onPress={() => {
                 setRemoveError(null);
                 setRemoveOpen(true);
@@ -173,7 +171,7 @@ export const ProviderDetail = observer(function ProviderDetail({
           {configurationEntries.length === 0 ? (
             <Text muted>No editable settings are recorded for this provider.</Text>
           ) : (
-            <Stack gap={1}>
+            <Stack gap={2}>
               {configurationEntries.map(([key, value]) => (
                 <Text key={key} variant="caption" muted>
                   {`${key}: ${String(value)}`}
@@ -213,7 +211,7 @@ export const ProviderDetail = observer(function ProviderDetail({
       >
         <Stack gap={3}>
           <Text>
-            {`Remove ${view.label}? Its saved provider configuration and secrets are deleted. Chat transcripts already in this window stay here.`}
+            {`Remove ${view.label}? This deletes its configuration and secrets. Saved chat transcripts remain in history. Choose another model to continue chats that used this provider.`}
           </Text>
           {removeError !== null ? (
             <Alert title="Provider was not removed" message={removeError} />

@@ -4,11 +4,15 @@
 // Actions: setProviderConfig, setProviderModels, getProviderTypes, removeProviderConfig, setSecret,
 // clearSecret, testProvider, refreshCatalog, setMcpServer, testMcpServer, refreshMcpCatalog,
 // setToolsEnabled, setToolGroup, setRouting, setGrant, setConsent, setWebConfig,
-// respondToPermission, submitTask, getTask, cancelTask.
+// respondToPermission, submitTask, getTask, cancelTask, updateChatSession, forkChatSession,
+// deleteChatSession.
 // Secrets are write-only; results, errors, logs and sync projections carry presence booleans only.
 
 import {
   CALLER_GRANTS,
+  ChatSessionDeleteSchema,
+  ChatSessionForkSchema,
+  ChatSessionUpdateSchema,
   HARNESS_PERMISSION_TIERS,
   LLM_CALLER_ID_MAX_LENGTH,
   LLM_ERROR_MESSAGE_MAX_LENGTH,
@@ -24,6 +28,11 @@ import {
   isLlmErrorCode,
   type CallerGrant,
   type CatalogModel,
+  type ChatSessionDelete,
+  type ChatSessionDeleteResult,
+  type ChatSessionFork,
+  type ChatSessionSummary,
+  type ChatSessionUpdate,
   type JsonSchema,
   type LlmErrorCode,
   type LlmErrorEnvelope,
@@ -39,6 +48,7 @@ import {
   type ProviderModelCuration,
   type ProviderTypesResult,
   type RoutingConfig,
+  type TaskCancelRequest,
   type TaskRecord,
   type TaskStatus,
   type TaskSubmitRequest,
@@ -51,6 +61,8 @@ import {
   type WebConfigSnapshot,
   type WebConfigUpdate,
 } from '@ophinion/protocol/llm';
+import type { ChatSessionCoordinator } from './chat-coordinator.js';
+import { ChatStoreError } from './chat-store.js';
 import { ConfigStore, ConfigStoreError, validateMcpServerConfig } from './config.js';
 import { GatewayError, boundedDiagnostic, type SafeLogger } from './errors.js';
 import { GrantStore, GrantStoreError, type ConsentName, type ConsentSettings } from './grants.js';
@@ -95,6 +107,9 @@ export const LLM_SETTINGS_ACTIONS = [
   'submitTask',
   'getTask',
   'cancelTask',
+  'updateChatSession',
+  'forkChatSession',
+  'deleteChatSession',
 ] as const;
 export type LlmSettingsAction = (typeof LLM_SETTINGS_ACTIONS)[number];
 
@@ -120,6 +135,9 @@ const ADMIN_ONLY_SETTINGS_ACTIONS: Readonly<Record<LlmSettingsAction, boolean>> 
   submitTask: true,
   getTask: false,
   cancelTask: false,
+  updateChatSession: true,
+  forkChatSession: true,
+  deleteChatSession: true,
 };
 
 export type LlmSettingsSecretTarget = 'provider' | 'mcp';
@@ -162,7 +180,10 @@ export type LlmSettingsRequest =
   | LlmSettingsRequestBase<'respondToPermission', PermissionResponse>
   | LlmSettingsRequestBase<'submitTask', TaskSubmitRequest>
   | LlmSettingsRequestBase<'getTask', { taskId: string }>
-  | LlmSettingsRequestBase<'cancelTask', { taskId: string }>;
+  | LlmSettingsRequestBase<'cancelTask', TaskCancelRequest>
+  | LlmSettingsRequestBase<'updateChatSession', ChatSessionUpdate>
+  | LlmSettingsRequestBase<'forkChatSession', ChatSessionFork>
+  | LlmSettingsRequestBase<'deleteChatSession', ChatSessionDelete>;
 
 export interface LlmSettingsResults {
   setProviderConfig: { snapshot: ProviderConfigSnapshot };
@@ -201,6 +222,9 @@ export interface LlmSettingsResults {
   submitTask: TaskSubmitResponse;
   getTask: { task: TaskRecord };
   cancelTask: { taskId: string; status: TaskStatus; cancelled: boolean };
+  updateChatSession: ChatSessionSummary;
+  forkChatSession: ChatSessionSummary;
+  deleteChatSession: ChatSessionDeleteResult;
 }
 
 export interface LlmSettingsResponse {
@@ -238,6 +262,7 @@ export interface LlmSettingsDeps {
   permissions: PermissionEngine;
   mcp: LlmSettingsMcpPort;
   projections: LlmSyncProjections;
+  chat?: Pick<ChatSessionCoordinator, 'update' | 'fork' | 'delete' | 'stop'>;
   tasks?: LlmSettingsTaskPort;
   taskQueue?: Pick<TaskQueue, 'getTask' | 'cancel' | 'resolvePermission'>;
   taskStore?: Pick<TaskStore, 'get' | 'resolvePermission'>;
@@ -621,6 +646,15 @@ function mapErrorMessage(error: unknown, secrets: SecretStore): string {
 // eslint-disable-next-line sonarjs/cognitive-complexity
 function mapSettingsError(error: unknown, deps: LlmSettingsDeps): LlmErrorEnvelope {
   const redact = (text: string): string => boundedDiagnostic(deps.secrets.redact(text), []);
+  if (error instanceof ChatStoreError) {
+    const messages = {
+      conflict: 'Chat session is busy or has changed',
+      invalid_request: 'Invalid chat session request',
+      internal: 'Chat storage is unavailable',
+      not_found: 'Chat session or message was not found',
+    };
+    return createLlmErrorEnvelope({ code: error.code, message: messages[error.code] });
+  }
   if (error instanceof GatewayError) {
     const envelope = error.toEnvelope();
     return createLlmErrorEnvelope({
@@ -1044,6 +1078,27 @@ async function cancelTaskRecord(deps: LlmSettingsDeps, taskId: string): Promise<
     code: 'unsupported',
     message: 'Task cancellation is not available on this daemon',
   });
+}
+
+function requireChat(deps: LlmSettingsDeps) {
+  if (!deps.chat) {
+    throw new GatewayError({ code: 'unsupported', message: 'Chat sessions are unavailable' });
+  }
+  return deps.chat;
+}
+
+function chatArgs<T>(result: { success: true; data: T } | { success: false }): T {
+  if (!result.success) {
+    throw new GatewayError({ code: 'invalid_request', message: 'Invalid chat session arguments' });
+  }
+  return result.data;
+}
+
+function projectTask(task: TaskRecord): TaskRecord {
+  const { request } = task;
+  if (!request.chat || request.messages.length <= 1) return task;
+  // The provider sees expanded history; the caller submitted only the final learner message.
+  return { ...task, request: { ...request, messages: request.messages.slice(-1) } };
 }
 
 function assertTaskOwner(record: TaskRecord, context: LlmSettingsContext): void {
@@ -1793,7 +1848,24 @@ export class LlmSettingsRouter {
       const parsed = parseRequest(request);
       requestId = parsed.requestId;
       action = parsed.action;
-      await this.initialize();
+      if (ADMIN_ONLY_SETTINGS_ACTIONS[action] && context.admin !== true) {
+        throw new GatewayError({
+          code: 'unauthorized',
+          message: 'Administrator consent is required for settings changes',
+        });
+      }
+      // Local history and cancellation must not wait on provider catalog probes.
+      if (
+        action === 'getTask' ||
+        action === 'cancelTask' ||
+        action === 'updateChatSession' ||
+        action === 'forkChatSession' ||
+        action === 'deleteChatSession'
+      ) {
+        await this.initializeLocal();
+      } else {
+        await this.initialize();
+      }
       const result = await this.execute(parsed.action, parsed.args, context);
       return { requestId, action, result, error: null };
     } catch (error) {
@@ -1814,13 +1886,15 @@ export class LlmSettingsRouter {
     args: Record<string, unknown>,
     context: LlmSettingsContext,
   ): Promise<unknown> {
-    if (ADMIN_ONLY_SETTINGS_ACTIONS[action] && context.admin !== true) {
-      throw new GatewayError({
-        code: 'unauthorized',
-        message: 'Administrator consent is required for settings changes',
-      });
-    }
     switch (action) {
+      case 'updateChatSession':
+        return requireChat(this.deps).update(chatArgs(ChatSessionUpdateSchema.safeParse(args)));
+      case 'forkChatSession':
+        return requireChat(this.deps).fork(chatArgs(ChatSessionForkSchema.safeParse(args)));
+      case 'deleteChatSession':
+        return requireChat(this.deps).delete(
+          chatArgs(ChatSessionDeleteSchema.safeParse(args)).sessionId,
+        );
       case 'setProviderConfig': {
         rejectUnknownKeys(args, ['config'], 'args');
         const snapshot = await validateAndSaveProvider(this.deps, args.config);
@@ -2062,6 +2136,7 @@ export class LlmSettingsRouter {
           [
             'idempotencyKey',
             'purpose',
+            'chat',
             'messages',
             'responseSchema',
             'requiredCapabilities',
@@ -2089,23 +2164,29 @@ export class LlmSettingsRouter {
           throw new GatewayError({ code: 'not_found', message: `Task ${taskId} was not found` });
         }
         assertTaskOwner(task, context);
-        return { task } satisfies LlmSettingsResults['getTask'];
+        return { task: projectTask(task) } satisfies LlmSettingsResults['getTask'];
       }
       case 'cancelTask': {
-        rejectUnknownKeys(args, ['taskId'], 'args');
+        rejectUnknownKeys(args, ['taskId', 'chatStop'], 'args');
+        const chatStop = args.chatStop !== undefined && readBoolean(args, 'chatStop');
         const taskId = readString(args, 'taskId', LLM_ID_MAX_LENGTH, 'taskId');
         const task = await resolveTaskRecord(this.deps, taskId);
         if (task === undefined) {
           throw new GatewayError({ code: 'not_found', message: `Task ${taskId} was not found` });
         }
         assertTaskOwner(task, context);
+        if (chatStop && !task.request.chat) {
+          throw new GatewayError({ code: 'invalid_request', message: 'Stop requires a chat turn' });
+        }
         let cancelled = false;
         if (
           task.status !== 'succeeded' &&
           task.status !== 'failed' &&
           task.status !== 'cancelled'
         ) {
-          cancelled = await cancelTaskRecord(this.deps, taskId);
+          cancelled = chatStop
+            ? await requireChat(this.deps).stop(taskId, () => cancelTaskRecord(this.deps, taskId))
+            : await cancelTaskRecord(this.deps, taskId);
           this.deps.permissions.cancelTask(taskId, 'cancelled');
           const pendingPublish = this.publishChain;
           await pendingPublish;

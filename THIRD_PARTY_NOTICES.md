@@ -74,6 +74,127 @@ commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
 Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
 ```
 
+## Paseo Markdown renderer (v0.22.4, commit `594c54f07f3c24d1caad5cd17995a02f49293e58`)
+
+Additional Markdown and highlighting sources are adapted from Paseo at commit
+`594c54f07f3c24d1caad5cd17995a02f49293e58` under the Apache License, Version 2.0 (the same
+notice text and Paseo copyright as above; the new files carry a 594c54f07… modification notice):
+
+- `packages/highlight/` — copied `@paseo/highlight` as private `@ophinion/highlight`, including
+  the `@pierre/highlights` WebAssembly engine wrapper, language registry, themes and tests
+  (package name, typecheck/test scripts and the internal role theme name adapted; Apache-2.0
+  license retained in `packages/highlight/LICENSE`). Uses `@pierre/highlights` 0.7.0
+  (Apache-2.0).
+- `packages/react-native-enriched-markdown/` — copied Paseo's private fork of Software Mansion's
+  `react-native-enriched-markdown`: `src/`, `lib/`, `cpp/` (md4c parser, WASM glue and native
+  highlight module), `android/`, `ios/`, `__tests__/`, `postinstall.mjs`, `vendor-grammars.mjs`,
+  `vendor-ratex.mjs`, `ratex-version.json`, `LICENSE` and `COPY-ICON-LICENSE`. The GPUI/Rust
+  `desktop/` tree and `*.gpui.*` files are omitted; `react-native.config.js` omits the desktop
+  platform and `package.json` adds local development type declarations. Paseo modifications are
+  Apache-2.0; the underlying package is MIT (see below).
+- `packages/ui/src/components/ui/markdown/` — adapted from Paseo's
+  `packages/app/src/components/markdown/`, `packages/app/src/utils/` and
+  `packages/app/src/assistant-selection-copy/`: `block-scan.ts`, `html.ts`, `math.ts`,
+  `source.ts`, `streaming.ts`, `streaming-stabilize.ts`, `occurrence-context.ts`, `link-mode.ts`,
+  `image-decoding.ts`, `image-source.ts`, `images.ts`, `parser-ready.ts`, `renderer.tsx`,
+  `renderers.tsx`, `renderers.web.tsx`, `styles.ts`, `block-stack.tsx`, `block-copy-button.tsx`,
+  `quote-block.web.tsx`, `highlighted-code-block.tsx`, `katex-styles.web.ts`,
+  `fence/{code-block,drawing,index,registry,split,*.test}.tsx?`, `fence/mermaid/*` (runtime
+  bridge renamed, GPUI host omitted), `link-menu.tsx`, `selection-copy/{markup,content.web,
+surface,surface.web,rich-clipboard,rich-clipboard-default-environment,markdown-parser}.tsx?`,
+  `utils/{highlight-cache,highlight-engine,markdown-parser,lru-cache}.ts` and their tests/fixtures.
+  Ophinion adaptations replace Unistyles/i18n/plugin/forge integration with Ophinion tokens,
+  NativeWind/shared primitives, `MarkdownHostProvider`, destination policies, host image
+  resolution, plain-vs-rich selection copy, footnote/bracket source adaptation, and the
+  Mermaid WebView/iframe runtime.
+- `packages/ui/src/components/ui/shell/text-reveal.ts` and `use-revealed-text.ts` — restored
+  Paseo commit `594c54f07f3c24d1caad5cd17995a02f49293e58` closing-fence withholding and
+  `markdown-parser.ts` behavior on top of the existing Ophinion reveal implementation.
+- `apps/app/app/_layout.tsx` calls `preloadMarkdownParser()` and mounts `MarkdownHostProvider`;
+  `apps/app/stories/Markdown.stories.tsx` and `browser-tests/storylite-markdown.spec.ts` are
+  Ophinion-authored acceptance coverage derived from the design/spec, not Paseo assets.
+
+The adapted Markdown files use the Apache-2.0 header shown above with commit
+`594c54f07f3c24d1caad5cd17995a02f49293e58`. No Paseo names, logos, icons, screenshots, marketing
+assets or brand materials are included; `packages/highlight`'s upstream repository URL is retained
+only as attribution.
+
+### Software Mansion enriched-markdown (MIT)
+
+`packages/react-native-enriched-markdown/` includes a private fork of
+[enriched-markdown](https://github.com/software-mansion/enriched-markdown) (npm
+`1.2.0-nightly-20261014-766fc0e67`, upstream commit `766fc0e67`) with Paseo's Apache-2.0
+modifications. The original `LICENSE` and `COPY-ICON-LICENSE` are retained in that directory.
+
+```text
+MIT License
+
+Copyright (c) 2025 Software Mansion
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+`COPY-ICON-LICENSE` retains the ISC license notice for Lucide Icons and Contributors (icon assets
+used by the upstream library).
+
+### Markdown stack third-party notices
+
+The following packages and bundled assets are used by the copied Markdown engine or rendered by
+it; their own license files are retained by their packages or vendored asset directories:
+
+- **KaTeX** 0.16.47 — MIT License; web math renderer and bundled `woff2` fonts
+  (`https://github.com/KaTeX/KaTeX`).
+- **markdown-it** 10.0.0 — MIT License; used only for selection-copy HTML rendering
+  (`https://github.com/markdown-it/markdown-it`).
+- **mdast-util-from-markdown** 2.0.3, **mdast-util-gfm-table** 2.0.0,
+  **micromark-extension-gfm-table** 2.1.2, **micromark-util-decode-string** 2.0.1 — MIT License
+  (`https://github.com/syntax-tree/mdast-util-from-markdown`,
+  `https://github.com/syntax-tree/mdast-util-gfm-table`,
+  `https://github.com/micromark/micromark-extension-gfm-table`,
+  `https://github.com/micromark/micromark-util-decode-string`).
+- **Mermaid** 11.16.0 — MIT License (`https://github.com/mermaid-js/mermaid`); its generated
+  sandboxed runtime bundle includes DOMPurify (Apache-2.0 / MPL-2.0), lodash-es (MIT), js-yaml
+  (MIT), cytoscape (MIT), `@mermaid-js/parser` (MIT) and associated bundled notices embedded in
+  `packages/ui/src/components/ui/markdown/fence/mermaid/runtime/html.gen.ts`.
+- **htmlparser2** 12.0.0 — MIT License (`https://github.com/fb55/htmlparser2`).
+- **Turndown** 7.2.4 and **turndown-plugin-gfm** 1.0.2 — MIT License
+  (`https://github.com/mixmark-io/turndown`, `https://github.com/joplin/turndown-plugin-gfm`).
+- **react-native-webview** 13.16.1 — MIT License
+  (`https://github.com/react-native-webview/react-native-webview`).
+- **@pierre/highlights** 0.7.0 — Apache-2.0 (`https://github.com/pierre-js/highlights`), via
+  `@ophinion/highlight`.
+- **tree-sitter** runtime v0.26.3 and pinned grammars (`tree-sitter-json` 0.24.8,
+  `tree-sitter-html` 0.23.2, `tree-sitter-css` 0.23.2,
+  `@tree-sitter-grammars/tree-sitter-markdown` 0.3.2,
+  `@tree-sitter-grammars/tree-sitter-yaml` 0.7.1, `tree-sitter-go` 0.23.4,
+  `tree-sitter-java` 0.23.5, `tree-sitter-javascript` 0.23.1, `tree-sitter-python` 0.23.6,
+  `tree-sitter-c` 0.23.5, `tree-sitter-rust` 0.23.2, `tree-sitter-bash` 0.23.3,
+  `tree-sitter-typescript` 0.23.2, `tree-sitter-cpp` 0.23.4, `tree-sitter-swift` 0.7.0,
+  `tree-sitter-php` 0.24.2, `tree-sitter-ruby` 0.23.1, `tree-sitter-c-sharp` 0.23.1) — MIT
+  License; restored at install by `postinstall.mjs` into the gitignored
+  `cpp/highlight/vendor/` tree with per-grammar `LICENSE` files.
+- **RaTeX** v0.1.14 — MIT License (`https://github.com/erweixin/RaTeX`); XCFramework, Swift
+  sources and KaTeX fonts restored at install into the gitignored `ios/vendor/` tree with its
+  `LICENSE`.
+- **md4c** — MIT License, Copyright (c) 2016-2026 Martin Mitáš (`https://github.com/mity/md4c`);
+  parser sources under `cpp/md4c/` and the Emscripten build under `src/web/wasm/`.
+
 ## React Native Reusables
 
 This repository contains source code adapted from React Native Reusables:
@@ -100,7 +221,13 @@ The adapted source files include this notice reference:
 React Native Reusables portions: Copyright (c) 2025 Founded Labs, MIT License.
 ```
 
-## MIT License (React Native Reusables)
+## T3 Code
+
+The appearance and typography controls adapt [T3 Code](https://github.com/pingdotgg/t3code) (apps/web/src/components/settings/ThemeWireframe.tsx, ThemeSettings.tsx and TypographySettings.tsx) for React Native.
+
+## MIT License (React Native Reusables and T3 Code)
+
+Copyright (c) 2026 T3 Tools Inc.
 
 Copyright (c) 2025 Founded Labs
 

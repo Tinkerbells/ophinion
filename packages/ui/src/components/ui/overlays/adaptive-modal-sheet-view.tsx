@@ -7,11 +7,12 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
+import { InterfaceText as Text } from '../../../theme/fonts';
 import { useMemo, type ReactNode, type Ref } from 'react';
 import {
   ScrollView,
   StyleSheet,
-  Text,
+  type Text as RNText,
   View,
   type GestureResponderHandlers,
   type ViewProps,
@@ -77,6 +78,10 @@ function snapHeightsFor(
     })
     .sort((a, b) => a - b);
   return [...heights];
+}
+
+function reducedOverlayDuration(compact: boolean) {
+  return compact ? motion.micro : 0;
 }
 
 function compactTransitionProperty(reduced: boolean, dragging: boolean): CSSTransitionProperty {
@@ -230,7 +235,7 @@ interface SheetHeaderProps {
   title: string;
   subtitle?: string;
   titleId: string;
-  titleRef?: Ref<Text>;
+  titleRef?: Ref<RNText>;
   onClose: () => void;
   dismissible: boolean;
   panHandlers?: GestureResponderHandlers;
@@ -350,10 +355,11 @@ function SheetFooter({
 export interface AdaptiveModalSheetViewProps {
   compact: boolean;
   shown: boolean;
+  sidebar?: ReactNode;
   title: string;
   subtitle?: string;
   titleId: string;
-  titleRef?: Ref<Text>;
+  titleRef?: Ref<RNText>;
   onClose: () => void;
   dismissible: boolean;
   children: ReactNode;
@@ -381,6 +387,7 @@ export function AdaptiveModalSheetView({
   footer,
   snapPoints,
   surfaceProps,
+  sidebar,
   testID = 'adaptive-modal-sheet',
 }: AdaptiveModalSheetViewProps) {
   const layout = useLayout();
@@ -400,7 +407,7 @@ export function AdaptiveModalSheetView({
     onClose,
   });
 
-  const compactDuration = reduced ? motion.micro : motion.fast;
+  const compactDuration = motion.fast;
   const surfaceStyle = surfaceStyleFor(compact, drag, restingHeight, colors);
   const motionStyle = motionStyleFor(
     compact,
@@ -411,20 +418,18 @@ export function AdaptiveModalSheetView({
     compactDuration,
   );
   const layerStyle = layerStyleFor(compact, keyboardInset, insets);
-  const paddings = paddingsFor(
-    compact,
-    footer !== undefined && footer !== null,
-    keyboardInset,
-    insets.bottom,
-  );
+  const paddings = paddingsFor(compact, footer != null, keyboardInset, insets.bottom);
 
+  const duration = compact ? compactDuration : DIALOG_FADE_MS;
+  const reducedDuration = reducedOverlayDuration(compact);
+  const defaultOpacity = compact ? COMPACT_BACKDROP_OPACITY : DESKTOP_BACKDROP_OPACITY;
   return (
     <DialogFadeOverlay
       shown={shown}
-      duration={compact ? compactDuration : DIALOG_FADE_MS}
+      duration={reduced ? reducedDuration : duration}
       fadeLayer={!compact}
       backdropColor={colors.backdrop}
-      backdropOpacity={compact ? COMPACT_BACKDROP_OPACITY : DESKTOP_BACKDROP_OPACITY}
+      backdropOpacity={sidebar ? 0.24 : defaultOpacity}
       style={StyleSheet.absoluteFill}
       layerStyle={layerStyle}
       testID={testID}
@@ -438,41 +443,78 @@ export function AdaptiveModalSheetView({
         {...surfaceProps}
         testID={`${testID}-surface`}
         pointerEvents={shown ? 'auto' : 'none'}
-        style={[surfaceStyle, motionStyle]}
+        style={[
+          surfaceStyle,
+          motionStyle,
+          !!sidebar && {
+            maxWidth: 1024,
+            height: '85%',
+            maxHeight: 760,
+            boxShadow: `0 12px 40px ${colors.backdrop}33`,
+          },
+        ]}
       >
-        {compact ? (
-          <SheetHandle panHandlers={handlePanHandlers} indicatorColor={colors.foregroundMuted} />
-        ) : null}
-        <SheetHeader
-          title={title}
-          subtitle={subtitle}
-          titleId={titleId}
-          titleRef={titleRef}
-          onClose={onClose}
-          dismissible={dismissible}
-          panHandlers={compact ? headerPanHandlers : undefined}
-          colors={colors}
-        />
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={!compact}
-          style={compact ? { flex: 1, minHeight: 0 } : { flexShrink: 1, minHeight: 0 }}
-          contentContainerStyle={{ flexGrow: 1 }}
-        >
-          <View
-            style={{
-              flexGrow: 1,
-              padding: spacing[6],
-              paddingBottom: paddings.bodyBottom,
-              gap: spacing[4],
-            }}
-          >
-            {children}
+        {sidebar ? (
+          <View className="flex-1 flex-row">
+            <ScrollView
+              className="border-r border-border bg-sidebar"
+              style={{ width: '24%', maxWidth: 216, minWidth: 196, flexGrow: 0 }}
+              keyboardShouldPersistTaps="handled"
+            >
+              {sidebar}
+            </ScrollView>
+            <View className="min-w-0 flex-1">
+              <SheetHeader
+                title={title}
+                titleId={titleId}
+                titleRef={titleRef}
+                onClose={onClose}
+                dismissible={dismissible}
+                colors={colors}
+              />
+              {children}
+            </View>
           </View>
-        </ScrollView>
-        {footer ? (
-          <SheetFooter footer={footer} bottomPadding={paddings.footerBottom} colors={colors} />
-        ) : null}
+        ) : (
+          <>
+            {compact ? (
+              <SheetHandle
+                panHandlers={handlePanHandlers}
+                indicatorColor={colors.foregroundMuted}
+              />
+            ) : null}
+            <SheetHeader
+              title={title}
+              subtitle={subtitle}
+              titleId={titleId}
+              titleRef={titleRef}
+              onClose={onClose}
+              dismissible={dismissible}
+              panHandlers={compact ? headerPanHandlers : undefined}
+              colors={colors}
+            />
+            <ScrollView
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={!compact}
+              style={compact ? { flex: 1, minHeight: 0 } : { flexShrink: 1, minHeight: 0 }}
+              contentContainerStyle={{ flexGrow: 1 }}
+            >
+              <View
+                style={{
+                  flexGrow: 1,
+                  padding: spacing[6],
+                  paddingBottom: paddings.bodyBottom,
+                  gap: spacing[4],
+                }}
+              >
+                {children}
+              </View>
+            </ScrollView>
+            {footer ? (
+              <SheetFooter footer={footer} bottomPadding={paddings.footerBottom} colors={colors} />
+            ) : null}
+          </>
+        )}
       </OverlayAnimatedView>
     </DialogFadeOverlay>
   );

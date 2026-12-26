@@ -71,6 +71,18 @@ describe('reading anchor', () => {
     expect(anchor.reconcile(reflowed, 150)).toBe(210);
   });
 
+  it('holds the first visible message below the paging control across a retry and prepend', () => {
+    const anchor = createReadingAnchor();
+    const tail = [{ id: 'latest', top: 76, height: 110 }];
+    anchor.scroll(tail, 0);
+    const retry = [{ id: 'latest', top: 160, height: 110 }];
+    anchor.scroll(retry, 0);
+    const restored = [...ROWS, { id: 'latest', top: 476, height: 110 }];
+    const position = anchor.reconcile(restored, 0);
+    expect(position).toBe(316);
+    expect(anchor.reconcile(restored, position)).toBe(position);
+  });
+
   it('keeps the scroll position when the anchored row has not moved', () => {
     const anchor = createReadingAnchor();
     anchor.scroll(ROWS, 150);

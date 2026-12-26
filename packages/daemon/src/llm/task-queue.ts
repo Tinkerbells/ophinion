@@ -160,6 +160,8 @@ export interface TaskQueueState {
   get(taskId: string): TaskRecord | undefined;
   list(): readonly TaskRecord[];
   save(record: TaskRecord): Promise<void>;
+  claimCancellation?(taskId: string): void;
+  recoverTerminal?(task: TaskRecord): TaskRecord | undefined;
   clearPermissionsForTask?(taskId: string): Promise<void>;
   /** Re-reads durable state from disk to reconcile ambiguous writes. */
   reload?(): Promise<void>;
@@ -173,7 +175,13 @@ export interface TaskRunContext {
 }
 
 export type TaskRunOutcome =
-  | { kind: 'done' }
+  | {
+      kind: 'done';
+      update?: Pick<
+        TaskRecord,
+        'result' | 'usage' | 'toolCalls' | 'permissionSummary' | 'workspaceId'
+      >;
+    }
   | { kind: 'cancelled' }
   | { kind: 'failed'; error: LlmErrorEnvelope }
   | { kind: 'retry'; error: LlmErrorEnvelope; delayMs: number };
@@ -357,6 +365,7 @@ export class TaskQueue {
   private readonly retryTimers = new Map<string, unknown>();
   private readonly localRecords = new Map<string, TaskRecord>();
   private readonly pendingTransitions = new Map<string, TaskRecord>();
+  private readonly cancelling = new Set<string>();
   private readonly pendingUpdateWaits = new Map<string, Set<PendingUpdateWait>>();
   /** In-process only: launch writes that failed before the provider was invoked. */
   private readonly prelaunchPersistenceFailures = new Map<string, PrelaunchPersistenceFailure>();
@@ -572,6 +581,12 @@ export class TaskQueue {
       summary.skipped += 1;
       return;
     }
+    const terminal = this.restoreTerminal(task);
+    if (terminal) {
+      await terminal;
+      summary.skipped += 1;
+      return;
+    }
     if (task.status === 'queued') {
       const outcome = await this.restoreQueuedTask(task);
       summary[outcome] += 1;
@@ -583,6 +598,12 @@ export class TaskQueue {
       return;
     }
     summary.skipped += 1;
+  }
+
+  private restoreTerminal(task: TaskRecord): Promise<void> | undefined {
+    const terminal = this.state?.recoverTerminal?.(task);
+    if (terminal) return this.finalizeTerminal(terminal);
+    return undefined;
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- bounded expiry/attempt/delay branches
@@ -1167,6 +1188,7 @@ export class TaskQueue {
             await this.saveRecord(
               {
                 ...current,
+                ...outcome.update,
                 status: 'succeeded',
                 startedAt,
                 finishedAt: new Date(this.clock()).toISOString(),
@@ -1574,8 +1596,19 @@ export class TaskQueue {
   }
 
   async cancel(taskId: string): Promise<boolean> {
-    if (this.shutdownRequested) return false;
+    if (this.shutdownRequested || this.cancelling.has(taskId)) return false;
+    const pending = this.pendingTransitions.get(taskId);
+    if (pending && isTerminal(pending.status)) return false;
+    this.cancelling.add(taskId);
+    try {
+      this.state?.claimCancellation?.(taskId);
+      return await this.cancelOwned(taskId);
+    } finally {
+      this.cancelling.delete(taskId);
+    }
+  }
 
+  private async cancelOwned(taskId: string): Promise<boolean> {
     this.prelaunchPersistenceFailures.delete(taskId);
     let run: ActiveRun | undefined;
     const clearOwnership = (): boolean => {
@@ -1610,6 +1643,7 @@ export class TaskQueue {
     if (clearOwnership()) owned = true;
 
     const pending = this.pendingTransitions.get(taskId);
+    if (pending && isTerminal(pending.status)) return false;
     const current = this.currentRecord(taskId);
     if (!owned && pending === undefined && !(current && !isTerminal(current.status))) {
       return false;
@@ -1831,7 +1865,10 @@ export class TaskQueue {
         if (this.storageFailureState !== null && !this.storageReconciling) return false;
         if (isTerminal(task.status)) continue;
         if (this.hasOwner(task.id) || this.active.has(task.id)) continue;
-        if (task.status === 'queued') {
+        const terminal = this.restoreTerminal(task);
+        if (terminal) {
+          await terminal;
+        } else if (task.status === 'queued') {
           await this.restoreQueuedTask(task);
         } else if (task.status === 'running' || task.status === 'awaiting_permission') {
           await this.recoverInterrupted(task);
@@ -2074,9 +2111,9 @@ export class TaskQueue {
     this.pumpRequested = false;
   }
 
-  private async finalizeTerminal(record: TaskRecord, patch: Partial<TaskRecord>): Promise<void> {
+  private async finalizeTerminal(record: TaskRecord, patch?: Partial<TaskRecord>): Promise<void> {
     this.prelaunchPersistenceFailures.delete(record.id);
-    const updated: TaskRecord = { ...record, ...patch };
+    const updated: TaskRecord = patch ? { ...record, ...patch } : record;
     try {
       await this.saveRecord(updated, { operation: 'finalize-save' });
     } catch {

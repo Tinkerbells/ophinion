@@ -4,9 +4,8 @@
  * Adapted from Paseo 0.22.4 (https://github.com/getpaseo/paseo),
  * commit 24017c51a4a9371c662b3b7636b79ee22b87f4ef.
  * Upstream file: packages/app/src/hooks/use-revealed-text.ts
- * Modifications: plain-text Ophinion transcript without markdown fence withholding; raw text is
- * painted whole when reduced motion is requested or requestAnimationFrame is unavailable, and the
- * reveal snaps to the full arrived text outside the streaming phase.
+ * Modifications: Markdown-aware closing-fence withholding is restored while keeping Ophinion's
+ * whole-first-sight, grapheme-safe clamping, reduced-motion and no-requestAnimationFrame behavior.
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
@@ -22,6 +21,7 @@ import {
   nextTextRevealFrame,
   retargetTextReveal,
   visibleRevealedText,
+  withholdPartialClosingFence,
   type TextRevealState,
 } from './text-reveal';
 
@@ -91,7 +91,7 @@ export function useRevealedText(text: string, phase: TextRevealPhase): string {
   }, [text, canPace, phase]);
 
   if (!canPace) {
-    return text;
+    return phase === 'streaming' ? withholdPartialClosingFence(text) : text;
   }
   if (phase !== 'streaming') {
     stateRef.current = completeTextReveal(stateRef.current);

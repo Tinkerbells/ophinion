@@ -1,3 +1,4 @@
+import './react-native-web-props';
 export * from './motion';
 export * from './theme';
 export * from './environment';
@@ -6,4 +7,7 @@ export * from './components/ui/layout';
 export * from './components/ui/feedback';
 export * from './components/ui/overlays';
 export * from './components/ui/shell';
+export * from './components/ui/markdown';
 export type { Appearance, Colors } from './tokens';
+export { SYNTAX_ROLE_TOKENS, syntaxColors, type SyntaxColors } from './tokens/syntax';
+export { FontContext, defaultFonts, type FontPreferences } from './theme/fonts';

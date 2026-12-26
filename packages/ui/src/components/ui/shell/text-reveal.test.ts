@@ -13,6 +13,7 @@ import {
   TEXT_REVEAL_FRAME_INTERVAL_MS,
   TEXT_REVEAL_HORIZON_MS,
   visibleRevealedText,
+  withholdPartialClosingFence,
 } from './text-reveal';
 
 describe('text reveal pacing', () => {
@@ -127,5 +128,23 @@ describe('text reveal pacing', () => {
     expect(clampToSafeRevealBoundary(text, text.length)).toBe(text.length);
     const start = text.indexOf('👨');
     expect(clampToSafeRevealBoundary(text, start + 2)).toBe(start);
+  });
+});
+
+describe('markdown-aware reveal boundary', () => {
+  test('withholds a partial closing fence while the block is still open', () => {
+    const partial = '```ts\nconst x = 1;\n``';
+    expect(withholdPartialClosingFence(partial)).toBe('```ts\nconst x = 1;\n');
+    expect(withholdPartialClosingFence('```ts\nconst x = 1;\n```')).toBe(
+      '```ts\nconst x = 1;\n```',
+    );
+    expect(withholdPartialClosingFence('plain `` text')).toBe('plain `` text');
+  });
+
+  test('holds a fence-looking line inside an open block instead of flashing code', () => {
+    const target = '```ts\nconst x = 1;\n``';
+    const state = beginTextReveal(target);
+    expect(visibleRevealedText(state, { streaming: true })).toBe('```ts\nconst x = 1;\n');
+    expect(visibleRevealedText(state, { streaming: false })).toBe(target);
   });
 });

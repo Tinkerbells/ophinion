@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useState, type ReactNode } from 'react';
 import { observer } from 'mobx-react-lite';
-import { ThemeProvider } from '@ophinion/ui';
+import { ThemeProvider, FontContext } from '@ophinion/ui';
 
 import { ReadingModel } from './model';
 
@@ -28,5 +28,12 @@ export const ReadingThemeHost = observer(function ReadingThemeHost({
   readonly children: ReactNode;
 }) {
   const model = useReadingModel();
-  return <ThemeProvider appearance={model.preview.appearance}>{children}</ThemeProvider>;
+  const appearance = model.preview.appearance;
+  return (
+    <FontContext.Provider value={model.fonts}>
+      <ThemeProvider appearance={appearance} lightTheme={model.lightTheme}>
+        {children}
+      </ThemeProvider>
+    </FontContext.Provider>
+  );
 });

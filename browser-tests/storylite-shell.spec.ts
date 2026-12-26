@@ -842,8 +842,25 @@ test('sidebar loading and safe error states keep destinations and recover on ret
     nav.getByText('Session history could not be loaded. Check the local service, then try again.'),
   ).toBeVisible();
   await expect(nav.getByText(/ECONNREFUSED|secret|token/)).toHaveCount(0);
-  await nav.getByRole('button', { name: 'Try again' }).click();
-  await expect(nav.getByRole('button', { name: 'Algebra foundations' })).toBeVisible();
+  const local = nav.getByRole('button', { name: 'Unsent notes' });
+  await expect(local).toBeVisible();
+  await expect(nav.getByRole('button', { name: 'Algebra foundations' })).toHaveCount(0);
+  await nav.getByRole('button', { name: 'Search sessions' }).click();
+  const search = nav.getByRole('textbox', { name: 'Search sessions' });
+  await search.fill('algebra');
+  await expect(local).toHaveCount(0);
+  await expect(nav.getByText('No matching sessions')).toBeVisible();
+  await search.fill('UNSENT');
+  await expect(local).toBeVisible();
+  await expect(nav.getByRole('button', { name: /Delete/ })).toHaveCount(0);
+  const retry = nav.getByRole('button', { name: 'Try again' });
+  await retry.focus();
+  await expect(retry).toBeFocused();
+  await retry.press('Enter');
+  await expect(nav.getByRole('alert')).toHaveCount(0);
+  await expect(local).toBeVisible();
+  await search.clear();
+  await expect(nav.getByRole('button', { name: 'Algebra foundations', exact: true })).toBeVisible();
   await expect(nav.getByRole('button', { name: 'Session workspace' })).toBeVisible();
 });
 

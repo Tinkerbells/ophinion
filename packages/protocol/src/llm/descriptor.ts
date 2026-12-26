@@ -53,6 +53,16 @@ export const LLM_TASK_MAX_WALL_MS = 604_800_000;
 export const LLM_TASK_MAX_TOKENS = 10_000_000;
 export const LLM_TASK_MAX_COST_USD = 100_000;
 export const LLM_TASK_RESULT_MAX_LENGTH = 1_000_000;
+export const CHAT_TITLE_MAX_LENGTH = 100;
+export const CHAT_MESSAGE_MAX_BYTES = 262_144;
+export const CHAT_PAGE_MAX_BYTES = 1_048_576;
+export const CHAT_SESSIONS_PAGE_LIMIT_DEFAULT = 50;
+export const CHAT_SESSIONS_PAGE_LIMIT_MAX = 100;
+export const CHAT_TRANSCRIPT_PAGE_LIMIT_DEFAULT = 100;
+export const CHAT_TRANSCRIPT_PAGE_LIMIT_MAX = 200;
+export const LLM_ROUTE_ID_SEPARATOR = '/';
+/** `encodeURIComponent` expands one config-id code unit to at most 9 characters. */
+export const LLM_ROUTE_ID_MAX_LENGTH = LLM_ID_MAX_LENGTH * 9 + 1 + LLM_MODEL_ID_MAX_LENGTH;
 
 export const BUILTIN_PROVIDER_TYPES = [
   'openai-compatible',
@@ -455,6 +465,20 @@ export interface TaskBudget {
 export interface TaskRoute {
   configId: string;
   model: string;
+  reasoningLevel?: string;
+}
+
+/** Chat session metadata carried by a chat turn submission. Ids are assigned by the client. */
+export interface ChatTurn {
+  sessionId: string;
+  turnId: string;
+  learnerMessageId: string;
+  assistantMessageId: string;
+  /** Encoded route id: `encodeURIComponent(configId) + '/' + model`. */
+  modelId: string;
+  /** True when the first committed turn creates the session record. */
+  create: boolean;
+  goal?: string;
 }
 
 export interface TaskRequest {
@@ -468,6 +492,7 @@ export interface TaskRequest {
   budget?: TaskBudget;
   deadlineAt?: string;
   route?: TaskRoute;
+  chat?: ChatTurn;
 }
 
 export interface TaskSubmitRequest extends TaskRequest {
@@ -545,6 +570,8 @@ export interface TaskQueryResponse {
 
 export interface TaskCancelRequest {
   taskId: string;
+  /** Explicit learner Stop only; omitted or false cancellation must not commit a stopped turn. */
+  chatStop?: boolean;
 }
 
 export interface TaskCancelResponse {
@@ -580,6 +607,91 @@ export interface TaskContentSyncArgs {
 export type TaskContentSyncRequest = SyncRequest<TaskContentSyncArgs>;
 export type TaskContentSyncResponse = SyncResponsePayload<TaskContentSnapshot, TaskContentDelta>;
 export type TaskContentSyncUpdate = SyncUpdatePayload<TaskContentDelta>;
+
+// ---------------------------------------------------------------------------
+// Chat sessions, committed turns and synced history
+// ---------------------------------------------------------------------------
+
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  /** Encoded route id: `encodeURIComponent(configId) + '/' + model`. */
+  modelId: string;
+  reasoningLevel?: string;
+  goal?: string;
+  contextUsedTokens?: number;
+  createdAt: string;
+  updatedAt: string;
+  lastActivityAt: string;
+  busy: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  turnId: string;
+  seq: number;
+  role: 'learner' | 'assistant';
+  text: string;
+  status?: 'stopped';
+  createdAt: string;
+  truncated?: boolean;
+}
+
+export interface ChatSessionsSnapshot {
+  sessions: ChatSessionSummary[];
+  hasOlder: boolean;
+  truncated?: boolean;
+}
+
+export interface ChatTranscriptSnapshot {
+  session: ChatSessionSummary;
+  messages: ChatMessage[];
+  hasOlder: boolean;
+  truncated?: boolean;
+}
+
+export type ChatSessionsEvent =
+  { kind: 'upsert'; session: ChatSessionSummary } | { kind: 'remove'; sessionId: string };
+
+export type ChatTranscriptEvent =
+  | { kind: 'append'; session: ChatSessionSummary; messages: ChatMessage[] }
+  | { kind: 'remove'; sessionId: string };
+
+export type ChatSessionsSyncArgs = Record<string, never>;
+
+export interface ChatTranscriptSyncArgs {
+  sessionId: string;
+}
+
+export type ChatSessionsSyncRequest = SyncRequest<ChatSessionsSyncArgs>;
+export type ChatSessionsSyncResponse = SyncResponsePayload<ChatSessionsSnapshot, ChatSessionsEvent>;
+export type ChatSessionsSyncUpdate = SyncUpdatePayload<ChatSessionsEvent>;
+export type ChatTranscriptSyncRequest = SyncRequest<ChatTranscriptSyncArgs>;
+export type ChatTranscriptSyncResponse = SyncResponsePayload<
+  ChatTranscriptSnapshot,
+  ChatTranscriptEvent
+>;
+export type ChatTranscriptSyncUpdate = SyncUpdatePayload<ChatTranscriptEvent>;
+
+export interface ChatSessionUpdate {
+  sessionId: string;
+  modelId: string;
+  reasoningLevel?: string;
+  goal?: string | null;
+}
+
+export interface ChatSessionFork {
+  sessionId: string;
+  messageId: string;
+}
+
+export interface ChatSessionDelete {
+  sessionId: string;
+}
+
+export interface ChatSessionDeleteResult {
+  sessionId: string;
+}
 
 export interface Route {
   configId: string;
@@ -841,6 +953,8 @@ export type LlmRecoverySnapshot = SyncCollectionSnapshot<LlmRecoveryStatus>;
 export type LlmRecoveryDelta = SyncCollectionDelta<LlmRecoveryStatus>;
 export type LlmTaskContentSnapshot = TaskContentSnapshot;
 export type LlmTaskContentDelta = TaskContentDelta;
+export type LlmChatSessionsSnapshot = ChatSessionsSnapshot;
+export type LlmChatTranscriptSnapshot = ChatTranscriptSnapshot;
 
 // ---------------------------------------------------------------------------
 // Errors

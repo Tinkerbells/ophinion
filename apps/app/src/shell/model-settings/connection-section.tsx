@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { observer } from 'mobx-react-lite';
-import { useRouter } from 'expo-router';
 import {
   Alert,
   Button,
@@ -31,7 +30,6 @@ export interface ConnectionSectionProps {
 export const ConnectionSection = observer(function ConnectionSection({
   model,
 }: ConnectionSectionProps) {
-  const router = useRouter();
   const endpointRef = useRef<FieldInputHandle | null>(null);
   const tokenRef = useRef<FieldInputHandle | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -79,28 +77,17 @@ export const ConnectionSection = observer(function ConnectionSection({
     model.connectionStatus !== 'reconnecting';
 
   return (
-    <Stack gap={4}>
+    <Stack gap={3}>
       <Stack gap={2}>
         <Inline gap={2}>
-          <Text variant="title">Model configuration</Text>
-          <StatusBadge label={badge.label} tone={badge.tone} />
-          <StatusBadge label={model.desktop ? 'Desktop bridge' : 'Session only'} />
+          <Text variant="sectionTitle">Model configuration</Text>
+          <StatusBadge testID="connection-status" label={badge.label} tone={badge.tone} />
           {model.chatAccess === 'missing' ? (
             <StatusBadge label="Chat access needed" tone="danger" />
           ) : null}
           {model.chatAccess === 'allowed' ? (
             <StatusBadge label="Chat allowed" tone="success" />
           ) : null}
-        </Inline>
-        <Text muted measure>
-          {model.desktop
-            ? 'The desktop host connects this window to the local daemon automatically. Manage providers, catalogs and the default route here.'
-            : 'Connect to your daemon to manage providers, catalogs and the default route. Credentials stay in memory for this session.'}
-        </Text>
-        <Inline gap={2}>
-          <Button variant="outline" onPress={() => router.navigate('/')}>
-            Back to session workspace
-          </Button>
           {!model.desktop &&
           (model.connectionStatus === 'ready' || model.connectionStatus === 'reconnecting') ? (
             <Button
@@ -112,6 +99,11 @@ export const ConnectionSection = observer(function ConnectionSection({
             </Button>
           ) : null}
         </Inline>
+        {needsForm ? (
+          <Text variant="label" muted>
+            Connect to your daemon to manage providers and models.
+          </Text>
+        ) : null}
       </Stack>
 
       {model.desktop && desktopView !== null ? (
@@ -144,6 +136,7 @@ export const ConnectionSection = observer(function ConnectionSection({
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="next"
+            onSubmitEditing={() => tokenRef.current?.focus()}
           />
           <Field
             label="Access token"

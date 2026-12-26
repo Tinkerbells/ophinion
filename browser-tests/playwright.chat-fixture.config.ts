@@ -16,7 +16,8 @@ export default defineConfig({
   },
   webServer: {
     command:
-      'cd ../apps/app && EXPO_OVERRIDE_METRO_CONFIG="$PWD/metro.chat-fixture.cjs" pnpm exec expo export --platform web --output-dir .expo/chat-fixture-dist --max-workers 2 && cd ../.. && pnpm exec serve -s apps/app/.expo/chat-fixture-dist -l 4188 --no-clipboard',
+      // Metro can reuse the production export's module graph across resolver overrides.
+      'cd ../apps/app && EXPO_OVERRIDE_METRO_CONFIG="$PWD/metro.chat-fixture.cjs" pnpm exec expo export --platform web --output-dir .expo/chat-fixture-dist --clear --max-workers 2 && cd ../.. && pnpm exec serve -s apps/app/.expo/chat-fixture-dist -l 4188 --no-clipboard',
     url: fixture,
     reuseExistingServer: false,
     timeout: 180000,

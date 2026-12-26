@@ -1,6 +1,12 @@
 import { defineSyncCollection, defineSyncStream } from '../sync/descriptor.js';
 import type { SyncCollectionDescriptor, SyncStreamDescriptor } from '../sync/descriptor.js';
 import type {
+  ChatSessionsEvent,
+  ChatSessionsSnapshot,
+  ChatSessionsSyncArgs,
+  ChatTranscriptEvent,
+  ChatTranscriptSnapshot,
+  ChatTranscriptSyncArgs,
   LlmRecoveryStatus,
   LlmSyncArgs,
   PermissionRequest,
@@ -101,6 +107,40 @@ export const LlmTaskContentResource: SyncStreamDescriptor<
   key: ({ taskId }) => taskId,
 });
 
+export const LlmChatSessionsResource: SyncStreamDescriptor<
+  'llm.chatSessions',
+  ChatSessionsSyncArgs,
+  ChatSessionsSnapshot,
+  ChatSessionsEvent,
+  ChatSessionsEvent
+> = defineSyncStream<
+  'llm.chatSessions',
+  ChatSessionsSyncArgs,
+  ChatSessionsSnapshot,
+  ChatSessionsEvent,
+  ChatSessionsEvent
+>({
+  prefix: 'llm.chatSessions',
+  key: () => LLM_SYNC_GLOBAL_SCOPE,
+});
+
+export const LlmChatTranscriptResource: SyncStreamDescriptor<
+  'llm.chatTranscript',
+  ChatTranscriptSyncArgs,
+  ChatTranscriptSnapshot,
+  ChatTranscriptEvent,
+  ChatTranscriptEvent
+> = defineSyncStream<
+  'llm.chatTranscript',
+  ChatTranscriptSyncArgs,
+  ChatTranscriptSnapshot,
+  ChatTranscriptEvent,
+  ChatTranscriptEvent
+>({
+  prefix: 'llm.chatTranscript',
+  key: ({ sessionId }) => sessionId,
+});
+
 export const llmSyncResources = {
   providers: LlmProvidersResource,
   toolSources: LlmToolSourcesResource,
@@ -109,4 +149,6 @@ export const llmSyncResources = {
   routing: LlmRoutingResource,
   recovery: LlmRecoveryResource,
   taskContent: LlmTaskContentResource,
+  chatSessions: LlmChatSessionsResource,
+  chatTranscript: LlmChatTranscriptResource,
 } as const;

@@ -3,6 +3,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import type {
   LlmErrorEnvelope,
+  TaskCancelResponse,
   TaskRecord,
   TaskStatus,
   TaskSubmitRequest,
@@ -31,7 +32,6 @@ import {
   type WorkspaceTurnUpdate,
 } from '../shell/workspace-source';
 import {
-  CHAT_SESSION_NOT_STORED_REASON,
   CHAT_TASK_MAX_WALL_MS,
   CHAT_TASK_PURPOSE,
   DaemonChatWorkspaceSource,
@@ -76,6 +76,7 @@ function taskRecord(
     purpose: request.purpose,
     request: {
       messages: request.messages,
+      ...(request.chat ? { chat: request.chat } : {}),
       ...(request.route !== undefined ? { route: request.route } : {}),
       budget: request.budget,
       deadlineAt: request.deadlineAt,
@@ -116,6 +117,7 @@ interface TaskScript {
 class FakeTaskClient implements LlmTaskSubmitClient {
   readonly submissions: TaskSubmitRequest[] = [];
   readonly cancelled: string[] = [];
+  readonly explicitStops: string[] = [];
   readonly queried: string[] = [];
   submitScript: ((request: TaskSubmitRequest) => SubmitScript) | null = null;
   taskScript: ((taskId: string, request: TaskSubmitRequest | undefined) => TaskScript) | null =
@@ -137,7 +139,7 @@ class FakeTaskClient implements LlmTaskSubmitClient {
 
   getTask(taskId: string): Promise<{ task: TaskRecord }> {
     this.queried.push(taskId);
-    const request = this.submissions.find((entry) => entry.idempotencyKey.length > 0);
+    const request = this.submissions.at(-1);
     const script = this.taskScript?.(taskId, request);
     if (script?.error !== undefined) return Promise.reject(script.error);
     if (script?.response !== undefined) return script.response;
@@ -146,7 +148,8 @@ class FakeTaskClient implements LlmTaskSubmitClient {
     });
   }
 
-  cancelTask(taskId: string): Promise<{ taskId: string; status: TaskStatus; cancelled: boolean }> {
+  cancelTask(taskId: string, chatStop?: boolean): Promise<TaskCancelResponse> {
+    if (chatStop) this.explicitStops.push(taskId);
     this.cancelled.push(taskId);
     return Promise.resolve({ taskId, status: 'cancelled', cancelled: true });
   }
@@ -314,6 +317,198 @@ const history: readonly ShellMessage[] = [
   { id: 'm3', role: 'system', text: 'Use short answers' },
 ];
 
+const savedTurn = {
+  create: false,
+  learnerMessageId: 'learner-1',
+  assistantMessageId: 'assistant-1',
+};
+
+function sendSaved(
+  source: DaemonChatWorkspaceSource,
+  signal: AbortSignal,
+  observer?: WorkspaceTurnObserver,
+) {
+  return source.sendMessage(
+    'session-1',
+    'Hello',
+    { modelId: ROUTE_A },
+    signal,
+    undefined,
+    history,
+    observer,
+    savedTurn,
+  );
+}
+
+describe('persisted daemon turns', () => {
+  test('sends only the new learner text and adopts committed ids, authoritative text and context after streaming', async () => {
+    const client = new FakeTaskClient();
+    const poll = deferred<{ task: TaskRecord }>();
+    client.taskScript = () => ({ response: poll.promise });
+    const stream = new FakeTaskContentStream('task-1');
+    const { source } = makeSource(client, { openTaskContent: () => stream });
+    const onComplete = vi.fn();
+    const metadata = { ...savedTurn, create: true, goal: 'Review algebra' };
+    const reply = source.sendMessage(
+      'session-1',
+      'Hello',
+      { modelId: ROUTE_SLASH, reasoningLevel: 'high' },
+      new AbortController().signal,
+      [{ id: 'private', name: 'draft', uri: 'file:///local' }],
+      history,
+      { onUpdate: vi.fn(), onComplete },
+      metadata,
+    );
+    await flush();
+    stream.emit(contentState({ text: 'Partial', reasoning: 'Private thought' }));
+    const request = client.submissions[0]!;
+    expect(request.messages).toEqual([{ role: 'user', content: 'Hello' }]);
+    expect(request.chat).toEqual({
+      ...metadata,
+      sessionId: 'session-1',
+      modelId: ROUTE_SLASH,
+      turnId: expect.any(String),
+    });
+    expect(request.route).toEqual({
+      configId: 'provider-a',
+      model: 'org/model:latest',
+      reasoningLevel: 'high',
+    });
+    expect(JSON.stringify(request)).not.toContain('file:///local');
+    const task = succeededTask(request, 'task-1', 'Committed');
+    task.result!.usage.totalTokens = 55;
+    poll.resolve({ task });
+    await expect(reply).resolves.toEqual({
+      text: 'Committed',
+      learnerMessageId: 'learner-1',
+      assistantMessageId: 'assistant-1',
+      contextUsedTokens: 55,
+    });
+    expect(onComplete).toHaveBeenCalledWith(
+      expect.objectContaining({ text: 'Committed', reasoning: 'Private thought' }),
+    );
+  });
+
+  test('uncertain retry keeps the entire request, but identical new sends and reloads get distinct task keys', async () => {
+    let now = Date.now();
+    const client = new FakeTaskClient();
+    const source = new DaemonChatWorkspaceSource(new FakeRuntime(client), { now: () => now });
+    client.submitScript = () => ({
+      error: new SyncRpcError({ code: 'unavailable', message: 'private', retryable: true }),
+    });
+    const signal = new AbortController().signal;
+    await expect(sendSaved(source, signal)).rejects.toMatchObject({ kind: 'provider' });
+    now += 500;
+    client.submitScript = null;
+    await sendSaved(source, signal);
+    await sendSaved(source, signal);
+    await sendSaved(makeSource(client).source, signal);
+    const [first, retry, repeated, reloaded] = client.submissions;
+    expect(retry).toEqual(first);
+    expect(new Set([first, repeated, reloaded].map((r) => r?.chat?.turnId)).size).toBe(3);
+    expect(new Set([first, repeated, reloaded].map((r) => r?.idempotencyKey)).size).toBe(3);
+  });
+
+  test('teardown leaves a late acceptance running, even before the first poll', async () => {
+    const client = new FakeTaskClient();
+    const submit = deferred<TaskSubmitResponse>();
+    client.submitScript = () => ({ response: submit.promise });
+    const { source } = makeSource(client);
+    const controller = new AbortController();
+    const pending = sendSaved(source, controller.signal);
+    controller.abort();
+    source.dispose();
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    submit.resolve({ taskId: 'late', status: 'running', deduplicated: false });
+    await flush();
+    expect(client.cancelled).toEqual([]);
+    expect(client.queried).toEqual([]);
+  });
+
+  test('cross-window conflict is reported as busy without the daemon diagnostic', async () => {
+    const client = new FakeTaskClient();
+    client.submitScript = () => ({
+      error: new SyncRpcError({ code: 'conflict', message: 'private', retryable: false }),
+    });
+    await expect(
+      sendSaved(makeSource(client).source, new AbortController().signal),
+    ).rejects.toMatchObject({ kind: 'busy', message: WORKSPACE_BUSY_REASON });
+  });
+
+  test.each(['pending', 'accepted'])(
+    'Stop waits for the daemon cancellation of a %s submit',
+    async (stage) => {
+      const client = new FakeTaskClient();
+      const submit = deferred<TaskSubmitResponse>();
+      const cancel = deferred<TaskCancelResponse>();
+      const submitResult: TaskSubmitResponse = {
+        taskId: 'task-1',
+        status: 'running',
+        deduplicated: false,
+      };
+      if (stage === 'accepted') submit.resolve(submitResult);
+      client.submitScript = () => ({ response: submit.promise });
+      client.taskScript = () => ({ response: new Promise(() => {}) });
+      const stop = vi.spyOn(client, 'cancelTask').mockReturnValue(cancel.promise);
+      const { source } = makeSource(client);
+      const controller = new AbortController();
+      const settled = vi.fn();
+      const pending = sendSaved(source, controller.signal).catch(settled);
+      await flush();
+      controller.abort('stop');
+      await flush();
+      if (stage === 'pending') submit.resolve(submitResult);
+      await flush();
+      expect(stop).toHaveBeenCalledExactlyOnceWith('task-1', true);
+      expect(settled).not.toHaveBeenCalled();
+      await expect(sendSaved(source, new AbortController().signal)).rejects.toMatchObject({
+        kind: 'busy',
+      });
+      cancel.resolve({ taskId: 'task-1', status: 'cancelled', cancelled: true });
+      await pending;
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ kind: 'cancelled' }));
+    },
+  );
+
+  test.each([undefined, 'committed'])(
+    'abort reason %s detaches polling without stopping accepted work',
+    async (reason) => {
+      const client = new FakeTaskClient();
+      client.taskScript = () => ({ response: new Promise(() => {}) });
+      const stream = new FakeTaskContentStream('task-1');
+      const { source } = makeSource(client, { openTaskContent: () => stream });
+      const controller = new AbortController();
+      const onStopped = vi.fn();
+      const pending = sendSaved(source, controller.signal, { onUpdate: vi.fn(), onStopped });
+      await flush();
+      stream.emit(contentState({ text: 'Partial' }));
+      controller.abort(reason);
+      source.dispose();
+      await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+      expect(client.queried).toEqual(['task-1']);
+      expect(client.cancelled).toEqual([]);
+      expect(onStopped).not.toHaveBeenCalled();
+      expect(stream.closed).toBe(true);
+    },
+  );
+
+  test('Stop with reasoning alone does not fabricate a stopped assistant answer', async () => {
+    const client = new FakeTaskClient();
+    client.taskScript = () => ({ response: new Promise(() => {}) });
+    const stream = new FakeTaskContentStream('task-1');
+    const { source } = makeSource(client, { openTaskContent: () => stream });
+    const controller = new AbortController();
+    const onStopped = vi.fn();
+    const pending = sendSaved(source, controller.signal, { onUpdate: vi.fn(), onStopped });
+    await flush();
+    stream.emit(contentState({ reasoning: 'Thinking' }));
+    controller.abort('stop');
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    expect(client.explicitStops).toEqual(['task-1']);
+    expect(onStopped).not.toHaveBeenCalled();
+  });
+});
+
 describe('DaemonChatWorkspaceSource', () => {
   test('submits a bounded first turn with the decoded explicit route and returns the reply', async () => {
     const client = new FakeTaskClient();
@@ -322,7 +517,7 @@ describe('DaemonChatWorkspaceSource', () => {
     const outcome = await source.sendMessage(
       'session-1',
       'Hello there',
-      { modelId: ROUTE_A },
+      { modelId: ROUTE_A, reasoningLevel: 'xhigh' },
       new AbortController().signal,
     );
 
@@ -332,7 +527,7 @@ describe('DaemonChatWorkspaceSource', () => {
     expect(request).toMatchObject({
       purpose: CHAT_TASK_PURPOSE,
       messages: [{ role: 'user', content: 'Hello there' }],
-      route: { configId: 'provider-a', model: 'model-a' },
+      route: { configId: 'provider-a', model: 'model-a', reasoningLevel: 'xhigh' },
       budget: { maxWallMs: CHAT_TASK_MAX_WALL_MS },
     });
     expect(request?.idempotencyKey.length).toBeGreaterThan(0);
@@ -994,9 +1189,11 @@ describe('DaemonChatWorkspaceSource', () => {
     expect(completed).toEqual([]);
   });
 
-  test('does not store chat sessions on the source', async () => {
-    const { source } = makeSource(new FakeTaskClient());
-    expect(await source.listSessions()).toEqual([]);
-    await expect(source.loadSession()).rejects.toThrow(CHAT_SESSION_NOT_STORED_REASON);
+  test('disconnected history cannot be mistaken for an empty session list', async () => {
+    const { source } = makeSource(null);
+    await expect(source.listSessions()).rejects.toThrow('Saved chat history is unavailable');
+    await expect(source.loadSession('missing')).rejects.toThrow(
+      'Saved chat history is unavailable',
+    );
   });
 });

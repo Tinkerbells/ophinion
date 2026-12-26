@@ -1,15 +1,16 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { sessionRow, waitForSessionRoute } from './llm-helpers';
 
 const THEMES = {
   light: {
     surface0: 'rgb(255, 255, 255)',
-    sidebar: 'rgb(250, 250, 250)',
-    foreground: 'rgb(10, 10, 10)',
+    sidebar: 'rgb(247, 247, 247)',
+    foreground: 'rgb(28, 28, 28)',
   },
   dark: {
-    surface0: 'rgb(10, 10, 10)',
-    sidebar: 'rgb(23, 23, 23)',
-    foreground: 'rgb(250, 250, 250)',
+    surface0: 'rgb(25, 25, 25)',
+    sidebar: 'rgb(32, 32, 32)',
+    foreground: 'rgb(240, 239, 237)',
   },
   paper: {
     surface0: 'rgb(244, 235, 217)',
@@ -130,26 +131,34 @@ test('home configuration round-trip preserves draft and choice, then first submi
   await chooseReasoning(page, 'High');
 
   const nav = await openSidebar(page);
-  await nav.getByRole('button', { name: 'Models', exact: true }).click();
+  await nav.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/models$/);
   await expect(page.getByRole('heading', { name: 'Model configuration' })).toBeVisible();
-  await page.getByRole('button', { name: 'Back to session workspace' }).click();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(shellHeading(page, 'Session workspace')).toBeVisible();
   await expect(message).toHaveValue('Draft before configuring');
-  await expect(message).toBeFocused();
+  await expect(nav.getByRole('button', { name: 'Settings' })).toBeFocused();
   await expect(page.getByRole('button', { name: 'Model: Writing coach' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Reasoning: High' })).toBeVisible();
+  const trigger = page.getByRole('button', { name: 'Model: Writing coach' });
+  await trigger.click();
+  await page.getByRole('button', { name: 'Model settings' }).press('Enter');
+  await expect(page.getByRole('dialog', { name: 'Settings / Models' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+  await expect(message).toHaveValue('Draft before configuring');
   await expect(page.getByRole('button', { name: 'Reasoning: High' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Send' }).click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  const sessionId = await waitForSessionRoute(page);
   await expect(shellHeading(page, 'New session')).toBeVisible();
   await expect(message).toHaveValue('');
   await expect(page.getByRole('button', { name: 'Send' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Stop' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(page.locator('[data-testid="session-row-local-session-1"]')).toHaveCount(1);
+  await expect(sessionRow(page, sessionId)).toHaveCount(1);
   await expect(page.locator('[data-testid="session-row-fixture-history"]')).toHaveCount(1);
 });
 
@@ -163,7 +172,7 @@ test('a failed first submit restores the question and retry succeeds in the same
   await message.fill('Fail: First question');
   await page.getByRole('button', { name: 'Send' }).click();
 
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  const sessionId = await waitForSessionRoute(page);
   await expect(shellHeading(page, 'New session')).toBeVisible();
   const alert = page.getByRole('alert');
   await expect(alert).toContainText('Message not sent');
@@ -173,7 +182,7 @@ test('a failed first submit restores the question and retry succeeds in the same
   await expect(message).toHaveValue('Fail: First question');
   await expect(page.getByRole('button', { name: 'Send edited draft' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Stop' })).toHaveCount(0);
-  await expect(page.locator('[data-testid="session-row-local-session-1"]')).toHaveCount(1);
+  await expect(sessionRow(page, sessionId)).toHaveCount(1);
 
   await page.getByRole('button', { name: 'Send edited draft' }).click();
   await expect(message).toHaveValue('');
@@ -181,8 +190,8 @@ test('a failed first submit restores the question and retry succeeds in the same
   await expect(page.getByRole('button', { name: 'Stop' })).toHaveCount(0);
   await expect(alert).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
-  await expect(page.locator('[data-testid="session-row-local-session-1"]')).toHaveCount(1);
+  expect(await waitForSessionRoute(page)).toBe(sessionId);
+  await expect(sessionRow(page, sessionId)).toHaveCount(1);
   await expect(page.locator('[data-testid="session-row-fixture-history"]')).toHaveCount(1);
 });
 
@@ -195,7 +204,7 @@ test('Stop swaps Send in place, preserves the next draft and reports no failure'
   const message = page.getByRole('textbox', { name: 'Message' });
   await message.fill('Why is the vertex useful?');
   await page.getByRole('button', { name: 'Send' }).click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  await waitForSessionRoute(page);
   await expect(page.getByRole('button', { name: 'Stop' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Send' })).toBeVisible();
 
@@ -205,12 +214,18 @@ test('Stop swaps Send in place, preserves the next draft and reports no failure'
   const send = page.getByRole('button', { name: 'Send' });
   await expect(stop).toBeVisible();
   await expect(send).toHaveCount(0);
+  await expect(
+    page.getByRole('status', { name: 'Assistant is replying', exact: true }),
+  ).toBeVisible();
+  await expect(page.getByLabel('You: Wait: Hold this question', { exact: false })).toBeVisible();
   const stopBox = await stop.boundingBox();
   await message.fill('Next draft while waiting');
   await expect(message).toBeEnabled();
   await stop.click();
   await expect(stop).toHaveCount(0);
   await expect(send).toBeVisible();
+  await expect(page.getByRole('status', { name: 'Assistant is replying' })).toHaveCount(0);
+  await expect(page.getByLabel('You: Wait: Hold this question', { exact: false })).toHaveCount(0);
   const sendBox = await send.boundingBox();
   expect(sendBox).toEqual(stopBox);
   await expect(message).toHaveValue('Next draft while waiting');
@@ -232,17 +247,18 @@ test('route changes focus the workspace appropriately for empty and non-empty se
   const message = page.getByRole('textbox', { name: 'Message' });
   let nav = await openSidebar(page);
   await nav.getByTestId('new-session').click();
-  await expect(page).toHaveURL(/\/sessions\/local-session-1$/);
+  const sessionId = await waitForSessionRoute(page);
   await expect(shellHeading(page, 'New session')).toBeVisible();
   await expect(message).toBeFocused();
 
   nav = await openSidebar(page);
-  await nav.getByRole('button', { name: 'Reading', exact: true }).click();
+  await nav.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Reading', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/reading$/);
-  await nav.getByRole('button', { name: 'Session workspace', exact: true }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  expect(await waitForSessionRoute(page)).toBe(sessionId);
   await expect(shellHeading(page, 'New session')).toBeVisible();
-  await expect(message).toBeFocused();
+  await expect(nav.getByRole('button', { name: 'Settings' })).toBeFocused();
 
   nav = await openSidebar(page);
   await nav.locator('[data-testid="session-row-fixture-history"]').click();
@@ -251,21 +267,22 @@ test('route changes focus the workspace appropriately for empty and non-empty se
   await expect(page.getByLabel(/^Assistant: A vertex is where/)).toBeVisible();
 
   nav = await openSidebar(page);
-  await nav.getByRole('button', { name: 'Reading', exact: true }).click();
+  await nav.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Reading', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/reading$/);
-  await nav.getByRole('button', { name: 'Session workspace', exact: true }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page).toHaveURL(/\/sessions\/fixture-history$/);
   await expect(shellHeading(page, 'Vertex refresher')).toBeVisible();
-  await expect(page.getByRole('main')).toBeFocused();
+  await expect(nav.getByRole('button', { name: 'Settings' })).toBeFocused();
   await expect(message).not.toBeFocused();
 
   nav = await openSidebar(page);
-  await nav.getByRole('button', { name: 'Models', exact: true }).click();
+  await nav.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/models$/);
-  await page.getByRole('button', { name: 'Back to session workspace' }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page).toHaveURL(/\/sessions\/fixture-history$/);
   await expect(shellHeading(page, 'Vertex refresher')).toBeVisible();
-  await expect(page.getByRole('main')).toBeFocused();
+  await expect(nav.getByRole('button', { name: 'Settings' })).toBeFocused();
   await expect(message).not.toBeFocused();
 });
 
@@ -284,7 +301,8 @@ for (const { theme, label, initialScheme } of APPEARANCE_CASES) {
     await chooseReasoning(page, 'High');
 
     const nav = await openSidebar(page);
-    await nav.getByRole('button', { name: 'Reading', exact: true }).click();
+    await nav.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Reading', exact: true }).click();
     await expect(page).toHaveURL(/\/settings\/reading$/);
     await page.getByRole('button', { name: 'Edit preferences' }).click();
     const dialog = page.getByRole('dialog', { name: 'Edit reading preferences' });
@@ -292,7 +310,7 @@ for (const { theme, label, initialScheme } of APPEARANCE_CASES) {
     await expect(dialog.getByRole('radio', { name: label })).toBeFocused();
     await expectOverlaySurface(dialog.getByTestId('adaptive-modal-sheet-surface'), expected);
     await dialog.getByRole('button', { name: 'Apply' }).click();
-    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(dialog).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Edit preferences' })).toBeFocused();
 
     await expect(canvas(page)).toHaveCSS('background-color', expected.surface0);
@@ -301,9 +319,9 @@ for (const { theme, label, initialScheme } of APPEARANCE_CASES) {
       'color',
       expected.foreground,
     );
-    expect(await headingColor(shellHeading(page, 'Reading'))).toBe(expected.foreground);
+    expect(await headingColor(shellHeading(page, 'Settings / Reading'))).toBe(expected.foreground);
 
-    await nav.getByRole('button', { name: 'Models', exact: true }).click();
+    await page.getByRole('button', { name: 'Models', exact: true }).click();
     await expect(page).toHaveURL(/\/settings\/models$/);
     const modelsHeading = page.getByRole('heading', { name: 'Model configuration' });
     await expect(modelsHeading).toBeVisible();
@@ -311,14 +329,14 @@ for (const { theme, label, initialScheme } of APPEARANCE_CASES) {
     await expect(sidebarSurface(page)).toHaveCSS('background-color', expected.sidebar);
     await expect(modelsHeading).toHaveCSS('color', expected.foreground);
 
-    await page.getByRole('button', { name: 'Back to session workspace' }).click();
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(shellHeading(page, 'Session workspace')).toBeVisible();
     await expect(canvas(page)).toHaveCSS('background-color', expected.surface0);
     await expect(sidebarSurface(page)).toHaveCSS('background-color', expected.sidebar);
     expect(await headingColor(shellHeading(page, 'Session workspace'))).toBe(expected.foreground);
     await expect(message).toHaveValue('Draft across themes');
-    await expect(message).toBeFocused();
+    await expect(nav.getByRole('button', { name: 'Settings' })).toBeFocused();
     await expect(page.getByRole('button', { name: 'Model: Writing coach' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Reasoning: High' })).toBeVisible();
 
@@ -417,12 +435,13 @@ test('desktop pointer controls use 32 and 28 unit heights across shell, reading 
   const nav = await openSidebar(page);
   expect(await controlHeight(nav.getByRole('button', { name: 'New session' }))).toBe(28);
   expect(await controlHeight(nav.getByRole('button', { name: 'Search sessions' }))).toBe(28);
-  for (const label of ['Session workspace', 'Practice', 'Reading', 'Models']) {
+  for (const label of ['Session workspace', 'Practice', 'Settings']) {
     expect(await controlHeight(nav.getByRole('button', { name: label, exact: true }))).toBe(32);
   }
   expect(await controlHeight(nav.locator('[data-testid="session-row-fixture-history"]'))).toBe(32);
 
-  await nav.getByRole('button', { name: 'Reading', exact: true }).click();
+  await nav.getByRole('button', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Reading', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/reading$/);
   expect(await controlHeight(page.getByRole('button', { name: 'Edit preferences' }))).toBe(32);
   await page.getByRole('button', { name: 'Edit preferences' }).click();
@@ -436,13 +455,11 @@ test('desktop pointer controls use 32 and 28 unit heights across shell, reading 
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 
-  await nav.getByRole('button', { name: 'Models', exact: true }).click();
+  await page.getByRole('button', { name: 'Models', exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/models$/);
-  expect(await controlHeight(page.getByRole('button', { name: 'Back to session workspace' }))).toBe(
-    32,
-  );
+  expect(await controlHeight(page.getByRole('button', { name: 'Close', exact: true }))).toBe(28);
 
-  await page.getByRole('button', { name: 'Back to session workspace' }).click();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
   await nav.locator('[data-testid="session-row-fixture-history"]').click();
   await expect(page).toHaveURL(/\/sessions\/fixture-history$/);
@@ -496,8 +513,7 @@ test.describe('compact touch', () => {
       'Recent',
       'Vertex refresher',
       'Session workspace',
-      'Reading',
-      'Models',
+      'Settings',
     ]) {
       expect(await controlHeight(sidebarDialog.getByRole('button', { name, exact: true }))).toBe(
         44,

@@ -348,6 +348,8 @@ describe('LLM schemas', () => {
       'routing',
       'recovery',
       'taskContent',
+      'chatSessions',
+      'chatTranscript',
     ]);
     expect(llmSyncResources.providers.requestType).toBe('llm.providers.sync.request');
     expect(LlmProvidersSchemas.request.shape.type.value).toBe('llm.providers.sync.request');

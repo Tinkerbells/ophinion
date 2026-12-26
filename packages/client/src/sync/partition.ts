@@ -711,21 +711,32 @@ export class SyncPartition<TState = unknown> {
     if (!view || !applyOlderPage || !view.hasOlder || view.startSyncId === undefined) return;
     if (this.snapshot.loadingOlder) return;
     const generation = this.generation;
+    const requestedEpoch = view.cursor.epoch;
+    const requestedHeadSyncId = view.cursor.afterSyncId;
+    const requestedStartSyncId = view.startSyncId;
     this.setSnapshot({ loadingOlder: true });
     try {
       const payload = await this.request(null, {
         page: {
           direction: 'before',
-          cursor: view.startSyncId,
+          cursor: requestedStartSyncId,
           ...(this.pageSize !== undefined ? { limit: this.pageSize } : {}),
         },
       });
       if (this.closed || generation !== this.generation) return;
       const current = this.view;
       const meta = requireMeta(this.resource, payload);
-      if (!current || meta.epoch !== current.cursor.epoch || payload.snapshot === undefined) {
+      if (
+        !current ||
+        meta.epoch !== current.cursor.epoch ||
+        current.cursor.epoch !== requestedEpoch ||
+        current.cursor.afterSyncId !== requestedHeadSyncId ||
+        current.startSyncId !== requestedStartSyncId ||
+        payload.snapshot === undefined
+      ) {
+        // The view moved while the older page was in flight (live update, removal, gap reset or
+        // reset snapshot). Applying the stale page could resurrect removed rows or skip ranges.
         this.setSnapshot({ loadingOlder: false });
-        if (current) this.triggerCatchUp('epoch-recheck');
         return;
       }
       this.commit(

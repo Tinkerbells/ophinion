@@ -29,9 +29,11 @@ import {
 import { themeVariables } from './variables';
 
 const ThemeContext = createContext<Colors>(light);
+const ThemeSchemeContext = createContext<'light' | 'dark'>('light');
 
 export interface ThemeProviderProps {
   appearance: Appearance;
+  lightTheme?: 'light' | 'paper';
   children: ReactNode;
   custom?: unknown;
   onInvalid?: (reason: string) => void;
@@ -46,6 +48,11 @@ export function useTheme(): Colors {
   return useContext(ThemeContext);
 }
 
+/** The resolved light/dark axis for platform widgets that need it, such as diagrams. */
+export function useThemeScheme(): 'light' | 'dark' {
+  return useContext(ThemeSchemeContext);
+}
+
 /** Applies the active semantic colors as NativeWind variables for any root, including portals. */
 export function ThemeSurface({ children, className }: ThemeSurfaceProps) {
   const colors = useTheme();
@@ -57,9 +64,16 @@ export function ThemeSurface({ children, className }: ThemeSurfaceProps) {
   );
 }
 
-export function ThemeProvider({ appearance, children, custom, onInvalid }: ThemeProviderProps) {
+export function ThemeProvider({
+  appearance: mode,
+  lightTheme = 'light',
+  children,
+  custom,
+  onInvalid,
+}: ThemeProviderProps) {
   const systemColorScheme = useColorScheme();
   const colorScheme = normalizeColorScheme(systemColorScheme);
+  const appearance = mode === 'system' && colorScheme === 'light' ? lightTheme : mode;
   const [state, setState] = useState<ThemeState>(() =>
     createThemeState(appearance, colorScheme, custom),
   );
@@ -93,9 +107,17 @@ export function ThemeProvider({ appearance, children, custom, onInvalid }: Theme
 
   if (active !== state) setState(active);
 
+  const scheme: 'light' | 'dark' =
+    active.appearance === 'dark' ||
+    (active.appearance === 'system' && active.colorScheme === 'dark')
+      ? 'dark'
+      : 'light';
+
   return (
     <ThemeContext.Provider value={active.colors}>
-      <ThemeSurface className="flex-1">{children}</ThemeSurface>
+      <ThemeSchemeContext.Provider value={scheme}>
+        <ThemeSurface className="flex-1">{children}</ThemeSurface>
+      </ThemeSchemeContext.Provider>
     </ThemeContext.Provider>
   );
 }

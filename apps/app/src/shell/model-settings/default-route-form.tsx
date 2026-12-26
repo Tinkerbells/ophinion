@@ -127,40 +127,43 @@ export const DefaultRouteForm = observer(function DefaultRouteForm({ llm }: Defa
   }
 
   return (
-    <Stack gap={3}>
-      {currentRoute !== undefined ? (
-        <Text variant="caption" muted>
-          {`Current default: ${llm.providerView(currentRoute.configId)?.label ?? currentRoute.configId} · ${currentRoute.model ?? 'Provider default'}`}
-        </Text>
-      ) : (
-        <Text variant="caption" muted>
-          No default route is configured. New chat tasks use the daemon's routing rules.
-        </Text>
-      )}
-      {enabledProviders.length === 0 ? (
-        <Text muted>Enable a provider before choosing a default route.</Text>
-      ) : null}
-      <SelectField
-        label="Default provider"
-        value={providerId.length > 0 ? providerId : null}
-        options={providerOptions}
-        onChange={chooseProvider}
-        placeholder="Choose a provider"
-        error={errors.provider ?? null}
-        disabled={!canChoose}
-        inputRef={providerRef}
-      />
-      <SelectField
-        label="Default model"
-        value={modelId}
-        options={modelOptions}
-        onChange={chooseModel}
-        placeholder="Provider default"
-        description="Choose Provider default to use the model configured on that provider."
-        error={errors.model ?? null}
-        disabled={!canChoose || selectedProvider === null}
-        inputRef={modelRef}
-      />
+    <Stack gap={4}>
+      <Stack gap={3}>
+        {currentRoute !== undefined ? (
+          <Text variant="caption" muted>
+            {`Current default: ${llm.providerView(currentRoute.configId)?.label ?? currentRoute.configId} · ${currentRoute.model ?? 'Provider default'}`}
+          </Text>
+        ) : (
+          <Text variant="caption" muted>
+            No default route is configured. New chat tasks use the daemon's routing rules.
+          </Text>
+        )}
+        {enabledProviders.length === 0 ? (
+          <Text muted>Enable a provider before choosing a default route.</Text>
+        ) : null}
+        <SelectField
+          label="Default provider"
+          value={providerId.length > 0 ? providerId : null}
+          options={providerOptions}
+          onChange={chooseProvider}
+          placeholder="Choose a provider"
+          error={errors.provider ?? null}
+          disabled={!canChoose}
+          inputRef={providerRef}
+        />
+        <SelectField
+          label="Default model"
+          searchable
+          value={modelId}
+          options={modelOptions}
+          onChange={chooseModel}
+          placeholder="Provider default"
+          description="Use Provider default to follow the provider’s model choice."
+          error={errors.model ?? null}
+          disabled={!canChoose || selectedProvider === null}
+          inputRef={modelRef}
+        />
+      </Stack>
       {message !== null || llm.routingError !== null ? (
         <Alert
           title="Default route not saved"

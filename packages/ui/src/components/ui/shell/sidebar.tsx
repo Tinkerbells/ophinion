@@ -25,6 +25,7 @@ import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import Plus from 'lucide-react-native/icons/plus';
 import Search from 'lucide-react-native/icons/search';
+import Trash2 from 'lucide-react-native/icons/trash-2';
 
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
@@ -37,7 +38,8 @@ import {
   type SearchInputHandle,
 } from '../controls';
 import { Alert, EmptyState, LoadingState, StatusBadge } from '../feedback';
-import { Stack, Text } from '../layout';
+import { Inline, Stack, Text } from '../layout';
+import { AdaptiveModalSheet } from '../overlays';
 import {
   createSidebarHistoryState,
   groupSidebarSessions,
@@ -66,6 +68,14 @@ export interface ShellSidebarProps {
   onSearchChange: (value: string) => void;
   status?: 'ready' | 'loading' | 'error';
   onRetry?: () => void;
+  sessionsError?: string | null;
+  hasOlderSessions?: boolean;
+  loadingOlderSessions?: boolean;
+  olderSessionsError?: string | null;
+  onLoadOlderSessions?: () => void;
+  isSavedSession?: (id: string) => boolean;
+  onDeleteSession?: (id: string) => Promise<boolean>;
+  deleteError?: string | null;
   destinations?: readonly ShellSidebarDestination[];
   searchInputRef?: Ref<SearchInputHandle>;
 }
@@ -81,33 +91,59 @@ function SessionRow({
   session,
   active,
   onSelectSession,
+  onRequestDelete,
 }: {
   readonly session: ShellSessionSummary;
   readonly active: boolean;
   readonly onSelectSession: (id: string) => void;
+  readonly onRequestDelete: ((id: string) => void) | undefined;
 }) {
-  const { controlHeight } = useLayout();
+  const { controlHeight, touch } = useLayout();
+  const colors = useTheme();
   const busy = session.busy === true;
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const revealed = touch || hovered || focused;
 
   return (
-    <PressHighlight
-      onPress={() => onSelectSession(session.id)}
-      accessibilityLabel={sessionAccessibilityLabel(session)}
-      accessibilityState={{ selected: active, busy }}
-      accessibilityCurrent={active ? 'true' : undefined}
-      testID={`session-row-${session.id}`}
-      className={[SIDEBAR_ROW_CLASS, active ? SIDEBAR_SELECTED_CLASS : ''].join(' ').trim()}
-      hoverClassName={active ? undefined : SIDEBAR_HOVER_CLASS}
-      pressedClassName={active ? undefined : SIDEBAR_SELECTED_CLASS}
-      hoverStyle={null}
-      highlightStyle={null}
-      style={{ minHeight: controlHeight }}
+    <View
+      className="flex-row items-center gap-1"
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
     >
-      <View className="min-w-0 flex-1">
-        <Text variant="label">{session.title}</Text>
-      </View>
-      {busy ? <StatusBadge label="Busy" tone="warning" /> : null}
-    </PressHighlight>
+      <PressHighlight
+        onPress={() => onSelectSession(session.id)}
+        accessibilityLabel={sessionAccessibilityLabel(session)}
+        accessibilityState={{ selected: active, busy }}
+        accessibilityCurrent={active ? 'true' : undefined}
+        testID={`session-row-${session.id}`}
+        className={[SIDEBAR_ROW_CLASS, 'min-w-0 flex-1', active ? SIDEBAR_SELECTED_CLASS : '']
+          .join(' ')
+          .trim()}
+        hoverClassName={active ? undefined : SIDEBAR_HOVER_CLASS}
+        pressedClassName={active ? undefined : SIDEBAR_SELECTED_CLASS}
+        hoverStyle={null}
+        highlightStyle={null}
+        style={{ minHeight: controlHeight }}
+      >
+        <View className="min-w-0 flex-1">
+          <Text variant="label">{session.title}</Text>
+        </View>
+        {busy ? <StatusBadge label="Busy" tone="warning" /> : null}
+      </PressHighlight>
+      {onRequestDelete ? (
+        <View pointerEvents={revealed ? 'auto' : 'none'} style={{ opacity: revealed ? 1 : 0 }}>
+          <IconButton
+            label={`Delete ${session.title}`}
+            size="sm"
+            icon={<Trash2 size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
+            onPress={() => onRequestDelete(session.id)}
+          />
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -184,6 +220,90 @@ function DestinationRow({ destination }: { readonly destination: ShellSidebarDes
   );
 }
 
+function OlderSessions({
+  hasOlder,
+  loading,
+  error,
+  onLoad,
+  showEnd,
+}: {
+  readonly hasOlder: boolean | undefined;
+  readonly loading: boolean;
+  readonly error: string | null | undefined;
+  readonly onLoad: () => void;
+  readonly showEnd: boolean;
+}) {
+  if (!hasOlder && !loading && !error) {
+    return showEnd ? (
+      <Text variant="caption" muted>
+        End of saved history
+      </Text>
+    ) : null;
+  }
+  return (
+    <Stack gap={2}>
+      {error ? <Alert title="Older sessions unavailable" message={error} /> : null}
+      <Inline>
+        <Button variant="outline" size="sm" busy={loading} onPress={onLoad}>
+          Load older sessions
+        </Button>
+      </Inline>
+    </Stack>
+  );
+}
+
+function SessionDeletion({
+  session,
+  onDelete,
+  error,
+  onClose,
+}: {
+  readonly session: ShellSessionSummary;
+  readonly onDelete: (id: string) => Promise<boolean>;
+  readonly error: string | null;
+  readonly onClose: () => void;
+}) {
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const busy = session.busy === true;
+  const reason = busy
+    ? 'Wait for the current response to finish or stop it before deleting this session.'
+    : failed && (error ?? 'The session could not be deleted. Try again.');
+
+  async function confirm() {
+    if (pending || busy) return;
+    setPending(true);
+    setFailed(false);
+    if (await onDelete(session.id)) return;
+    setPending(false);
+    setFailed(true);
+  }
+
+  return (
+    <AdaptiveModalSheet
+      open
+      title="Delete session"
+      dismissible={!pending}
+      onClose={onClose}
+      footer={
+        <Inline gap={2}>
+          <Button variant="quiet" disabled={pending} onPress={onClose}>
+            Cancel
+          </Button>
+          <Button busy={pending} disabled={busy} onPress={() => void confirm()}>
+            Delete session
+          </Button>
+        </Inline>
+      }
+    >
+      <Stack gap={3}>
+        <Text>{`Delete “${session.title}” and its saved transcript? This cannot be undone.`}</Text>
+        {reason ? <Alert title="Session not deleted" message={reason} /> : null}
+      </Stack>
+    </AdaptiveModalSheet>
+  );
+}
+
 /** Sidebar: search and creation, grouped history, then navigation destinations. */
 export function ShellSidebar({
   sessions,
@@ -194,16 +314,20 @@ export function ShellSidebar({
   onSearchChange,
   status = 'ready',
   onRetry,
+  sessionsError,
+  hasOlderSessions,
+  loadingOlderSessions = false,
+  olderSessionsError,
+  onLoadOlderSessions,
+  isSavedSession,
+  onDeleteSession,
+  deleteError = null,
   destinations = [],
   searchInputRef,
 }: ShellSidebarProps) {
   const colors = useTheme();
   const query = normalizeSidebarQuery(searchValue);
   const searching = query.length > 0;
-  const groups = useMemo(
-    () => groupSidebarSessions(sessions, searchValue),
-    [sessions, searchValue],
-  );
   const [historyState, dispatchHistory] = useReducer(
     reduceSidebarHistory,
     undefined,
@@ -212,6 +336,25 @@ export function ShellSidebar({
   const [searchOpen, setSearchOpen] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
   const searchFieldRef = useRef<SearchInputHandle | null>(null);
+  const newSessionRef = useRef<View>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const deleteTarget = deleteId === null ? undefined : sessions.find((row) => row.id === deleteId);
+  const ready = status === 'ready';
+  const visibleSessions = useMemo(
+    () => (ready || !isSavedSession ? sessions : sessions.filter((row) => !isSavedSession(row.id))),
+    [ready, sessions, isSavedSession],
+  );
+
+  // A live removal can retire the opener before our delete command resolves.
+  useEffect(() => {
+    if (deleteId === null || (ready && deleteTarget)) return;
+    setDeleteId(null);
+    newSessionRef.current?.focus();
+  }, [deleteId, ready, deleteTarget]);
+  const groups = useMemo(
+    () => groupSidebarSessions(visibleSessions, searchValue),
+    [visibleSessions, searchValue],
+  );
   const showSearch = searchOpen || searchValue.length > 0;
 
   const focusSearch = useCallback(() => {
@@ -265,6 +408,9 @@ export function ShellSidebar({
                 session={session}
                 active={session.id === activeSessionId}
                 onSelectSession={onSelectSession}
+                onRequestDelete={
+                  ready && onDeleteSession && isSavedSession?.(session.id) ? setDeleteId : undefined
+                }
               />
             ))}
           </Stack>
@@ -274,26 +420,12 @@ export function ShellSidebar({
   }
 
   function renderHistory() {
-    if (status === 'loading') return <LoadingState label="Loading sessions" />;
-    if (status === 'error') {
-      return (
-        <Stack gap={3}>
-          <Alert title="Session history unavailable" message={HISTORY_ERROR_FALLBACK} />
-          {onRetry ? (
-            <View className="items-start">
-              <Button variant="outline" size="sm" onPress={onRetry}>
-                Try again
-              </Button>
-            </View>
-          ) : null}
-        </Stack>
-      );
-    }
-    if (sessions.length === 0) {
+    if (visibleSessions.length === 0) {
+      if (!ready) return null;
       return (
         <EmptyState
           title="No sessions yet"
-          message="Choose New session to start a learning conversation."
+          message="Choose New session to start a conversation. Saved chats stay in history after you reload."
         />
       );
     }
@@ -302,7 +434,7 @@ export function ShellSidebar({
         <Stack gap={3}>
           <EmptyState
             title="No matching sessions"
-            message="Try another title or clear the search to see every session."
+            message="Try another title or clear the search to see all loaded sessions."
           />
           <View className="items-start">
             <Button variant="outline" size="sm" onPress={() => onSearchChange('')}>
@@ -322,6 +454,7 @@ export function ShellSidebar({
           <Button
             variant="quiet"
             size="sm"
+            ref={newSessionRef}
             onPress={onNewSession}
             testID="new-session"
             icon={<Plus size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
@@ -348,8 +481,45 @@ export function ShellSidebar({
         ) : null}
       </View>
       <ScrollView className="flex-1" keyboardShouldPersistTaps="handled">
-        <View className="gap-4 px-3 pb-3">{renderHistory()}</View>
+        <View className="gap-4 px-3 pb-3">
+          {status === 'loading' ? <LoadingState label="Loading sessions" /> : null}
+          {status === 'error' ? (
+            <Stack gap={3}>
+              <Alert
+                title="Session history unavailable"
+                message={sessionsError ?? HISTORY_ERROR_FALLBACK}
+              />
+              {onRetry ? (
+                <Inline>
+                  <Button variant="outline" size="sm" onPress={onRetry}>
+                    Try again
+                  </Button>
+                </Inline>
+              ) : null}
+            </Stack>
+          ) : null}
+          {renderHistory()}
+          {ready && onLoadOlderSessions ? (
+            <OlderSessions
+              hasOlder={hasOlderSessions}
+              loading={loadingOlderSessions}
+              error={olderSessionsError}
+              onLoad={onLoadOlderSessions}
+              showEnd={
+                !searching && !hasOlderSessions && sessions.some((row) => isSavedSession?.(row.id))
+              }
+            />
+          ) : null}
+        </View>
       </ScrollView>
+      {ready && deleteTarget && onDeleteSession ? (
+        <SessionDeletion
+          session={deleteTarget}
+          onDelete={onDeleteSession}
+          error={deleteError}
+          onClose={() => setDeleteId(null)}
+        />
+      ) : null}
       {destinations.length > 0 ? (
         <View className="gap-1 px-3 pb-3 pt-2">
           {destinations.map((destination) => (

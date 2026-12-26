@@ -1,5 +1,6 @@
 // New file (not derived from Paseo): app-local MobX shell model with per-session state.
 
+import type { ChatSessionSummary, ChatSessionsSnapshot } from '@ophinion/protocol/llm';
 import {
   EMPTY_SHELL_REGISTRY,
   closeContext as closeRegistryContext,
@@ -27,9 +28,19 @@ import {
 } from 'mobx';
 import { DESKTOP_UNAVAILABLE_STATUS, type DesktopShellStatus } from './desktop-bootstrap';
 import {
+  appendReply,
+  chatId,
+  HistoryWatch,
+  missingSession,
+  savedSelection,
+} from './session-history';
+import {
   UnavailableWorkspaceSource,
+  WorkspaceSendError,
   workspaceSendReason,
   type WorkspaceReply,
+  type WorkspaceSendTurn,
+  type WorkspaceSession,
   type WorkspaceSource,
   type WorkspaceTurnObserver,
   type WorkspaceTurnUpdate,
@@ -42,6 +53,9 @@ export type RetryTarget = 'draft' | 'previous';
 export const SHELL_SESSIONS_ERROR =
   'Session history could not be loaded. Check the connection and try again.';
 export const SHELL_SESSION_ERROR = 'This session could not be loaded. Try again.';
+const FORK_ERROR = 'The session could not be forked. Try again.';
+const DELETE_ERROR = 'The session could not be deleted. Try again.';
+const SELECTION_ERROR = 'The model selection could not be saved. Choose the model again.';
 export const SHELL_SEND_ERROR =
   'The message could not be sent. Check the connection and try again.';
 export const SHELL_BUSY_REASON =
@@ -61,6 +75,7 @@ interface SubmissionPayload {
   readonly attachments: readonly ComposerAttachment[];
   /** Captured when a turn fails so retry resubmits the same model selection. */
   readonly selection?: ModelSelection;
+  readonly turn?: WorkspaceSendTurn;
 }
 
 interface TurnPosition {
@@ -91,6 +106,7 @@ interface PendingSend extends SubmissionPayload {
   readonly selection: ModelSelection;
   readonly learnerMessage: ShellMessage;
   readonly stream: StreamingTurn;
+  committed: boolean;
 }
 
 interface SessionEntry {
@@ -104,6 +120,11 @@ interface SessionEntry {
   readonly failedSubmission: SubmissionPayload | null;
   readonly restoredFailure: boolean;
   readonly contextUsedTokens: number | null;
+  readonly hasOlder: boolean;
+  readonly loadingOlder: boolean;
+  readonly stopping: boolean;
+  readonly olderError: string | null;
+  readonly actionError: string | null;
   readonly busy: boolean;
 }
 
@@ -128,6 +149,11 @@ const EMPTY_ENTRY: SessionEntry = {
   failedSubmission: null,
   restoredFailure: false,
   contextUsedTokens: null,
+  hasOlder: false,
+  loadingOlder: false,
+  stopping: false,
+  olderError: null,
+  actionError: null,
   busy: false,
 };
 
@@ -163,16 +189,17 @@ function compareTurnPosition(left: TurnPosition, right: TurnPosition): number {
   return left.attempt - right.attempt || left.segment - right.segment || left.seq - right.seq;
 }
 
-/**
- * Single app-local shell state. History comes only from the injected `WorkspaceSource`;
- * local sessions and drafts stay session-only and are never presented as saved history.
- */
+/** Saved rows come from the daemon. Drafts and pending turns stay keyed by their original id. */
 export class ShellModel {
   sidebarOpen = false;
   search = '';
   sessions: readonly ShellSessionSummary[] = [];
   sessionsStatus: SessionsStatus = 'idle';
   sessionsError: string | null = null;
+  hasOlderSessions = false;
+  loadingOlderSessions = false;
+  olderSessionsError: string | null = null;
+  deleteError: string | null = null;
   activeSessionId: string | null = null;
   homeDraft = '';
   homeSelection: ModelSelection = EMPTY_SELECTION;
@@ -198,6 +225,18 @@ export class ShellModel {
   /** Ids currently shown as an in-progress streaming message; O(1) default expansion lookup. */
   private readonly streamingMessageIds = new Set<string>();
   private readonly localSessionIds = new Set<string>();
+  private readonly saved = observable.map<string, ChatSessionSummary>(undefined, { deep: false });
+  private readonly missing = observable.set<string>();
+  private listWatch?: HistoryWatch<ChatSessionsSnapshot>;
+  historyIdentity: string | undefined = undefined;
+  private readonly transcripts = new Map<string, HistoryWatch<WorkspaceSession>>();
+  private workspaceMounted = true;
+  private readonly selecting = new Map<string, ModelSelection>();
+  private readonly failedTurns = new Map<
+    string,
+    { turn: WorkspaceSendTurn; revision: number; selection: ModelSelection }
+  >();
+  private readonly localReasoning = new Map<string, Map<string, string>>();
   private readonly sendControllers = new Map<string, AbortController>();
   private readonly pendingSends = new Map<string, PendingSend>();
   // Accepted submissions move from pending ownership to the session transcript.
@@ -219,7 +258,12 @@ export class ShellModel {
       search: observableRef,
       sessions: observableRef,
       sessionsStatus: observableRef,
+      historyIdentity: observableRef,
       sessionsError: observableRef,
+      hasOlderSessions: observableRef,
+      loadingOlderSessions: observableRef,
+      olderSessionsError: observableRef,
+      deleteError: observableRef,
       activeSessionId: observableRef,
       homeDraft: observableRef,
       homeSelection: observableRef,
@@ -242,6 +286,11 @@ export class ShellModel {
       activeRetryDisabledReason: computed,
       activeContextUsedTokens: computed,
       activeBusy: computed,
+      activeSending: computed,
+      activeHasOlderMessages: computed,
+      activeLoadingOlderMessages: computed,
+      activeOlderMessagesError: computed,
+      activeActionError: computed,
       defaultModelSelection: computed,
       activeModelSelection: computed,
       usableModel: computed,
@@ -257,7 +306,11 @@ export class ShellModel {
       setSearch: actionBound,
       setDesktopStatus: actionBound,
       loadSessions: actionBound,
+      loadOlderSessions: actionBound,
+      loadOlderMessages: actionBound,
+      deleteSession: actionBound,
       selectSession: actionBound,
+      setWorkspaceMounted: actionBound,
       loadSession: actionBound,
       newSession: actionBound,
       forkSession: actionBound,
@@ -291,7 +344,11 @@ export class ShellModel {
 
   /** Revives the model after a StrictMode effect cleanup; idle when already running. */
   start(): void {
+    if (!this.disposed) return;
     this.disposed = false;
+    void this.loadSessions();
+    const id = this.activeSessionId;
+    if (id && this.workspaceMounted && this.isSavedSession(id)) void this.loadSession(id);
   }
 
   /** False when an injected fixture/story source owns the catalog instead of the LLM model. */
@@ -316,7 +373,9 @@ export class ShellModel {
 
   get activeSessionTitle(): string | null {
     const id = this.activeSessionId;
-    return id === null ? null : (this.sessions.find((item) => item.id === id)?.title ?? null);
+    return id === null
+      ? null
+      : (this.saved.get(id)?.title ?? this.sessions.find((item) => item.id === id)?.title ?? null);
   }
 
   get activeSessionMessages(): readonly ShellMessage[] {
@@ -362,6 +421,30 @@ export class ShellModel {
   get activeContextUsedTokens(): number | undefined {
     const id = this.activeSessionId;
     return id === null ? undefined : this.contextUsedTokensFor(id);
+  }
+
+  private get activeEntry(): SessionEntry {
+    return this.activeSessionId === null ? EMPTY_ENTRY : this.entryFor(this.activeSessionId);
+  }
+
+  get activeSending(): boolean {
+    return this.activeEntry.busy && !this.activeEntry.stopping;
+  }
+
+  get activeHasOlderMessages(): boolean {
+    return this.activeEntry.hasOlder;
+  }
+
+  get activeLoadingOlderMessages(): boolean {
+    return this.activeEntry.loadingOlder;
+  }
+
+  get activeOlderMessagesError(): string | null {
+    return this.activeEntry.olderError;
+  }
+
+  get activeActionError(): string | null {
+    return this.activeEntry.actionError;
   }
 
   get activeBusy(): boolean {
@@ -436,78 +519,441 @@ export class ShellModel {
     this.desktopStatus = status;
   }
 
+  private get persistent(): boolean {
+    return !!(this.source.listSessionPage || this.source.subscribeSessions);
+  }
+
+  isSavedSession(id: string): boolean {
+    return this.saved.has(id);
+  }
+
+  /** A tail page cannot prove an arbitrary deep link is missing. */
+  sessionRouteStatus(id: string): 'available' | 'lookup' | 'missing' | 'loading' | 'error' {
+    if (this.localSessionIds.has(id)) return 'available';
+    if (this.missing.has(id)) return 'missing';
+    if (this.sessionsStatus === 'error') return 'error';
+    if (this.saved.has(id) || this.sessions.some((row) => row.id === id)) return 'available';
+    if (this.sessionsStatus !== 'ready') return 'loading';
+    return this.persistent ? 'lookup' : 'missing';
+  }
+
   async loadSessions(): Promise<void> {
     if (this.disposed || this.sessionsStatus === 'loading') return;
     this.sessionsStatus = 'loading';
     this.sessionsError = null;
+    const watch =
+      this.listWatch ??
+      new HistoryWatch<ChatSessionsSnapshot>((page) => {
+        runInAction(() => {
+          if (page) this.applyList(page);
+          else {
+            this.syncHistoryIdentity();
+            this.historyUnavailable();
+          }
+        });
+      });
+    const revision = watch.revision;
     try {
-      const remote = await this.source.listSessions();
-      if (this.disposed) return;
-      runInAction(() => {
-        const remoteIds = new Set(remote.map((session) => session.id));
-        const local = this.sessions.filter(
-          (session) => this.localSessionIds.has(session.id) && !remoteIds.has(session.id),
-        );
-        this.sessions = [...local, ...remote];
-        this.sessionsStatus = 'ready';
-        this.sessionsError = null;
-      });
+      if (!this.listWatch && this.source.subscribeSessions) {
+        watch.subscribe((listener) => this.source.subscribeSessions!(listener));
+      }
+      this.listWatch = watch;
+      if (this.source.listSessionPage) {
+        const page = await this.source.listSessionPage();
+        if (revision === watch.revision) runInAction(() => this.applyList(page));
+      } else {
+        const rows = await this.source.listSessions();
+        if (revision === watch.revision) runInAction(() => this.replaceList(rows));
+      }
     } catch {
-      if (this.disposed) return;
-      runInAction(() => {
-        this.sessionsStatus = 'error';
-        this.sessionsError = SHELL_SESSIONS_ERROR;
-      });
+      if (revision === watch.revision) runInAction(() => this.historyUnavailable());
     }
+  }
+
+  private syncHistoryIdentity(): void {
+    const next = this.source.historyIdentity;
+    if (next === undefined || this.historyIdentity === next) return;
+    const previous = this.historyIdentity;
+    this.historyIdentity = next;
+    if (previous === undefined) return;
+    // Same-daemon recovery preserves drafts. A different daemon can reuse every saved id.
+    for (const id of this.saved.keys()) this.forgetSession(id, false);
+    for (const id of this.sessionData.keys()) {
+      if (!this.localSessionIds.has(id) || this.transcripts.has(id)) this.forgetSession(id, false);
+    }
+    this.missing.clear();
+    this.failedTurns.clear();
+    this.deleteError = null;
+    this.olderSessionsError = null;
+    this.loadingOlderSessions = false;
+    this.historyUnavailable();
+    for (const [id, pending] of this.pendingSends) {
+      this.recordSendFailure(id, pending, undefined);
+      this.finishPendingSend(id, pending, false);
+      pending.controller.abort();
+    }
+  }
+
+  private historyUnavailable(): void {
+    this.sessionsStatus = 'error';
+    this.sessionsError = SHELL_SESSIONS_ERROR;
+    this.sessions = this.sessions.filter((row) => this.localSessionIds.has(row.id));
+    this.hasOlderSessions = false;
+  }
+
+  private replaceList(rows: readonly ShellSessionSummary[]): void {
+    if (!this.persistent) {
+      for (const row of rows) this.localSessionIds.delete(row.id);
+    }
+    const locals = this.sessions.filter((row) => this.localSessionIds.has(row.id));
+    this.sessions = locals.length ? [...locals, ...rows] : rows;
+    this.sessionsStatus = 'ready';
+    this.sessionsError = null;
+  }
+
+  private applyList(page: ChatSessionsSnapshot): void {
+    this.syncHistoryIdentity();
+    const adopted: string[] = [];
+    const ids = new Set<string>();
+    for (const summary of page.sessions) {
+      ids.add(summary.id);
+      if (this.localSessionIds.delete(summary.id)) adopted.push(summary.id);
+      this.rememberSummary(summary);
+    }
+    this.reconcileSessionPage(page, ids);
+    this.hasOlderSessions = page.hasOlder;
+    if (!page.hasOlder) this.olderSessionsError = null;
+    for (const id of adopted) {
+      if (!this.transcripts.has(id)) void this.loadSession(id);
+    }
+  }
+
+  private reconcileSessionPage(page: ChatSessionsSnapshot, ids: ReadonlySet<string>): void {
+    // A gap reset can drop older pages without deleting the sessions or their drafts.
+    for (const id of this.saved.keys()) {
+      if (ids.has(id)) continue;
+      if (!page.hasOlder) this.forgetSession(id, false);
+      else if (!this.sessionData.has(id)) this.saved.delete(id);
+    }
+    this.replaceList(page.sessions);
+    const active = this.activeSessionId;
+    if (active && !ids.has(active) && page.hasOlder) {
+      const outsidePage = this.saved.get(active);
+      if (outsidePage) this.sessions = [...this.sessions, outsidePage];
+    }
+  }
+
+  private rememberSummary(summary: ChatSessionSummary): void {
+    const { id } = summary;
+    this.missing.delete(id);
+    this.saved.set(id, summary);
+    if (!this.selecting.has(id)) this.modelSelections.set(id, savedSelection(summary));
+    const entry = this.sessionData.get(id);
+    if (entry && entry.contextUsedTokens !== (summary.contextUsedTokens ?? null)) {
+      this.patchSession(id, { contextUsedTokens: summary.contextUsedTokens ?? null });
+    }
+  }
+
+  private upsertSaved(summary: ChatSessionSummary): void {
+    const previous = this.saved.get(summary.id);
+    if (previous && previous.lastActivityAt > summary.lastActivityAt) return;
+    this.localSessionIds.delete(summary.id);
+    this.rememberSummary(summary);
+    const rows = this.sessions.filter((row) => row.id !== summary.id);
+    const index = rows.findIndex((row) => {
+      const saved = this.saved.get(row.id);
+      return saved && saved.lastActivityAt < summary.lastActivityAt;
+    });
+    rows.splice(index < 0 ? rows.length : index, 0, summary);
+    this.sessions = rows;
+  }
+
+  async loadOlderSessions(): Promise<void> {
+    const watch = this.listWatch;
+    if (
+      !watch ||
+      !this.hasOlderSessions ||
+      this.loadingOlderSessions ||
+      !this.source.loadOlderSessions
+    )
+      return;
+    const revision = watch.revision;
+    this.loadingOlderSessions = true;
+    this.olderSessionsError = null;
+    try {
+      const page = await this.source.loadOlderSessions();
+      if (revision === watch.revision) runInAction(() => this.applyList(page));
+    } catch {
+      if (this.listWatch === watch)
+        runInAction(() => {
+          this.olderSessionsError = 'Older sessions could not be loaded. Try again.';
+        });
+    } finally {
+      if (this.listWatch === watch)
+        runInAction(() => {
+          this.loadingOlderSessions = false;
+        });
+    }
+  }
+
+  setWorkspaceMounted(mounted: boolean, routeId: string | null): void {
+    // Sidebar selection can activate the next route before the previous effect cleans up.
+    if (!mounted && routeId !== this.activeSessionId) return;
+    this.workspaceMounted = mounted;
+    if (!mounted && routeId) this.releaseInactiveTranscript(routeId);
+  }
+
+  private activateSession(id: string): void {
+    const previous = this.activeSessionId;
+    this.activeSessionId = id;
+    if (previous && previous !== id) this.releaseInactiveTranscript(previous);
+  }
+
+  private needsTranscript(id: string): boolean {
+    return (this.workspaceMounted && this.activeSessionId === id) || this.pendingSends.has(id);
+  }
+
+  /** Saved pages are route-scoped; drafts, failure ownership and reasoning belong to the window. */
+  private releaseInactiveTranscript(id: string): void {
+    if (this.disposed || !this.persistent || this.needsTranscript(id)) return;
+    const watch = this.transcripts.get(id);
+    const entry = this.entryFor(id);
+    if (!watch && entry.messages.length === 0) return;
+    this.transcripts.delete(id);
+    watch?.close();
+    const attachments = this.transcriptAttachments(id);
+    this.acceptedAttachments.delete(id);
+    this.patchSession(id, {
+      messages: EMPTY_MESSAGES,
+      status: 'idle',
+      error: null,
+      hasOlder: false,
+      loadingOlder: false,
+      olderError: null,
+    });
+    if (attachments.length) this.releaseUnowned(attachments);
   }
 
   async selectSession(id: string): Promise<void> {
     if (this.disposed) return;
-    this.activeSessionId = id;
-    if (this.entryFor(id).status !== 'ready') await this.loadSession(id);
+    this.activateSession(id);
+    if (
+      this.entryFor(id).status !== 'ready' ||
+      (this.isSavedSession(id) && !this.transcripts.has(id))
+    ) {
+      await this.loadSession(id);
+    }
   }
 
   async loadSession(id: string): Promise<void> {
-    if (this.disposed || this.entryFor(id).status === 'loading') return;
-    this.patchSession(id, { status: 'loading', error: null });
-    try {
-      const session = await this.source.loadSession(id);
-      if (this.disposed) return;
-      const previousAccepted = this.acceptedAttachments.get(id);
-      const replacedAttachments = [
-        ...(previousAccepted?.values() ?? []),
-        ...this.entryFor(id).messages.flatMap((message) => message.attachments ?? []),
-      ];
-      runInAction(() => {
-        this.patchSession(id, {
-          messages: session.messages,
-          status: 'ready',
-          error: null,
-          contextUsedTokens: session.contextUsedTokens ?? null,
+    const status = this.entryFor(id).status;
+    if (this.disposed || status === 'loading' || (this.persistent && !this.needsTranscript(id)))
+      return;
+    if (status !== 'ready') this.patchSession(id, { status: 'loading', error: null });
+    const watch: HistoryWatch<WorkspaceSession> =
+      this.transcripts.get(id) ??
+      new HistoryWatch<WorkspaceSession>((session, error) => {
+        runInAction(() => {
+          this.syncHistoryIdentity();
+          if (this.transcripts.get(id) !== watch) return;
+          if (session) this.applySession(session);
+          else this.sessionFailed(id, error);
         });
-        this.acceptedAttachments.delete(id);
-        this.upsertSummary(id, session.title);
       });
-      this.releaseUnowned(replacedAttachments);
-    } catch {
-      if (this.disposed) return;
-      runInAction(() => {
-        this.patchSession(id, { status: 'error', error: SHELL_SESSION_ERROR });
-      });
+    const revision = watch.revision;
+    try {
+      if (!this.transcripts.has(id)) {
+        this.transcripts.set(id, watch);
+        if (this.source.subscribeSession)
+          watch.subscribe((listener) => this.source.subscribeSession!(id, listener));
+      }
+      if (revision !== watch.revision) return;
+      const session = await this.source.loadSession(id);
+      if (revision === watch.revision) runInAction(() => this.applySession(session));
+    } catch (error) {
+      if (revision === watch.revision) runInAction(() => this.sessionFailed(id, error));
     }
+  }
+
+  private sessionFailed(id: string, error: unknown): void {
+    if (missingSession(error)) this.forgetSession(id);
+    else this.patchSession(id, { status: 'error', error: SHELL_SESSION_ERROR });
+  }
+
+  private applySession(session: WorkspaceSession): void {
+    const { id, messages, summary } = session;
+    const pending = this.pendingSends.get(id);
+    const committed =
+      pending?.turn && messages.some((row) => row.id === pending.turn?.assistantMessageId);
+    if (pending && committed && !pending.committed) {
+      pending.committed = true;
+      this.rememberReasoning(id, pending);
+      this.finishTurnStream(pending.stream);
+      // Explicit Stop holds the source until cancel is acknowledged, even if sync wins.
+      if (!pending.controller.signal.aborted) {
+        this.finishPendingSend(id, pending, false);
+        pending.controller.abort('committed');
+      }
+    }
+    this.reconcileFailedTurn(id, messages);
+    const replaced = this.transcriptAttachments(id);
+    this.acceptedAttachments.delete(id);
+    if (summary) {
+      const current = this.saved.get(id);
+      if (!current || current.lastActivityAt < summary.lastActivityAt) this.upsertSaved(summary);
+    } else this.upsertSummary(id, session.title);
+    const reasoning = this.localReasoning.get(id);
+    this.patchSession(id, {
+      messages: reasoning
+        ? messages.map((row) => {
+            const text = reasoning.get(row.id);
+            return text ? { ...row, reasoning: text } : row;
+          })
+        : messages,
+      status: 'ready',
+      error: null,
+      ...(committed
+        ? {
+            pendingMessage: null,
+            streamingMessage: null,
+            failedSubmission: null,
+            restoredFailure: false,
+            sendError: null,
+          }
+        : {}),
+      hasOlder: session.hasOlder ?? false,
+      olderError: null,
+      contextUsedTokens: this.saved.get(id)?.contextUsedTokens ?? session.contextUsedTokens ?? null,
+    });
+    this.releaseUnowned(replaced);
+    if (pending && committed && pending.controller.signal.reason !== 'stop')
+      this.releaseUnowned(pending.attachments);
+    this.releaseInactiveTranscript(id);
+  }
+
+  async loadOlderMessages(id: string): Promise<void> {
+    const watch = this.transcripts.get(id);
+    const entry = this.entryFor(id);
+    if (!watch || !entry.hasOlder || entry.loadingOlder || !this.source.loadOlderMessages) return;
+    const revision = watch.revision;
+    this.patchSession(id, { loadingOlder: true, olderError: null });
+    try {
+      const session = await this.source.loadOlderMessages(id);
+      if (revision === watch.revision) runInAction(() => this.applySession(session));
+    } catch (error) {
+      if (this.transcripts.get(id) === watch)
+        runInAction(() => {
+          if (missingSession(error)) this.forgetSession(id);
+          else
+            this.patchSession(id, { olderError: 'Older messages could not be loaded. Try again.' });
+        });
+    } finally {
+      if (this.transcripts.get(id) === watch)
+        runInAction(() => this.patchSession(id, { loadingOlder: false }));
+    }
+  }
+
+  async deleteSession(id: string): Promise<boolean> {
+    this.deleteError = null;
+    if (this.disposed || !this.isSavedSession(id) || !this.source.deleteSession) return false;
+    const identity = this.historyIdentity;
+    if (this.isBusy(id)) {
+      this.deleteError = SHELL_BUSY_REASON;
+      return false;
+    }
+    try {
+      await this.source.deleteSession(id);
+      if (this.disposed || identity !== this.historyIdentity) return false;
+      runInAction(() => this.forgetSession(id));
+      return true;
+    } catch (error) {
+      if (!this.disposed && identity === this.historyIdentity)
+        runInAction(() => {
+          this.deleteError = workspaceSendReason(error, DELETE_ERROR);
+        });
+      return false;
+    }
+  }
+
+  private transcriptAttachments(id: string): ComposerAttachment[] {
+    const items = [...(this.acceptedAttachments.get(id)?.values() ?? [])];
+    for (const message of this.entryFor(id).messages) {
+      if (message.attachments) items.push(...message.attachments);
+    }
+    return items;
+  }
+
+  private forgetSession(id: string, removeRow = true): void {
+    const removed = this.transcriptAttachments(id);
+    removed.push(
+      ...this.attachmentsFor(id),
+      ...(this.entryFor(id).failedSubmission?.attachments ?? []),
+    );
+    const pending = this.pendingSends.get(id);
+    if (pending) {
+      removed.push(...pending.attachments);
+      this.finishTurnStream(pending.stream, true);
+      this.finishPendingSend(id, pending, false);
+      pending.controller.abort();
+    }
+    for (const message of this.entryFor(id).messages) this.reasoningExpansion.delete(message.id);
+    for (const messageId of this.localReasoning.get(id)?.keys() ?? [])
+      this.reasoningExpansion.delete(messageId);
+    this.transcripts.get(id)?.close();
+    this.transcripts.delete(id);
+    this.saved.delete(id);
+    this.localSessionIds.delete(id);
+    this.missing.add(id);
+    if (removeRow) this.sessions = this.sessions.filter((row) => row.id !== id);
+    if (this.activeSessionId === id) this.activeSessionId = null;
+    this.modelSelections.delete(id);
+    this.selecting.delete(id);
+    this.drafts.delete(id);
+    this.draftRevisions.delete(id);
+    this.failedTurns.delete(id);
+    this.localReasoning.delete(id);
+    this.sessionAttachments.delete(id);
+    this.acceptedAttachments.delete(id);
+    this.sessionData.delete(id);
+    this.releaseUnowned(removed);
   }
 
   newSession(): string {
     const id = this.nextLocalSessionId();
     this.sessions = [{ id, title: NEW_SESSION_TITLE, busy: false }, ...this.sessions];
     this.patchSession(id, { status: 'ready', busy: false });
-    this.activeSessionId = id;
+    this.activateSession(id);
     return id;
   }
 
-  /** Creates an independent local branch ending at the selected message, without sending. */
-  forkSession(sourceSessionId: string, messageId: string): string | null {
+  async forkSession(sourceSessionId: string, messageId: string): Promise<string | null> {
     if (this.disposed) return null;
+    if (!this.persistent) return this.forkLocal(sourceSessionId, messageId);
+    this.patchSession(sourceSessionId, { actionError: null });
+    if (!this.isSavedSession(sourceSessionId) || !this.source.forkSession) {
+      this.patchSession(sourceSessionId, { actionError: FORK_ERROR });
+      return null;
+    }
+    const identity = this.historyIdentity;
+    try {
+      const fork = await this.source.forkSession({ sessionId: sourceSessionId, messageId });
+      if (this.disposed || identity !== this.historyIdentity) return null;
+      runInAction(() => this.upsertSaved(fork));
+      if (this.activeSessionId !== sourceSessionId) return null;
+      void this.selectSession(fork.id);
+      return fork.id;
+    } catch {
+      if (
+        !this.disposed &&
+        identity === this.historyIdentity &&
+        this.isSavedSession(sourceSessionId)
+      )
+        runInAction(() => this.patchSession(sourceSessionId, { actionError: FORK_ERROR }));
+      return null;
+    }
+  }
+
+  private forkLocal(sourceSessionId: string, messageId: string): string | null {
     const source = this.entryFor(sourceSessionId);
     const messageIndex = source.messages.findIndex((message) => message.id === messageId);
     if (messageIndex < 0) return null;
@@ -532,7 +978,7 @@ export class ShellModel {
     });
     const selection = this.modelSelectionFor(sourceSessionId);
     if (selection.modelId !== undefined) this.modelSelections.set(id, { ...selection });
-    this.activeSessionId = id;
+    this.activateSession(id);
     return id;
   }
 
@@ -599,12 +1045,17 @@ export class ShellModel {
   }
 
   contextUsedTokensFor(sessionId: string): number | undefined {
-    return this.entryFor(sessionId).contextUsedTokens ?? undefined;
+    return (
+      this.entryFor(sessionId).contextUsedTokens ?? this.saved.get(sessionId)?.contextUsedTokens
+    );
   }
 
   isBusy(sessionId: string): boolean {
     if (this.entryFor(sessionId).busy) return true;
-    return this.sessions.some((session) => session.id === sessionId && session.busy === true);
+    return (
+      this.saved.get(sessionId)?.busy ??
+      this.sessions.some((session) => session.id === sessionId && session.busy === true)
+    );
   }
 
   async send(): Promise<void> {
@@ -637,7 +1088,21 @@ export class ShellModel {
     }
     const content = this.draftFor(id);
     if (content.trim().length === 0) return;
-    await this.dispatchSend(id, { text: content, attachments: this.attachmentsFor(id) }, 'consume');
+    const failed = this.failedTurns.get(id);
+    const unchanged =
+      failed &&
+      failed.revision === this.draftRevision(id) &&
+      failed.selection.modelId === selection.modelId &&
+      failed.selection.reasoningLevel === this.effectiveSelection(selection)?.reasoningLevel;
+    await this.dispatchSend(
+      id,
+      {
+        text: content,
+        attachments: this.attachmentsFor(id),
+        turn: unchanged ? failed.turn : undefined,
+      },
+      'consume',
+    );
   }
 
   retryTargetFor(sessionId: string): RetryTarget | null {
@@ -666,6 +1131,13 @@ export class ShellModel {
     const controller = this.sendControllers.get(id);
     if (!controller) return;
     const pending = this.pendingSends.get(id);
+    if (pending?.turn) {
+      if (controller.signal.aborted) return;
+      this.finishTurnStream(pending.stream, true);
+      this.patchSession(id, { stopping: true });
+      controller.abort('stop');
+      return;
+    }
     this.sendControllers.delete(id);
     this.pendingSends.delete(id);
     const stoppedMessages = pending === undefined ? null : this.stopPendingTurn(id, pending);
@@ -705,7 +1177,7 @@ export class ShellModel {
         });
       }
     });
-    controller.abort();
+    controller.abort('stop');
     if (pending !== undefined) this.releaseUnowned(pending.attachments);
   }
 
@@ -727,10 +1199,31 @@ export class ShellModel {
     this.updateModelCatalog(options);
   }
 
-  selectModel(sessionId: string, selection: ModelSelection): void {
+  async selectModel(sessionId: string, selection: ModelSelection): Promise<void> {
     const next = this.normalizedSelection(selection);
     if (next.modelId === undefined) this.modelSelections.delete(sessionId);
     else this.modelSelections.set(sessionId, next);
+    if (!this.isSavedSession(sessionId) || !this.source.updateSession || !next.modelId) return;
+    this.selecting.set(sessionId, next);
+    this.patchSession(sessionId, { actionError: null });
+    try {
+      const summary = await this.source.updateSession({
+        sessionId,
+        modelId: next.modelId,
+        reasoningLevel: next.reasoningLevel,
+      });
+      if (this.selecting.get(sessionId) !== next) return;
+      this.selecting.delete(sessionId);
+      runInAction(() => this.upsertSaved(summary));
+    } catch {
+      if (this.selecting.get(sessionId) !== next) return;
+      this.selecting.delete(sessionId);
+      runInAction(() => {
+        const saved = this.saved.get(sessionId);
+        if (saved) this.modelSelections.set(sessionId, savedSelection(saved));
+        this.patchSession(sessionId, { actionError: SELECTION_ERROR });
+      });
+    }
   }
 
   selectHomeModel(selection: ModelSelection): void {
@@ -764,6 +1257,15 @@ export class ShellModel {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.listWatch?.close();
+    this.listWatch = undefined;
+    this.sessionsStatus = 'idle';
+    this.loadingOlderSessions = false;
+    for (const watch of this.transcripts.values()) watch.close();
+    this.transcripts.clear();
+    this.selecting.clear();
+    this.failedTurns.clear();
+    this.localReasoning.clear();
     const owned = this.ownedAttachments();
     for (const pending of this.pendingSends.values()) {
       this.finishTurnStream(pending.stream, true);
@@ -779,8 +1281,13 @@ export class ShellModel {
     this.reasoningExpansion.clear();
     this.streamingMessageIds.clear();
     this.homeAttachments = EMPTY_ATTACHMENTS;
-    for (const id of this.sessionData.keys()) {
+    for (const [id, entry] of this.sessionData) {
+      const dropHistory = this.persistent && !this.localSessionIds.has(id);
       this.patchSession(id, {
+        status: dropHistory || entry.status === 'loading' ? 'idle' : entry.status,
+        ...(dropHistory ? { messages: EMPTY_MESSAGES, hasOlder: false, olderError: null } : {}),
+        loadingOlder: false,
+        stopping: false,
         busy: false,
         pendingMessage: null,
         streamingMessage: null,
@@ -836,6 +1343,27 @@ export class ShellModel {
     );
   }
 
+  private rememberReasoning(id: string, pending: PendingSend): void {
+    if (!pending.turn || !pending.stream.reasoning) return;
+    const reasoning = this.localReasoning.get(id) ?? new Map<string, string>();
+    reasoning.set(pending.turn.assistantMessageId, pending.stream.reasoning);
+    this.localReasoning.set(id, reasoning);
+  }
+
+  private reconcileFailedTurn(id: string, messages: readonly ShellMessage[]): void {
+    const entry = this.entryFor(id);
+    const failed = this.failedTurns.get(id);
+    const turn = failed?.turn ?? entry.failedSubmission?.turn;
+    if (!turn || !messages.some((message) => message.id === turn.assistantMessageId)) return;
+    if (failed?.revision === this.draftRevision(id)) {
+      const attachments = this.attachmentsFor(id);
+      this.setDraftValue(id, '');
+      this.setAttachmentsValue(id, EMPTY_ATTACHMENTS);
+      this.releaseUnowned(attachments);
+    }
+    this.clearFailureState(id);
+  }
+
   private recordSendFailure(id: string, pending: PendingSend, error: unknown): void {
     const reason = workspaceSendReason(error, SHELL_SEND_ERROR);
     this.finishTurnStream(pending.stream, true);
@@ -849,6 +1377,7 @@ export class ShellModel {
             text: pending.text,
             attachments: pending.attachments,
             selection: pending.selection,
+            turn: pending.turn,
           },
           restoredFailure: false,
         });
@@ -857,7 +1386,9 @@ export class ShellModel {
       if (this.draftRevision(id) === pending.revision) {
         this.setDraftValue(id, pending.text);
         this.setAttachmentsValue(id, pending.attachments);
-        this.bumpDraftRevision(id);
+        const revision = this.bumpDraftRevision(id);
+        if (pending.turn)
+          this.failedTurns.set(id, { turn: pending.turn, revision, selection: pending.selection });
         this.patchSession(id, {
           pendingMessage: null,
           streamingMessage: null,
@@ -875,6 +1406,7 @@ export class ShellModel {
           text: pending.text,
           attachments: pending.attachments,
           selection: pending.selection,
+          turn: pending.turn,
         },
         restoredFailure: false,
       });
@@ -882,6 +1414,7 @@ export class ShellModel {
   }
 
   private clearFailureState(id: string): void {
+    this.failedTurns.delete(id);
     const failed = this.entryFor(id).failedSubmission;
     this.patchSession(id, {
       sendError: null,
@@ -933,6 +1466,11 @@ export class ShellModel {
   }
 
   private nextLocalSessionId(): string {
+    if (this.persistent) {
+      const id = chatId('session');
+      this.localSessionIds.add(id);
+      return id;
+    }
     let id: string;
     do {
       this.localSessionCounter += 1;
@@ -954,7 +1492,8 @@ export class ShellModel {
   }
 
   private modelReasonForSelection(selection: ModelSelection): string | null {
-    if (this.modelCatalog.length === 0) return SHELL_NO_MODEL_REASON;
+    if (this.modelCatalog.length === 0)
+      return selection.modelId ? SHELL_MODEL_NOT_CONFIGURED_REASON : SHELL_NO_MODEL_REASON;
     if (selection.modelId === undefined) return SHELL_NO_USABLE_MODEL_REASON;
     const option = this.modelCatalog.find((item) => item.id === selection.modelId);
     if (!option) return SHELL_MODEL_NOT_CONFIGURED_REASON;
@@ -1022,8 +1561,18 @@ export class ShellModel {
     }
     const controller = new AbortController();
     const attachments = [...payload.attachments];
+    const turn =
+      payload.turn ??
+      (this.persistent
+        ? {
+            create: this.localSessionIds.has(id),
+            learnerMessageId: chatId('message'),
+            assistantMessageId: chatId('message'),
+            goal: this.saved.get(id)?.goal,
+          }
+        : undefined);
     const learnerMessage: ShellMessage = {
-      id: this.nextMessageId(this.entryFor(id).messages),
+      id: turn?.learnerMessageId ?? this.nextMessageId(this.entryFor(id).messages),
       role: 'learner',
       text: payload.text,
       ...(attachments.length > 0 ? { attachments } : {}),
@@ -1036,7 +1585,9 @@ export class ShellModel {
       revision,
       retryingRetained: mode === 'retained',
       learnerMessage,
+      turn,
       stream: createStreamingTurn(),
+      committed: false,
     };
     this.sendControllers.set(id, controller);
     this.pendingSends.set(id, pending);
@@ -1065,7 +1616,7 @@ export class ShellModel {
       this.acceptedAttachments.set(id, accepted);
     }
     runInAction(() => {
-      this.patchSession(id, { busy: false });
+      this.patchSession(id, { busy: false, stopping: false });
     });
   }
 
@@ -1078,76 +1629,104 @@ export class ShellModel {
     return id;
   }
 
+  private effectiveSelection(requested: ModelSelection): ModelSelection | null {
+    const model = this.usableModelForSelection(requested);
+    if (!model) return null;
+    const level = requested.reasoningLevel;
+    const reasoningLevel =
+      level && model.reasoningLevels?.includes(level) ? level : model.reasoningLevels?.[0];
+    return reasoningLevel !== undefined
+      ? { modelId: model.id, reasoningLevel }
+      : { modelId: model.id };
+  }
+
   private async dispatchSend(
     id: string,
     payload: SubmissionPayload,
     mode: 'consume' | 'retained',
   ): Promise<void> {
-    if (this.disposed) return;
-    const requestedSelection = payload.selection ?? this.modelSelectionFor(id);
-    const model = this.usableModelForSelection(requestedSelection);
-    if (model === null || this.isBusy(id)) return;
-    const level = requestedSelection.reasoningLevel;
-    const levels = model.reasoningLevels;
-    const reasoningLevel = level && levels?.includes(level) ? level : levels?.[0];
-    const selection: ModelSelection =
-      reasoningLevel !== undefined ? { modelId: model.id, reasoningLevel } : { modelId: model.id };
-    const history = this.historyForSend(id);
+    if (this.disposed || this.isBusy(id)) return;
+    const selection = this.effectiveSelection(payload.selection ?? this.modelSelectionFor(id));
+    if (!selection) return;
     const pending = this.startPendingSend(id, payload, mode, selection);
-    const observer = this.turnObserverFor(id, pending);
-    let outcome: 'success' | 'failure' | null = null;
+    let succeeded = false;
     try {
-      const reply: WorkspaceReply | void = await this.source.sendMessage(
+      const reply = await this.source.sendMessage(
         id,
         pending.text,
         selection,
         pending.controller.signal,
         pending.attachments.length > 0 ? pending.attachments : undefined,
-        history,
-        observer,
+        pending.turn ? undefined : this.historyForSend(id),
+        this.turnObserverFor(id, pending),
+        pending.turn,
       );
-      if (!this.isCurrentSend(id, pending.controller)) return;
-      outcome = 'success';
-      this.finishTurnStream(pending.stream);
-      runInAction(() => {
-        const patch: {
-          messages?: readonly ShellMessage[];
-          pendingMessage: null;
-          streamingMessage: null;
-          sendError: string | null;
-          failedSubmission: SubmissionPayload | null;
-          restoredFailure: boolean;
-        } = {
-          pendingMessage: null,
-          streamingMessage: null,
-          sendError: null,
-          failedSubmission: null,
-          restoredFailure: false,
-        };
-        if (reply !== undefined) {
-          const messages = this.entryFor(id).messages;
-          const withLearner = [...messages, pending.learnerMessage];
-          const stream = pending.stream;
-          const streamed =
-            stream.hasContent || stream.messageId !== null || stream.reasoning.length > 0;
-          const assistantMessage: ShellMessage = {
-            id: stream.messageId ?? this.nextMessageId(withLearner),
-            role: 'assistant',
-            text: reply.text,
-            ...(stream.reasoning.length > 0 ? { reasoning: stream.reasoning } : {}),
-            ...(streamed ? { status: 'completed' as const } : {}),
-          };
-          patch.messages = [...withLearner, assistantMessage];
-        }
-        this.patchSession(id, patch);
-      });
+      if (this.pendingSends.get(id) !== pending || pending.committed) return;
+      succeeded = true;
+      runInAction(() => this.applyReply(id, pending, reply));
     } catch (error) {
-      if (!this.isCurrentSend(id, pending.controller)) return;
-      outcome = 'failure';
-      this.recordSendFailure(id, pending, error);
+      if (this.pendingSends.get(id) !== pending || pending.committed) return;
+      if (pending.controller.signal.aborted) {
+        runInAction(() => this.settleStop(id, pending, error));
+      } else this.recordSendFailure(id, pending, error);
     } finally {
-      this.finishPendingSend(id, pending, outcome === 'success');
+      runInAction(() => {
+        this.finishPendingSend(id, pending, succeeded);
+        if (pending.committed && pending.controller.signal.reason === 'stop')
+          this.releaseUnowned(pending.attachments);
+        this.releaseInactiveTranscript(id);
+      });
     }
+  }
+
+  private applyReply(id: string, pending: PendingSend, reply: WorkspaceReply | void): void {
+    const { stream, turn } = pending;
+    this.finishTurnStream(stream);
+    this.rememberReasoning(id, pending);
+    const entry = this.entryFor(id);
+    const messages = reply
+      ? appendReply(
+          entry.messages,
+          pending.learnerMessage,
+          turn?.assistantMessageId ?? stream.messageId ?? this.nextMessageId(entry.messages),
+          reply,
+          stream.reasoning,
+          stream.hasContent || stream.messageId !== null,
+        )
+      : entry.messages;
+    this.patchSession(id, {
+      messages,
+      pendingMessage: null,
+      streamingMessage: null,
+      sendError: null,
+      failedSubmission: null,
+      restoredFailure: false,
+      contextUsedTokens: reply?.contextUsedTokens ?? entry.contextUsedTokens,
+    });
+    if (turn?.create && reply) this.firstTurnCommitted(id);
+  }
+
+  private firstTurnCommitted(id: string): void {
+    // A task can finish before the first summary arrives. Never recreate the session on return.
+    this.localSessionIds.delete(id);
+    if (this.workspaceMounted && this.activeSessionId === id && !this.transcripts.has(id))
+      void this.loadSession(id);
+  }
+
+  private settleStop(id: string, pending: PendingSend, error: unknown): void {
+    const cancelled = error instanceof WorkspaceSendError && error.kind === 'cancelled';
+    const partial = cancelled ? this.stopPendingTurn(id, pending) : null;
+    if (partial) this.rememberReasoning(id, pending);
+    const retained = !partial && pending.retryingRetained;
+    this.patchSession(id, {
+      pendingMessage: null,
+      streamingMessage: null,
+      ...(partial ? { messages: partial, failedSubmission: null, restoredFailure: false } : {}),
+      sendError: cancelled && !retained ? null : workspaceSendReason(error, SHELL_SEND_ERROR),
+    });
+    this.finishPendingSend(id, pending, false);
+    if (pending.turn?.create && partial) this.firstTurnCommitted(id);
+    this.releaseUnowned(pending.attachments);
   }
 
   private turnObserverFor(id: string, pending: PendingSend): WorkspaceTurnObserver {
@@ -1184,7 +1763,8 @@ export class ShellModel {
     stream.hasContent = update.text.length > 0 || update.reasoning.length > 0;
     if (update.text.length > 0) stream.answerStarted = true;
     if (stream.hasContent && stream.messageId === null) {
-      stream.messageId = this.nextMessageId(this.entryFor(id).messages);
+      stream.messageId =
+        pending.turn?.assistantMessageId ?? this.nextMessageId(this.entryFor(id).messages);
     }
     if (!stream.hasContent && stream.messageId === null) return;
     stream.pendingUpdate = update;
@@ -1258,7 +1838,7 @@ export class ShellModel {
     const stream = pending.stream;
     const hasContent = stream.hasContent || stream.text.length > 0 || stream.reasoning.length > 0;
     this.finishTurnStream(stream, true);
-    if (!hasContent) return null;
+    if (!hasContent || (pending.turn && !stream.text)) return null;
     const entry = this.entryFor(id);
     const withLearner = [...entry.messages, pending.learnerMessage];
     const partial: ShellMessage = {

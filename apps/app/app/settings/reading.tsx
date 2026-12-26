@@ -1,1 +1,1 @@
-export { ReadingDestination as default } from '../../src/shell/reading-destination';
+export { ReadingScreen as default } from '../../src/reading/reading-screen';

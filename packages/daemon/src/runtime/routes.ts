@@ -133,7 +133,7 @@ export type RuntimeErrorReporter = (error: unknown, context: string) => void;
 
 export interface RuntimeDispatcherOptions {
   delivery: InMemorySyncDelivery;
-  handleSettings: (request: unknown) => Promise<unknown>;
+  handleSettings: (request: unknown, identity: RuntimeConnectionIdentity) => Promise<unknown>;
   /** Invoked after an authenticated `runtime.shutdown` acknowledgement has been queued. */
   onShutdown?: () => void | Promise<void>;
   maxResourceRoutes?: number;
@@ -141,7 +141,7 @@ export interface RuntimeDispatcherOptions {
   /** Shared bounds for transaction identities and completed outcomes across every route. */
   transactionLimits?: SyncTransactionCoordinatorOptions;
   now?: () => number;
-  /** Derives the caller identity used by resource authorization from the connection. */
+  /** Derives the caller identity used by resources and commands from the connection. */
   resolveConnectionIdentity?: (connection: RuntimeConnectionPort) => RuntimeConnectionIdentity;
   onError?: RuntimeErrorReporter;
 }
@@ -278,7 +278,7 @@ export function parseTransactionRequest(
 /** Registry and per-connection dispatch for authenticated runtime messages. */
 export class RuntimeDispatcher {
   private readonly delivery: InMemorySyncDelivery;
-  private readonly handleSettings: (request: unknown) => Promise<unknown>;
+  private readonly handleSettings: RuntimeDispatcherOptions['handleSettings'];
   private readonly onShutdown: (() => void | Promise<void>) | undefined;
   private shutdownRequested = false;
   private readonly maxResourceRoutes: number;
@@ -595,7 +595,7 @@ export class RuntimeDispatcher {
     connection: RuntimeConnectionPort,
     message: Record<string, unknown>,
   ): Promise<void> {
-    const response = await this.handleSettings(message);
+    const response = await this.handleSettings(message, this.resolveConnectionIdentity(connection));
     if (!isRecord(response)) {
       throw new Error('Settings handler returned a non-object response');
     }

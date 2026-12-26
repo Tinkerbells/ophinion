@@ -12,10 +12,10 @@
  * Copyright (c) 2025 Founded Labs, MIT License. See THIRD_PARTY_NOTICES.md.
  */
 
+import { InterfaceText as Text } from '../../../theme/fonts';
 import { useState, type ReactNode, type Ref } from 'react';
 import {
   ActivityIndicator,
-  Text,
   View,
   type AccessibilityRole,
   type AccessibilityState,

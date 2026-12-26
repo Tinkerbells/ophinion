@@ -1,7 +1,8 @@
 // New file (not derived from Paseo): accessible select field assembled from shared primitives.
 
+import { InterfaceText as NativeText } from '../../../theme/fonts';
 import { useId, useState, type Ref } from 'react';
-import { Text as NativeText, View } from 'react-native';
+import { View } from 'react-native';
 import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import AlertCircle from 'lucide-react-native/icons/circle-alert';
 
@@ -23,6 +24,8 @@ export interface SelectFieldProps {
   label: string;
   value: string | null;
   options: readonly SelectFieldOption[];
+  searchable?: boolean;
+  compactLabel?: boolean;
   onChange: (value: string) => void;
   placeholder?: string;
   description?: string;
@@ -37,6 +40,8 @@ export function SelectField({
   label,
   value,
   options,
+  searchable,
+  compactLabel,
   onChange,
   placeholder,
   description,
@@ -62,7 +67,10 @@ export function SelectField({
   let borderClass = 'border-borderControl';
   if (error) borderClass = 'border-statusDanger';
   else if (open) borderClass = 'border-borderFocus';
-  const frameStyle = [{ minHeight: controlHeight, borderColor }, motionStyle];
+  const frameStyle = [
+    { minHeight: controlHeight, borderColor, backgroundColor: colors.surface1 },
+    motionStyle,
+  ];
 
   const trigger = (
     <PressHighlight
@@ -79,7 +87,6 @@ export function SelectField({
       highlightStyle={null}
     >
       <NativeText
-        numberOfLines={1}
         className={[
           'min-w-0 flex-1 text-body',
           value === null || selected === undefined ? 'text-foregroundMuted' : 'text-foreground',
@@ -105,12 +112,14 @@ export function SelectField({
       style={open ? { zIndex: 10 } : undefined}
       testID={testID ? `${testID}-field` : undefined}
     >
-      <View className="gap-1">
-        <NativeText className="text-label font-medium text-foreground">{label}</NativeText>
-        {description ? (
-          <NativeText className="text-caption text-foregroundMuted">{description}</NativeText>
-        ) : null}
-      </View>
+      {!compactLabel && (
+        <View className="gap-1">
+          <NativeText className="text-label font-medium text-foreground">{label}</NativeText>
+          {description ? (
+            <NativeText className="text-caption text-foregroundMuted">{description}</NativeText>
+          ) : null}
+        </View>
+      )}
       <AnimatedView
         className={[
           'relative flex-row items-center gap-2 rounded-md border bg-surface1 px-3',
@@ -124,9 +133,11 @@ export function SelectField({
           trigger={trigger}
           label={label}
           options={menuOptions}
+          searchable={searchable}
           value={value ?? undefined}
           onSelect={onChange}
           fullWidth
+          fullWidthInset={spacing[3] + metrics.borderWidth}
         />
       </AnimatedView>
       {error ? (

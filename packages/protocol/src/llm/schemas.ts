@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { SyncPageRequest } from '../sync/descriptor.js';
 import {
   VersionedRemovalSchema,
   defineSyncCollectionSchemas,
@@ -8,6 +9,11 @@ import {
 import type { JsonObject, JsonValue, Route } from './descriptor.js';
 import {
   CALLER_GRANTS,
+  CHAT_MESSAGE_MAX_BYTES,
+  CHAT_PAGE_MAX_BYTES,
+  CHAT_SESSIONS_PAGE_LIMIT_MAX,
+  CHAT_TITLE_MAX_LENGTH,
+  CHAT_TRANSCRIPT_PAGE_LIMIT_MAX,
   HARNESS_PERMISSION_TIERS,
   LLM_CALLER_ID_MAX_LENGTH,
   LLM_CATALOG_MAX_MODELS,
@@ -33,6 +39,8 @@ import {
   LLM_PURPOSE_MAX_LENGTH,
   LLM_ROUTE_FALLBACK_MAX_COUNT,
   LLM_ROUTE_FALLBACK_MAX_DEPTH,
+  LLM_ROUTE_ID_MAX_LENGTH,
+  LLM_ROUTE_ID_SEPARATOR,
   LLM_ROUTING_MAX_PURPOSES,
   LLM_SECRET_VALUE_MAX_LENGTH,
   LLM_SETTINGS_MAX_KEYS,
@@ -77,6 +85,197 @@ const id = () => z.string().min(1).max(LLM_ID_MAX_LENGTH);
 const label = () => z.string().min(1).max(LLM_LABEL_MAX_LENGTH);
 const timestamp = () => z.string().min(1).max(LLM_TIMESTAMP_MAX_LENGTH);
 const nonBlank = (value: string) => value.trim().length > 0;
+const ASCII_JSON_COSTS = Array.from({ length: 0x80 }, (_, code) => {
+  if (code === 0x22 || code === 0x5c) return 2;
+  if (code < 0x20) {
+    return code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d
+      ? 2
+      : 6;
+  }
+  return 1;
+});
+function containsControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+const chatTimestamp = () =>
+  timestamp().refine((value) => !Number.isNaN(Date.parse(value)), {
+    message: 'must be a valid ISO timestamp',
+  });
+const chatId = () =>
+  id()
+    .refine(nonBlank, { message: 'chat id must not be blank' })
+    .refine((value) => !containsControlChar(value), {
+      message: 'chat id must not contain control characters',
+    });
+const chatGoal = () =>
+  z
+    .string()
+    .min(1)
+    .max(LLM_SETTINGS_STRING_MAX_LENGTH)
+    .refine(nonBlank, { message: 'chat goal must not be blank' });
+
+function decodeEncodedRouteId(value: string): { configId: string; model: string } | null {
+  const separatorIndex = value.indexOf(LLM_ROUTE_ID_SEPARATOR);
+  if (separatorIndex <= 0 || separatorIndex === value.length - 1) return null;
+  const configPart = value.slice(0, separatorIndex);
+  const model = value.slice(separatorIndex + 1);
+  if (
+    model.length > LLM_MODEL_ID_MAX_LENGTH ||
+    model.trim().length === 0 ||
+    containsControlChar(model)
+  ) {
+    return null;
+  }
+  try {
+    const configId = decodeURIComponent(configPart);
+    if (
+      configId.length === 0 ||
+      configId.length > LLM_ID_MAX_LENGTH ||
+      configId.trim().length === 0 ||
+      containsControlChar(configId) ||
+      encodeURIComponent(configId) !== configPart
+    ) {
+      return null;
+    }
+    return { configId, model };
+  } catch {
+    return null;
+  }
+}
+
+const chatModelId = () =>
+  z
+    .string()
+    .min(1)
+    .max(LLM_ROUTE_ID_MAX_LENGTH)
+    .refine((value) => decodeEncodedRouteId(value) !== null, {
+      message: 'modelId must be an encoded route id',
+    });
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+const JSON_SINGLE_CHAR = 1 << 8;
+function nonAsciiJsonCost(value: string, index: number): number {
+  const code = value.charCodeAt(index);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+    if (next >= 0xdc00 && next <= 0xdfff) return (2 << 8) | 4;
+    return JSON_SINGLE_CHAR | 6;
+  }
+  if (code >= 0xdc00 && code <= 0xdfff) return JSON_SINGLE_CHAR | 6;
+  return JSON_SINGLE_CHAR | (code < 0x800 ? 2 : 3);
+}
+
+function consumeJsonString(value: string, remaining: number): number | null {
+  let rest = remaining - 2;
+  if (rest < 0) return null;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      const cost = ASCII_JSON_COSTS[code]!;
+      if (cost > rest) return null;
+      rest -= cost;
+      continue;
+    }
+    const packed = nonAsciiJsonCost(value, index);
+    const cost = packed & 0xff;
+    if (cost > rest) return null;
+    rest -= cost;
+    index += (packed >> 8) - 1;
+  }
+  return rest;
+}
+
+function jsonArrayBudget(value: readonly unknown[], remaining: number): number | null {
+  let rest = remaining - 2;
+  if (rest < 0) return null;
+  for (let index = 0; index < value.length; index += 1) {
+    if (index > 0) {
+      rest -= 1;
+      if (rest < 0) return null;
+    }
+    const item = value[index];
+    if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+      if (rest < 4) return null;
+      rest -= 4;
+      continue;
+    }
+    const next = jsonValueBudget(item, rest);
+    if (next === null) return null;
+    rest = next;
+  }
+  return rest;
+}
+
+function jsonObjectBudget(value: object, remaining: number): number | null {
+  let rest = remaining - 2;
+  if (rest < 0) return null;
+  let first = true;
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue;
+    if (!first) {
+      rest -= 1;
+      if (rest < 0) return null;
+    }
+    first = false;
+    const afterKey = consumeJsonString(key, rest);
+    if (afterKey === null) return null;
+    rest = afterKey - 1;
+    if (rest < 0) return null;
+    const afterValue = jsonValueBudget(entry, rest);
+    if (afterValue === null) return null;
+    rest = afterValue;
+  }
+  return rest;
+}
+
+function jsonLiteralBudget(value: null | boolean | number, remaining: number): number | null {
+  if (value === null) return remaining >= 4 ? remaining - 4 : null;
+  if (typeof value === 'boolean') {
+    const size = value ? 4 : 5;
+    return remaining >= size ? remaining - size : null;
+  }
+  if (!Number.isFinite(value)) return remaining >= 4 ? remaining - 4 : null;
+  const text = String(value);
+  return remaining >= text.length ? remaining - text.length : null;
+}
+
+function jsonValueBudget(value: unknown, remaining: number): number | null {
+  if (remaining < 0) return null;
+  if (typeof value === 'string') return consumeJsonString(value, remaining);
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') {
+    return jsonLiteralBudget(value, remaining);
+  }
+  if (typeof value !== 'object') return null;
+  if (Array.isArray(value)) return jsonArrayBudget(value, remaining);
+  return jsonObjectBudget(value, remaining);
+}
+
+function fitsJsonPageBudget(value: unknown): boolean {
+  return jsonValueBudget(value, CHAT_PAGE_MAX_BYTES) !== null;
+}
+
 const httpUrl = () =>
   z
     .string()
@@ -570,6 +769,7 @@ export const TaskBudgetSchema = z.object({
 });
 
 export const TaskRouteSchema = z.object({
+  reasoningLevel: label().refine(nonBlank).optional(),
   configId: ProviderConfigIdSchema.refine(nonBlank, {
     message: 'route configId must not be blank',
   }),
@@ -579,6 +779,21 @@ export const TaskRouteSchema = z.object({
     .max(LLM_MODEL_ID_MAX_LENGTH)
     .refine(nonBlank, { message: 'route model id must not be blank' }),
 });
+
+export const ChatTurnSchema = z
+  .strictObject({
+    sessionId: chatId(),
+    turnId: chatId(),
+    learnerMessageId: chatId(),
+    assistantMessageId: chatId(),
+    modelId: chatModelId(),
+    create: z.boolean(),
+    goal: chatGoal().optional(),
+  })
+  .refine((turn) => turn.learnerMessageId !== turn.assistantMessageId, {
+    message: 'learner and assistant message ids must differ',
+    path: ['assistantMessageId'],
+  });
 
 export const TaskRequestSchema = z.object({
   purpose: z.string().min(1).max(LLM_PURPOSE_MAX_LENGTH).optional(),
@@ -591,6 +806,7 @@ export const TaskRequestSchema = z.object({
   budget: TaskBudgetSchema.optional(),
   deadlineAt: timestamp().optional(),
   route: TaskRouteSchema.optional(),
+  chat: ChatTurnSchema.optional(),
 });
 
 export const TaskSubmitRequestSchema = TaskRequestSchema.extend({
@@ -598,6 +814,58 @@ export const TaskSubmitRequestSchema = TaskRequestSchema.extend({
   idempotencyKey: z.string().min(1).max(LLM_IDEMPOTENCY_KEY_MAX_LENGTH),
   budget: TaskBudgetSchema,
   deadlineAt: timestamp(),
+}).superRefine((value, ctx) => {
+  if (value.chat === undefined) return;
+  if (value.purpose !== 'chat') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['purpose'],
+      message: "chat submissions must use purpose 'chat'",
+    });
+  }
+  if (value.route === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['route'],
+      message: 'chat submissions require a route',
+    });
+  } else {
+    const routeModel = decodeEncodedRouteId(value.chat.modelId);
+    if (
+      routeModel === null ||
+      routeModel.configId !== value.route.configId ||
+      routeModel.model !== value.route.model
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['chat', 'modelId'],
+        message: 'chat modelId must match the submission route',
+      });
+    }
+  }
+  if (value.messages.length !== 1) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['messages'],
+      message: 'chat submissions must carry only the new learner message',
+    });
+    return;
+  }
+  const message = value.messages[0];
+  if (
+    message === undefined ||
+    message.role !== 'user' ||
+    message.content.trim().length === 0 ||
+    message.images !== undefined ||
+    message.toolCallId !== undefined ||
+    message.name !== undefined
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['messages', 0],
+      message: 'chat submissions must carry one non-empty plain user message',
+    });
+  }
 });
 
 export const TaskUsageSchema = z.object({
@@ -741,7 +1009,10 @@ export const TaskSubmitResponseSchema = z.object({
 
 export const TaskQueryRequestSchema = z.object({ taskId: TaskIdSchema });
 export const TaskQueryResponseSchema = z.object({ task: TaskRecordSchema });
-export const TaskCancelRequestSchema = z.object({ taskId: TaskIdSchema });
+export const TaskCancelRequestSchema = z.object({
+  taskId: TaskIdSchema,
+  chatStop: z.boolean().optional(),
+});
 export const TaskCancelResponseSchema = z.object({
   taskId: TaskIdSchema,
   status: TaskStatusSchema,
@@ -769,6 +1040,123 @@ export const TaskContentDeltaSchema = z.object({
 });
 
 export const TaskContentSyncArgsSchema = z.object({ taskId: TaskIdSchema });
+
+export const ChatSessionSummarySchema = z.strictObject({
+  id: chatId(),
+  title: z
+    .string()
+    .min(1)
+    .max(CHAT_TITLE_MAX_LENGTH)
+    .refine(nonBlank, { message: 'chat title must not be blank' }),
+  modelId: chatModelId(),
+  reasoningLevel: label().refine(nonBlank).optional(),
+  goal: chatGoal().optional(),
+  contextUsedTokens: z.number().int().nonnegative().optional(),
+  createdAt: chatTimestamp(),
+  updatedAt: chatTimestamp(),
+  lastActivityAt: chatTimestamp(),
+  busy: z.boolean(),
+});
+
+export const ChatMessageSchema = z
+  .strictObject({
+    id: chatId(),
+    turnId: chatId(),
+    seq: z.number().int().nonnegative(),
+    role: z.enum(['learner', 'assistant']),
+    text: z
+      .string()
+      .max(CHAT_MESSAGE_MAX_BYTES)
+      .refine((value) => utf8ByteLength(value) <= CHAT_MESSAGE_MAX_BYTES, {
+        message: `chat message exceeds ${CHAT_MESSAGE_MAX_BYTES} UTF-8 bytes`,
+      }),
+    status: z.literal('stopped').optional(),
+    createdAt: chatTimestamp(),
+    truncated: z.boolean().optional(),
+  })
+  .refine((message) => message.role !== 'learner' || message.status === undefined, {
+    message: 'learner messages cannot be stopped',
+    path: ['status'],
+  });
+
+export const ChatSessionsSnapshotSchema = z
+  .strictObject({
+    sessions: z.array(ChatSessionSummarySchema).max(CHAT_SESSIONS_PAGE_LIMIT_MAX),
+    hasOlder: z.boolean(),
+    truncated: z.boolean().optional(),
+  })
+  .refine(fitsJsonPageBudget, {
+    message: `chat sessions page exceeds ${CHAT_PAGE_MAX_BYTES} serialized bytes`,
+  });
+
+export const ChatTranscriptSnapshotSchema = z
+  .strictObject({
+    session: ChatSessionSummarySchema,
+    messages: z.array(ChatMessageSchema).max(CHAT_TRANSCRIPT_PAGE_LIMIT_MAX),
+    hasOlder: z.boolean(),
+    truncated: z.boolean().optional(),
+  })
+  .refine(fitsJsonPageBudget, {
+    message: `chat transcript page exceeds ${CHAT_PAGE_MAX_BYTES} serialized bytes`,
+  });
+
+export const ChatSessionsEventSchema = z
+  .discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('upsert'), session: ChatSessionSummarySchema }),
+    z.strictObject({ kind: z.literal('remove'), sessionId: chatId() }),
+  ])
+  .refine(fitsJsonPageBudget, {
+    message: `chat sessions event exceeds ${CHAT_PAGE_MAX_BYTES} serialized bytes`,
+  });
+
+export const ChatTranscriptEventSchema = z
+  .discriminatedUnion('kind', [
+    z.strictObject({
+      kind: z.literal('append'),
+      session: ChatSessionSummarySchema,
+      messages: z.array(ChatMessageSchema).min(1).max(2),
+    }),
+    z.strictObject({ kind: z.literal('remove'), sessionId: chatId() }),
+  ])
+  .refine(fitsJsonPageBudget, {
+    message: `chat transcript event exceeds ${CHAT_PAGE_MAX_BYTES} serialized bytes`,
+  });
+
+export const ChatSessionsSyncArgsSchema = z.strictObject({});
+export const ChatTranscriptSyncArgsSchema = z.strictObject({ sessionId: chatId() });
+
+function chatPageRequestSchema(maxLimit: number): z.ZodType<SyncPageRequest> {
+  return z
+    .strictObject({
+      direction: z.enum(['tail', 'after', 'before']),
+      cursor: z.number().int().nonnegative().optional(),
+      limit: z.number().int().positive().max(maxLimit).optional(),
+    })
+    .refine((page) => page.direction !== 'before' || page.cursor !== undefined, {
+      message: 'before pages require a numeric cursor',
+    });
+}
+
+export const ChatSessionsPageRequestSchema = chatPageRequestSchema(CHAT_SESSIONS_PAGE_LIMIT_MAX);
+export const ChatTranscriptPageRequestSchema = chatPageRequestSchema(
+  CHAT_TRANSCRIPT_PAGE_LIMIT_MAX,
+);
+
+export const ChatSessionUpdateSchema = z.strictObject({
+  sessionId: chatId(),
+  modelId: chatModelId(),
+  reasoningLevel: label().refine(nonBlank).optional(),
+  goal: chatGoal().nullable().optional(),
+});
+
+export const ChatSessionForkSchema = z.strictObject({
+  sessionId: chatId(),
+  messageId: chatId(),
+});
+
+export const ChatSessionDeleteSchema = z.strictObject({ sessionId: chatId() });
+
+export const ChatSessionDeleteResultSchema = z.strictObject({ sessionId: chatId() });
 
 export const PermissionSourceSchema = z.enum(['builtin-web', 'core', 'plugin', 'mcp', 'harness']);
 
@@ -1049,6 +1437,24 @@ export const LlmTaskContentSchemas = defineSyncStreamSchemas({
   snapshot: TaskContentSnapshotSchema,
   delta: TaskContentDeltaSchema,
   live: TaskContentDeltaSchema,
+});
+
+export const LlmChatSessionsSchemas = defineSyncStreamSchemas({
+  resource: llmSyncResources.chatSessions,
+  args: ChatSessionsSyncArgsSchema,
+  snapshot: ChatSessionsSnapshotSchema,
+  delta: ChatSessionsEventSchema,
+  live: ChatSessionsEventSchema,
+  page: ChatSessionsPageRequestSchema,
+});
+
+export const LlmChatTranscriptSchemas = defineSyncStreamSchemas({
+  resource: llmSyncResources.chatTranscript,
+  args: ChatTranscriptSyncArgsSchema,
+  snapshot: ChatTranscriptSnapshotSchema,
+  delta: ChatTranscriptEventSchema,
+  live: ChatTranscriptEventSchema,
+  page: ChatTranscriptPageRequestSchema,
 });
 
 function collectionPayloadSchemas<TItem extends z.ZodType, TMeta extends z.ZodType>(

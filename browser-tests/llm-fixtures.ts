@@ -434,7 +434,7 @@ export class FakeProviderServer {
       sendDelta(delta);
     }
     if (ending === 'hold') {
-      await closed.promise;
+      await closed;
       return;
     }
     if (!(await waitForStep(script.chunks.length))) return;
@@ -799,7 +799,7 @@ export async function connectLlm(page: Page, endpoint: string, token: string): P
   await endpointField.fill(endpoint);
   await page.getByLabel('Access token', { exact: true }).fill(token);
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
 }
 
 export async function expectNoLeaks(
@@ -917,4 +917,16 @@ export async function routeLlmWire(page: Page): Promise<LlmWireRoute> {
     serverMessageCount: (type) => serverCounts.get(type) ?? 0,
     clientMessageCount: (type) => clientCounts.get(type) ?? 0,
   };
+}
+
+export async function expectNoExternalOrSecretLeaks(
+  page: Page,
+  observation: NetworkObservation,
+  daemon: DaemonHandle,
+  values: readonly string[] = [FAKE_PROVIDER_SECRET],
+): Promise<void> {
+  observation.expectNoExternal(['http://localhost:4189'], daemon.endpoint);
+  await observation.expectNoCredentialLeak(daemon.token);
+  await expectNoLeaks(page, observation, values);
+  await expectNoLeaksInDaemonLog(daemon.dataDir, [daemon.token, ...values]);
 }

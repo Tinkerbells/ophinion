@@ -1,5 +1,6 @@
 // New file (not derived from Paseo): app-local MobX view model for session reading preferences.
 
+import { defaultFonts, type FontPreferences } from '@ophinion/ui/tokens';
 import type { Appearance } from '@ophinion/ui/tokens';
 import { actionBound, computed, makeObservable, observableRef } from 'mobx';
 
@@ -30,10 +31,19 @@ function settingsDiffer(left: ReadingSettings, right: ReadingSettings): boolean 
 }
 
 /**
- * Applied and draft session reading preferences. Applied values change only through `apply()`,
- * which validates the draft as a whole; discarding leaves the applied snapshot untouched.
+ * Applied and draft session reading preferences. Appearance applies immediately outside the editor.
+ * Inside the editor, discarding leaves the applied snapshot untouched.
  */
 export class ReadingModel {
+  lightTheme: 'light' | 'paper' = 'light';
+  fonts: FontPreferences = defaultFonts;
+  setFonts(patch: Partial<FontPreferences>) {
+    this.fonts = { ...this.fonts, ...patch };
+  }
+  setAppearance(appearance: Appearance) {
+    if (appearance === 'light' || appearance === 'paper') this.lightTheme = appearance;
+    this.applied = { ...this.applied, appearance };
+  }
   applied: ReadingSettings = DEFAULT_SETTINGS;
   draft: ReadingSettings | null = null;
   error: string | null = null;
@@ -41,6 +51,10 @@ export class ReadingModel {
 
   constructor() {
     makeObservable(this, {
+      lightTheme: observableRef,
+      fonts: observableRef,
+      setFonts: actionBound,
+      setAppearance: actionBound,
       applied: observableRef,
       draft: observableRef,
       error: observableRef,
@@ -80,6 +94,8 @@ export class ReadingModel {
       return;
     }
     this.applied = this.draft;
+    if (this.draft.appearance === 'paper' || this.draft.appearance === 'light')
+      this.lightTheme = this.draft.appearance;
     this.draft = null;
     this.error = null;
     this.confirming = false;

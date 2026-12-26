@@ -1,14 +1,14 @@
 import { expect, test } from '@playwright/test';
 import { openWorkspaceStory } from './support';
 
-// Minimal Neutral light and dark tokens, plus built-in paper overrides.
+// Notion-inspired light and dark tokens, plus built-in paper overrides.
 const LIGHT_SURFACE = 'rgb(255, 255, 255)';
-const LIGHT_FOREGROUND = 'rgb(10, 10, 10)';
-const DARK_SURFACE = 'rgb(10, 10, 10)';
-const DARK_FOREGROUND = 'rgb(250, 250, 250)';
-const DARK_SELECTED = 'rgb(46, 46, 46)';
-const DARK_CARD = 'rgb(23, 23, 23)';
-const DARK_ON_ACCENT = 'rgb(23, 23, 23)';
+const LIGHT_FOREGROUND = 'rgb(28, 28, 28)';
+const DARK_SURFACE = 'rgb(25, 25, 25)';
+const DARK_FOREGROUND = 'rgb(240, 239, 237)';
+const DARK_SELECTED = 'rgb(54, 54, 53)';
+const DARK_CARD = 'rgb(37, 37, 37)';
+const DARK_ON_ACCENT = 'rgb(25, 25, 25)';
 const PAPER_SURFACE = 'rgb(244, 235, 217)';
 const PAPER_CARET = 'rgb(42, 35, 26)';
 const PAPER_MUTED = 'rgb(78, 68, 56)';
