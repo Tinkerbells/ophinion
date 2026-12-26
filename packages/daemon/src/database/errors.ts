@@ -1,5 +1,5 @@
 export type DatabaseErrorCode =
-  'open' | 'closed' | 'schema_too_new' | 'migration' | 'backup' | 'transaction';
+  'open' | 'close' | 'closed' | 'schema_too_new' | 'migration' | 'backup' | 'transaction';
 
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -24,6 +24,18 @@ export class DatabaseOpenError extends DatabaseError {
       cause,
     });
     this.name = 'DatabaseOpenError';
+    this.path = path;
+  }
+}
+
+export class DatabaseCloseError extends DatabaseError {
+  readonly path: string;
+
+  constructor(path: string, cause: unknown) {
+    super('close', `Cannot close the Ophinion database at ${path}: ${describeError(cause)}`, {
+      cause,
+    });
+    this.name = 'DatabaseCloseError';
     this.path = path;
   }
 }

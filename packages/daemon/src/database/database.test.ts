@@ -1,11 +1,13 @@
 import { copyFileSync, existsSync } from 'node:fs';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { setTimeout as delay } from 'node:timers/promises';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   DatabaseBackupError,
+  DatabaseCloseError,
   DatabaseClosedError,
   DatabaseMigrationError,
   DatabaseOpenError,
@@ -81,6 +83,32 @@ async function backupFiles(): Promise<string[]> {
   }
 }
 
+interface DatabaseInternals {
+  readonly cache: { readonly entries: Map<string, unknown> };
+  readonly checkpointer: {
+    readonly kind: string;
+    readonly worker?: { readonly worker: { terminate(): Promise<number> } };
+  };
+  connection: { close(): void };
+}
+
+function databaseInternals(database: DaemonDatabase): DatabaseInternals {
+  // Tests inspect private runtime state to prove cache and checkpointer behavior.
+  return database as unknown as DatabaseInternals;
+}
+
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 4000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await delay(50);
+  }
+  throw new Error('Condition was not met before timeout');
+}
+
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'ophinion-database-'));
   databasePath = join(directory, 'daemon.db');
@@ -115,6 +143,8 @@ describe('opening the daemon database', () => {
       busyTimeout: sql.get<{ timeout: number }>('PRAGMA busy_timeout')?.timeout,
       secureDelete: sql.get<{ secure_delete: number }>('PRAGMA secure_delete')?.secure_delete,
       autoVacuum: sql.get<{ auto_vacuum: number }>('PRAGMA auto_vacuum')?.auto_vacuum,
+      journalSizeLimit: sql.get<{ journal_size_limit: number }>('PRAGMA journal_size_limit')
+        ?.journal_size_limit,
       walAuto: sql.get<{ wal_autocheckpoint: number }>('PRAGMA wal_autocheckpoint')
         ?.wal_autocheckpoint,
     }));
@@ -127,7 +157,8 @@ describe('opening the daemon database', () => {
       busyTimeout: 5000,
       secureDelete: 1,
       autoVacuum: 2,
-      walAuto: 1000,
+      journalSizeLimit: 64 * 1024 * 1024,
+      walAuto: 10000,
     });
     expect(schemaVersions(database)).toEqual([
       { module: 'notes', version: 1, min_reader_version: 1 },
@@ -152,6 +183,9 @@ describe('opening the daemon database', () => {
         database.read((sql) => sql.get<{ value: number }>(`SELECT ${index} AS value`)),
       ).toEqual({ value: index });
     }
+    const entries = databaseInternals(database).cache.entries;
+    expect(entries.size).toBe(2);
+    expect([...entries.keys()]).toEqual(['SELECT 298 AS value', 'SELECT 299 AS value']);
     await expect(
       openDaemonDatabase({ path: ':memory:', modules: [notesV1], maxCachedStatements: -1 }),
     ).rejects.toBeInstanceOf(RangeError);
@@ -460,5 +494,354 @@ describe('recovery and checkpointing', () => {
     expect(reopened.read((sql) => sql.all('SELECT text FROM notes_items'))).toEqual([
       { text: 'closed' },
     ]);
+  });
+});
+
+describe('statement cache bounds', () => {
+  test('bypasses the cache for large string and buffer parameters', async () => {
+    const database = await open([notesV1]);
+    const entries = databaseInternals(database).cache.entries;
+    const textSql = 'SELECT length(?) AS len';
+    const multibyteSql = 'SELECT length(CAST(? AS BLOB)) AS bytes';
+    const blobSql = 'SELECT length(?) AS blob_len';
+    const largeText = 'a'.repeat(65_537);
+    const multibyteText = 'é'.repeat(40_000);
+    const largeBuffer = new Uint8Array(65_537);
+
+    const results = database.read((sql) => ({
+      small: sql.get<{ len: number }>(textSql, 'small')?.len,
+      large: sql.get<{ len: number }>(textSql, largeText)?.len,
+      largeAgain: sql.get<{ len: number }>(textSql, largeText)?.len,
+      multibyte: sql.get<{ bytes: number }>(multibyteSql, multibyteText)?.bytes,
+      blob: sql.get<{ blob_len: number }>(blobSql, largeBuffer)?.blob_len,
+      blobAgain: sql.get<{ blob_len: number }>(blobSql, largeBuffer)?.blob_len,
+    }));
+
+    expect(results).toEqual({
+      small: 5,
+      large: 65_537,
+      largeAgain: 65_537,
+      multibyte: 80_000,
+      blob: 65_537,
+      blobAgain: 65_537,
+    });
+    expect(entries.has(multibyteSql)).toBe(false);
+    expect(entries.has(blobSql)).toBe(false);
+  });
+
+  test('keeps cached statements separate from an open iteration with the same SQL', async () => {
+    const database = await open([notesV2]);
+    database.write((sql) => {
+      sql.run('INSERT INTO notes_items (text) VALUES (?)', 'one');
+      sql.run('INSERT INTO notes_items (text) VALUES (?)', 'two');
+    });
+    const sqlText = 'SELECT text FROM notes_items ORDER BY id';
+    database.write((sql) => {
+      expect(sql.all<{ text: string }>(sqlText)).toEqual([{ text: 'one' }, { text: 'two' }]);
+      const iterator = sql.iterate<{ text: string }>(sqlText);
+      expect(iterator.next()).toEqual({ done: false, value: { text: 'one' } });
+      expect(sql.get<{ text: string }>(sqlText)).toEqual({ text: 'one' });
+      expect(sql.all<{ text: string }>(sqlText)).toEqual([{ text: 'one' }, { text: 'two' }]);
+      expect(sql.run('INSERT INTO notes_tags (label) VALUES (?)', 'tag').changes).toBe(1);
+      const second = sql.iterate<{ text: string }>(sqlText);
+      expect(second.next()).toEqual({ done: false, value: { text: 'one' } });
+      expect(second.next()).toEqual({ done: false, value: { text: 'two' } });
+      expect(second.next()).toEqual({ done: true, value: undefined });
+      expect(iterator.next()).toEqual({ done: false, value: { text: 'two' } });
+      expect(iterator.next()).toEqual({ done: true, value: undefined });
+    });
+    expect(database.read((sql) => sql.all('SELECT label FROM notes_tags'))).toEqual([
+      { label: 'tag' },
+    ]);
+  });
+
+  test('evicts cached statements on execution errors for get, all, run and iterate', async () => {
+    const database = await open([notesV1]);
+    const entries = databaseInternals(database).cache.entries;
+    const selectSql = 'SELECT json(?) AS value';
+    database.read((sql) => {
+      expect(sql.get<{ value: string }>(selectSql, '{"ok":1}')?.value).toBe('{"ok":1}');
+      expect(entries.has(selectSql)).toBe(true);
+      expect(() => sql.get(selectSql, 'not-json')).toThrow();
+      expect(entries.has(selectSql)).toBe(false);
+      expect(sql.get<{ value: string }>(selectSql, '{"ok":2}')?.value).toBe('{"ok":2}');
+
+      expect(sql.all<{ value: string }>(selectSql, '{"ok":3}')).toEqual([{ value: '{"ok":3}' }]);
+      expect(entries.has(selectSql)).toBe(true);
+      expect(() => sql.all(selectSql, 'not-json')).toThrow();
+      expect(entries.has(selectSql)).toBe(false);
+      expect(sql.all<{ value: string }>(selectSql, '{"ok":4}')).toEqual([{ value: '{"ok":4}' }]);
+
+      expect(sql.get<{ value: string }>(selectSql, '{"ok":5}')?.value).toBe('{"ok":5}');
+      expect(entries.has(selectSql)).toBe(true);
+      const iterator = sql.iterate(selectSql, 'not-json');
+      expect(() => iterator.next()).toThrow();
+      expect(entries.has(selectSql)).toBe(false);
+      expect(sql.get<{ value: string }>(selectSql, '{"ok":6}')?.value).toBe('{"ok":6}');
+    });
+
+    const runSql = 'INSERT INTO notes_items (id, text) VALUES (?, json(?))';
+    database.write((sql) => {
+      expect(sql.run(runSql, 1, '{"ok":true}').changes).toBe(1);
+      expect(entries.has(runSql)).toBe(true);
+      expect(() => sql.run(runSql, 2, 'not-json')).toThrow();
+      expect(entries.has(runSql)).toBe(false);
+      expect(sql.run(runSql, 3, '{"ok":false}').changes).toBe(1);
+    });
+    expect(database.read((sql) => sql.all('SELECT id FROM notes_items ORDER BY id'))).toEqual([
+      { id: 1 },
+      { id: 3 },
+    ]);
+  });
+});
+
+describe('lazy runtime loading', () => {
+  test('imports without loading node:sqlite and reports a missing runtime as an open error', async () => {
+    vi.resetModules();
+    const sqliteFactory = vi.fn(() => {
+      throw new Error('node:sqlite unavailable in test');
+    });
+    vi.doMock('node:sqlite', sqliteFactory);
+    try {
+      const module = await import('./index.js');
+      expect(sqliteFactory).not.toHaveBeenCalled();
+      expect(typeof module.openDaemonDatabase).toBe('function');
+      const error: unknown = await module
+        .openDaemonDatabase({ path: ':memory:', modules: [] })
+        .catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(module.DatabaseOpenError);
+      expect((error as Error).message).toMatch(/Node\.js/);
+      expect((error as Error).message).toMatch(/node:sqlite/);
+      expect(sqliteFactory).toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('node:sqlite');
+      vi.resetModules();
+    }
+  });
+
+  test('rejects a node:sqlite runtime without transaction-state support', async () => {
+    vi.resetModules();
+    class IncompleteDatabase {
+      close(): void {}
+    }
+    const sqliteFactory = vi.fn(() => ({
+      DatabaseSync: IncompleteDatabase,
+      backup: vi.fn(),
+    }));
+    vi.doMock('node:sqlite', sqliteFactory);
+    try {
+      const module = await import('./index.js');
+      const error: unknown = await module
+        .openDaemonDatabase({ path: ':memory:', modules: [] })
+        .catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(module.DatabaseOpenError);
+      expect(error).toMatchObject({ code: 'open', name: 'DatabaseOpenError' });
+      expect((error as Error).message).toMatch(/Node\.js.*node:sqlite/s);
+    } finally {
+      vi.doUnmock('node:sqlite');
+      vi.resetModules();
+    }
+  });
+});
+
+describe('private file permissions and backups', () => {
+  test('creates new database files owner-only under a permissive umask', async () => {
+    // Intentionally permissive umask to prove private modes are set explicitly.
+    // eslint-disable-next-line sonarjs/file-permissions
+    const previousUmask = process.umask(0);
+    try {
+      const nestedDirectory = join(directory, 'private', 'state');
+      const nestedPath = join(nestedDirectory, 'daemon.db');
+      const database = await openDaemonDatabase({ path: nestedPath, modules: [notesV1] });
+      opened.push(database);
+      database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'private'));
+
+      expect((await stat(nestedDirectory)).mode & 0o777).toBe(0o700);
+      expect((await stat(nestedPath)).mode & 0o777).toBe(0o600);
+      for (const suffix of ['-wal', '-shm']) {
+        const sidecar = `${nestedPath}${suffix}`;
+        if (existsSync(sidecar)) expect((await stat(sidecar)).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      process.umask(previousUmask);
+    }
+  });
+
+  test('tightens existing database and sidecars before schema checks leave bytes unchanged', async () => {
+    const looseFileMode = 0o644;
+    const database = await open([notesBreakingV3]);
+    database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'v3'));
+    const sidecars = [`${databasePath}-wal`, `${databasePath}-shm`].filter((path) =>
+      existsSync(path),
+    );
+    expect(sidecars.length).toBeGreaterThan(0);
+    for (const path of [databasePath, ...sidecars]) await chmod(path, looseFileMode);
+    const before = await readFile(databasePath);
+
+    await expect(
+      openDaemonDatabase({ path: databasePath, modules: [notesV1] }),
+    ).rejects.toBeInstanceOf(DatabaseSchemaTooNewError);
+
+    expect(await readFile(databasePath)).toEqual(before);
+    expect((await stat(databasePath)).mode & 0o777).toBe(0o600);
+    for (const path of sidecars) {
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
+    }
+    database.close();
+  });
+
+  test('tightens the backup directory and creates backup files owner-only under a permissive umask', async () => {
+    let database = await open([notesV1]);
+    database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'before-backup'));
+    database.close();
+    const looseDirectoryMode = 0o755;
+    const backupDirectory = join(directory, 'pre-upgrade');
+    await mkdir(backupDirectory, { recursive: true, mode: looseDirectoryMode });
+    await chmod(backupDirectory, looseDirectoryMode);
+    // Intentionally permissive umask to prove private modes are set explicitly.
+    // eslint-disable-next-line sonarjs/file-permissions
+    const previousUmask = process.umask(0);
+    try {
+      database = await open([notesV2]);
+      expect((await stat(backupDirectory)).mode & 0o777).toBe(0o700);
+      const backups = await backupFiles();
+      expect(backups).toHaveLength(1);
+      const backupPath = join(backupDirectory, backups[0] ?? '');
+      expect((await stat(backupPath)).mode & 0o777).toBe(0o600);
+      await expect(verifyDatabaseIntegrity(backupPath)).resolves.toBeUndefined();
+      database.close();
+    } finally {
+      process.umask(previousUmask);
+    }
+  });
+});
+
+describe('close failure classification', () => {
+  test('reports connection close failures as close errors and keeps the handle closed', async () => {
+    const database = await open([notesV1]);
+    const internals = databaseInternals(database);
+    const originalClose = internals.connection.close.bind(internals.connection);
+    internals.connection.close = () => {
+      throw new Error('close exploded');
+    };
+
+    let failure: unknown;
+    try {
+      database.close();
+    } catch (error) {
+      failure = error;
+    }
+
+    expect(failure).toBeInstanceOf(DatabaseCloseError);
+    expect(failure).toMatchObject({ code: 'close', name: 'DatabaseCloseError' });
+    expect((failure as Error).message).not.toMatch(/Cannot open/);
+    expect(database.isClosed).toBe(true);
+    expect(() => database.read((sql) => sql.get('SELECT 1'))).toThrow(DatabaseClosedError);
+    expect(() => database.write((sql) => sql.run('DELETE FROM notes_items'))).toThrow(
+      DatabaseClosedError,
+    );
+    expect(() => database.close()).not.toThrow();
+    internals.connection.close = originalClose;
+    originalClose();
+  });
+});
+
+describe('background WAL checkpointing', () => {
+  test('starts a passive checkpoint worker after the first committed write and stops it on close', async () => {
+    const warnings: string[] = [];
+    const database = await open([notesV1], {
+      onWarning: (message) => warnings.push(message),
+    });
+    const internals = databaseInternals(database);
+    expect(internals.checkpointer.kind).toBe('pending');
+    database.read((sql) => sql.get('SELECT 1'));
+    expect(internals.checkpointer.kind).toBe('pending');
+
+    const before = (await stat(databasePath)).size;
+    database.write((sql) => {
+      const insert = 'INSERT INTO notes_items (text) VALUES (?)';
+      for (let index = 0; index < 80; index += 1) {
+        sql.run(insert, `row-${index}-${'x'.repeat(80)}`);
+      }
+    });
+    expect(internals.checkpointer.kind).toBe('worker');
+    // The worker checkpoints on the platform clock with a one-second interval.
+    await waitFor(async () => (await stat(databasePath)).size > before);
+    expect(warnings).toEqual([]);
+
+    const pragmas = database.read((sql) => ({
+      journalSizeLimit: sql.get<{ journal_size_limit: number }>('PRAGMA journal_size_limit')
+        ?.journal_size_limit,
+      walAuto: sql.get<{ wal_autocheckpoint: number }>('PRAGMA wal_autocheckpoint')
+        ?.wal_autocheckpoint,
+    }));
+    expect(pragmas).toEqual({
+      journalSizeLimit: 64 * 1024 * 1024,
+      walAuto: 10000,
+    });
+
+    const started = Date.now();
+    database.close();
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(internals.checkpointer.kind).toBe('none');
+    const walPath = `${databasePath}-wal`;
+    if (existsSync(walPath)) expect((await stat(walPath)).size).toBe(0);
+  });
+
+  test('falls back to on-thread autocheckpointing when the worker exits and swallows reporter failures', async () => {
+    const warnings: string[] = [];
+    const database = await open([notesV1], {
+      onWarning: (message) => {
+        warnings.push(message);
+        throw new Error('warning callback failed');
+      },
+    });
+    database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'fallback'));
+    const internals = databaseInternals(database);
+    expect(internals.checkpointer.kind).toBe('worker');
+    await internals.checkpointer.worker?.worker.terminate();
+    await waitFor(() => internals.checkpointer.kind === 'on_thread');
+    expect(warnings.some((message) => message.includes('checkpointer'))).toBe(true);
+    const walAuto = database.read(
+      (sql) =>
+        sql.get<{ wal_autocheckpoint: number }>('PRAGMA wal_autocheckpoint')?.wal_autocheckpoint,
+    );
+    expect(walAuto).toBe(1000);
+    expect(() =>
+      database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'after')),
+    ).not.toThrow();
+    expect(() => database.close()).not.toThrow();
+  });
+
+  test('falls back to on-thread autocheckpointing when the worker cannot start', async () => {
+    vi.resetModules();
+    vi.doMock('node:worker_threads', () => ({
+      Worker: class {
+        constructor() {
+          throw new Error('worker threads unavailable');
+        }
+      },
+    }));
+    try {
+      const module = await import('./index.js');
+      const warnings: string[] = [];
+      const database = await module.openDaemonDatabase({
+        path: databasePath,
+        modules: [notesV1],
+        onWarning: (message) => warnings.push(message),
+      });
+      opened.push(database);
+      database.write((sql) => sql.run('INSERT INTO notes_items (text) VALUES (?)', 'no-worker'));
+      const walAuto = database.read(
+        (sql) =>
+          sql.get<{ wal_autocheckpoint: number }>('PRAGMA wal_autocheckpoint')?.wal_autocheckpoint,
+      );
+      expect(walAuto).toBe(1000);
+      expect(warnings.some((message) => message.includes('checkpointer'))).toBe(true);
+      database.close();
+    } finally {
+      vi.doUnmock('node:worker_threads');
+      vi.resetModules();
+    }
   });
 });

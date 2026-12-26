@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
-import type { StatementSync } from 'node:sqlite';
+import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite';
 import {
   DatabaseBackupError,
+  DatabaseCloseError,
   DatabaseClosedError,
   DatabaseError,
   DatabaseMigrationError,
@@ -12,6 +12,7 @@ import {
   DatabaseSchemaTooNewError,
   DatabaseTransactionError,
 } from './errors.js';
+import { WalCheckpointer } from './wal-checkpointer.js';
 import type {
   DaemonDatabase,
   OpenDaemonDatabaseOptions,
@@ -27,7 +28,10 @@ export type * from './types.js';
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 const DEFAULT_WAL_AUTOCHECKPOINT_PAGES = 1000;
+const OFF_THREAD_WAL_AUTOCHECKPOINT_PAGES = 10_000;
+const JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_STATEMENT_CACHE_ENTRIES = 256;
+const STATEMENT_CACHE_MAX_PARAM_BYTES = 64 * 1024;
 const SCHEMA_VERSIONS_TABLE = 'schema_versions';
 const SCHEMA_MODULE_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 const SCHEMA_VERSION_COLUMNS =
@@ -43,6 +47,37 @@ function errorCodeOf(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
   const code: unknown = error.code;
   return typeof code === 'string' ? code : undefined;
+}
+
+interface SqliteRuntime {
+  readonly DatabaseSync: new (
+    path: string,
+    options?: { readonly readOnly?: boolean; readonly timeout?: number },
+  ) => DatabaseSync;
+  readonly backup: (source: DatabaseSync, path: string) => Promise<number>;
+}
+
+async function loadSqlite(): Promise<SqliteRuntime> {
+  try {
+    // Static imports load node:sqlite and emit its experimental warning on module import.
+    return await import('node:sqlite');
+  } catch (error) {
+    throw new Error(
+      `node:sqlite is unavailable in Node.js ${process.versions.node}; ` +
+        'Node.js 22.16 or newer with node:sqlite support is required',
+      { cause: error },
+    );
+  }
+}
+
+function assertSqliteCapabilities(connection: DatabaseSync): void {
+  const isTransaction: unknown = connection.isTransaction;
+  if (typeof isTransaction !== 'boolean') {
+    throw new Error(
+      `node:sqlite in Node.js ${process.versions.node} does not expose transaction state; ` +
+        'Node.js 22.16 or newer with node:sqlite support is required',
+    );
+  }
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -143,6 +178,16 @@ async function tightenDatabaseFiles(path: string): Promise<void> {
   }
 }
 
+async function tightenExistingDatabaseFile(path: string): Promise<void> {
+  try {
+    if (!(await stat(path)).isFile()) return;
+  } catch (error) {
+    if (errorCodeOf(error) === 'ENOENT') return;
+    throw error;
+  }
+  await tightenDatabaseFiles(path);
+}
+
 interface PragmaRow {
   readonly journal_mode?: unknown;
   readonly busy?: unknown;
@@ -220,7 +265,8 @@ function configureConnection(connection: DatabaseSync, path: string, isEmpty: bo
   if (journal?.journal_mode !== 'wal') {
     throw new Error('Unable to enable write-ahead logging');
   }
-  connection.exec(`PRAGMA wal_autocheckpoint = ${DEFAULT_WAL_AUTOCHECKPOINT_PAGES}`);
+  connection.exec(`PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES}`);
+  connection.exec(`PRAGMA wal_autocheckpoint = ${OFF_THREAD_WAL_AUTOCHECKPOINT_PAGES}`);
 }
 
 function hasPendingMigrations(
@@ -240,7 +286,11 @@ function backupFileName(now: Date): string {
 async function verifyBackupFile(path: string): Promise<void> {
   let connection: DatabaseSync | undefined;
   try {
-    connection = new DatabaseSync(path, { readOnly: true, timeout: DEFAULT_BUSY_TIMEOUT_MS });
+    const sqlite = await loadSqlite();
+    connection = new sqlite.DatabaseSync(path, {
+      readOnly: true,
+      timeout: DEFAULT_BUSY_TIMEOUT_MS,
+    });
     const rows = connection.prepare('PRAGMA integrity_check').all();
     const values = rows.map((row) => Object.values(row)[0]);
     if (values.length !== 1 || values[0] !== 'ok') {
@@ -274,9 +324,13 @@ async function createPreUpgradeBackup(
   const finalPath = join(backupDirectory, backupFileName(now()));
   const temporaryPath = `${finalPath}.tmp-${randomUUID()}`;
   try {
+    const sqlite = await loadSqlite();
     await mkdir(backupDirectory, { recursive: true, mode: 0o700 });
+    await chmod(backupDirectory, 0o700);
     connection.exec('PRAGMA wal_checkpoint(PASSIVE)');
-    await sqliteBackup(connection, temporaryPath);
+    const temporaryFile = await open(temporaryPath, 'wx', 0o600);
+    await temporaryFile.close();
+    await sqlite.backup(connection, temporaryPath);
     await chmod(temporaryPath, 0o600);
     await syncFile(temporaryPath);
     await verifyBackupFile(temporaryPath);
@@ -294,6 +348,23 @@ async function createPreUpgradeBackup(
       cause: error,
     });
   }
+}
+
+function exceedsStatementCacheBudget(params: readonly SqlValue[]): boolean {
+  for (const param of params) {
+    if (typeof param === 'string') {
+      if (param.length > STATEMENT_CACHE_MAX_PARAM_BYTES) return true;
+      if (
+        param.length > STATEMENT_CACHE_MAX_PARAM_BYTES / 3 &&
+        Buffer.byteLength(param, 'utf8') > STATEMENT_CACHE_MAX_PARAM_BYTES
+      ) {
+        return true;
+      }
+    } else if (ArrayBuffer.isView(param) && param.byteLength > STATEMENT_CACHE_MAX_PARAM_BYTES) {
+      return true;
+    }
+  }
+  return false;
 }
 
 class StatementCache {
@@ -322,8 +393,8 @@ class StatementCache {
     return prepared;
   }
 
-  evict(sql: string, statement: StatementSync): void {
-    if (this.entries.get(sql) === statement) this.entries.delete(sql);
+  delete(sql: string): void {
+    this.entries.delete(sql);
   }
 
   clear(): void {
@@ -341,28 +412,34 @@ class ScopedSql implements WriteSql {
   ) {}
 
   get<T = Record<string, unknown>>(sql: string, ...params: SqlValue[]): T | undefined {
-    const statement = this.statement(sql);
+    const statement = this.prepareStatement(sql, params);
     try {
       return statement.get(...params) as T | undefined;
     } catch (error) {
-      this.evictOnError(sql, statement);
+      this.cache.delete(sql);
       throw error;
     }
   }
 
   all<T = Record<string, unknown>>(sql: string, ...params: SqlValue[]): T[] {
-    const statement = this.statement(sql);
+    const statement = this.prepareStatement(sql, params);
     try {
       return statement.all(...params) as T[];
     } catch (error) {
-      this.evictOnError(sql, statement);
+      this.cache.delete(sql);
       throw error;
     }
   }
 
   iterate<T = Record<string, unknown>>(sql: string, ...params: SqlValue[]): IterableIterator<T> {
     this.assertValid();
-    const rows = this.connection.prepare(sql).iterate(...params);
+    let rows: NodeJS.Iterator<Record<string, SQLOutputValue>>;
+    try {
+      rows = this.connection.prepare(sql).iterate(...params);
+    } catch (error) {
+      this.cache.delete(sql);
+      throw error;
+    }
     let done = false;
     const close = (): void => {
       if (done) return;
@@ -377,14 +454,29 @@ class ScopedSql implements WriteSql {
       next: () => {
         this.assertValid();
         if (done) return { done: true, value: undefined };
-        const result = rows.next();
-        if (result.done) close();
-        return result.done
-          ? { done: true, value: undefined }
-          : { done: false, value: result.value as T };
+        try {
+          const result = rows.next();
+          if (result.done) close();
+          return result.done
+            ? { done: true, value: undefined }
+            : { done: false, value: result.value as T };
+        } catch (error) {
+          this.cache.delete(sql);
+          try {
+            close();
+          } catch {
+            // Preserve the iteration failure rather than a cleanup error.
+          }
+          throw error;
+        }
       },
       return: () => {
-        close();
+        try {
+          close();
+        } catch (error) {
+          this.cache.delete(sql);
+          throw error;
+        }
         return { done: true, value: undefined };
       },
     };
@@ -393,7 +485,7 @@ class ScopedSql implements WriteSql {
   }
 
   run(sql: string, ...params: SqlValue[]): SqlRunResult {
-    const statement = this.statement(sql);
+    const statement = this.prepareStatement(sql, params);
     try {
       const result = statement.run(...params);
       return {
@@ -401,7 +493,7 @@ class ScopedSql implements WriteSql {
         lastInsertRowid: result.lastInsertRowid,
       };
     } catch (error) {
-      this.evictOnError(sql, statement);
+      this.cache.delete(sql);
       throw error;
     }
   }
@@ -423,13 +515,10 @@ class ScopedSql implements WriteSql {
     this.iterators.clear();
   }
 
-  private statement(sql: string): StatementSync {
+  private prepareStatement(sql: string, params: readonly SqlValue[]): StatementSync {
     this.assertValid();
+    if (exceedsStatementCacheBudget(params)) return this.connection.prepare(sql);
     return this.cache.get(sql);
-  }
-
-  private evictOnError(sql: string, statement: StatementSync): void {
-    this.cache.evict(sql, statement);
   }
 
   private assertValid(): void {
@@ -526,17 +615,27 @@ function applyMigrations(
   }
 }
 
+type CheckpointerState =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'pending'; readonly path: string }
+  | { readonly kind: 'worker'; readonly worker: WalCheckpointer }
+  | { readonly kind: 'on_thread' };
+
 class SqliteDaemonDatabase implements DaemonDatabase {
   private state: 'none' | 'read' | 'write' = 'none';
   private savepointCounter = 0;
   private closed = false;
+  private checkpointer: CheckpointerState;
 
   constructor(
     readonly path: string,
     private readonly connection: DatabaseSync,
     private readonly cache: StatementCache,
     private readonly onCheckpointError?: (error: unknown) => void,
-  ) {}
+    private readonly onWarning?: (message: string, error?: unknown) => void,
+  ) {
+    this.checkpointer = path === ':memory:' ? { kind: 'none' } : { kind: 'pending', path };
+  }
 
   get isClosed(): boolean {
     return this.closed;
@@ -563,22 +662,82 @@ class SqliteDaemonDatabase implements DaemonDatabase {
       throw new DatabaseTransactionError('Cannot close the database inside a transaction');
     }
     this.closed = true;
+    this.stopCheckpointer();
     if (this.path !== ':memory:') {
       try {
         const checkpoint = this.connection.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as
           PragmaRow | undefined;
         if (checkpoint?.busy) {
-          this.onCheckpointError?.(new Error('Database WAL checkpoint was blocked'));
+          this.reportCheckpointError(new Error('Database WAL checkpoint was blocked'));
         }
       } catch (error) {
-        this.onCheckpointError?.(error);
+        this.reportCheckpointError(error);
       }
     }
     this.cache.clear();
     try {
       this.connection.close();
     } catch (error) {
-      throw new DatabaseOpenError(this.path, error);
+      throw new DatabaseCloseError(this.path, error);
+    }
+  }
+
+  private startPendingCheckpointer(): void {
+    if (this.closed || this.checkpointer.kind !== 'pending') return;
+    const { path } = this.checkpointer;
+    try {
+      const worker = new WalCheckpointer({
+        path,
+        busyTimeoutMs: DEFAULT_BUSY_TIMEOUT_MS,
+        onWarning: (message, error) => this.warn(message, error),
+        onExit: () => this.fallbackToOnThreadCheckpoint(),
+      });
+      this.checkpointer = { kind: 'worker', worker };
+    } catch (error) {
+      this.warn('Database WAL checkpointer could not start', error);
+      this.fallbackToOnThreadCheckpoint();
+    }
+  }
+
+  private fallbackToOnThreadCheckpoint(): void {
+    if (this.closed) return;
+    this.warn('Database WAL checkpointer exited; checkpointing on the daemon thread');
+    this.checkpointer = { kind: 'on_thread' };
+    try {
+      this.connection.exec(`PRAGMA wal_autocheckpoint = ${DEFAULT_WAL_AUTOCHECKPOINT_PAGES}`);
+    } catch (error) {
+      this.warn('Database could not resume on-thread WAL checkpointing', error);
+    }
+  }
+
+  private stopCheckpointer(): void {
+    const checkpointer = this.checkpointer;
+    this.checkpointer = { kind: 'none' };
+    if (checkpointer.kind !== 'worker') return;
+    try {
+      if (!checkpointer.worker.stop()) {
+        this.warn('Database WAL checkpointer did not stop within the timeout');
+      }
+    } catch (error) {
+      this.warn('Database WAL checkpointer failed to stop', error);
+    }
+  }
+
+  private reportCheckpointError(error: unknown): void {
+    if (this.onCheckpointError === undefined) return;
+    try {
+      this.onCheckpointError(error);
+    } catch {
+      // A checkpoint reporter must not replace the close result.
+    }
+  }
+
+  private warn(message: string, error?: unknown): void {
+    if (this.onWarning === undefined) return;
+    try {
+      this.onWarning(message, error);
+    } catch {
+      // A warning reporter must never crash the database runtime.
     }
   }
 
@@ -589,10 +748,10 @@ class SqliteDaemonDatabase implements DaemonDatabase {
   private runTransaction<T>(state: 'read' | 'write', begin: string, fn: (sql: WriteSql) => T): T {
     this.connection.exec(begin);
     this.state = state;
+    let result: T;
     try {
-      const result = scopeCallback(this.connection, this.cache, fn);
+      result = scopeCallback(this.connection, this.cache, fn);
       this.connection.exec('COMMIT');
-      return result;
     } catch (error) {
       try {
         this.connection.exec('ROLLBACK');
@@ -603,6 +762,8 @@ class SqliteDaemonDatabase implements DaemonDatabase {
     } finally {
       this.state = 'none';
     }
+    if (state === 'write') this.startPendingCheckpointer();
+    return result;
   }
 
   private savepoint<T>(fn: (sql: WriteSql) => T): T {
@@ -661,11 +822,14 @@ export async function openDaemonDatabase(
   const backupDirectory = options.backupDirectory ?? join(dirname(path), 'pre-upgrade');
   let connection: DatabaseSync | undefined;
   try {
+    const sqlite = await loadSqlite();
     if (!memory) {
       await prepareParent(path);
       await ensureFileExists(path);
+      await tightenExistingDatabaseFile(path);
     }
-    connection = new DatabaseSync(path, { timeout: DEFAULT_BUSY_TIMEOUT_MS });
+    connection = new sqlite.DatabaseSync(path, { timeout: DEFAULT_BUSY_TIMEOUT_MS });
+    assertSqliteCapabilities(connection);
     const cache = new StatementCache(connection, maxCachedStatements);
     connection.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
     const storedVersions = readSchemaVersions(connection);
@@ -684,7 +848,13 @@ export async function openDaemonDatabase(
       now,
       cache,
     });
-    return new SqliteDaemonDatabase(path, connection, cache, options.onCheckpointError);
+    return new SqliteDaemonDatabase(
+      path,
+      connection,
+      cache,
+      options.onCheckpointError,
+      options.onWarning,
+    );
   } catch (error) {
     try {
       connection?.close();

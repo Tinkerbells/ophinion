@@ -48,4 +48,6 @@ export interface OpenDaemonDatabaseOptions {
   readonly maxCachedStatements?: number;
   /** Reported when a best-effort close checkpoint fails; close still releases the handle. */
   readonly onCheckpointError?: (error: unknown) => void;
+  /** Reported for non-fatal runtime issues such as WAL checkpointer failures or fallback. */
+  readonly onWarning?: (message: string, error?: unknown) => void;
 }
