@@ -18,6 +18,7 @@ import {
   firstNumber,
   firstString,
   handleHarnessPermission,
+  harnessTaskSecrets,
   isRecord,
   mapHarnessErrorText,
   parseHarnessToolIdentity,
@@ -272,7 +273,7 @@ export function createCodexAdapter(config: CodexAdapterConfig = {}): HarnessAdap
           ...(deps.permissionHandler !== undefined ? { handler: deps.permissionHandler } : {}),
           collector,
           ...(deps.reporter !== undefined ? { reporter: deps.reporter } : {}),
-          secrets: task.mcpEndpoint ? [task.mcpEndpoint.token] : [],
+          secrets: harnessTaskSecrets(task),
           nextRequestId: nextPermissionId,
         },
       );
@@ -503,7 +504,7 @@ export function createCodexAdapter(config: CodexAdapterConfig = {}): HarnessAdap
       usage,
       explicitError,
       fallbackText: outputParts.join(''),
-      redactSecrets: task.mcpEndpoint ? [task.mcpEndpoint.token] : [],
+      redactSecrets: harnessTaskSecrets(task),
     });
   };
 

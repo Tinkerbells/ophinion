@@ -186,6 +186,8 @@ test('compact keyboard-only navigation searches and selects a session', async ({
   await newSessionRoute(page, first.url);
   await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
   await page.keyboard.press('Shift+Tab');
+  await expect(page.getByRole('button', { name: 'Connect to daemon' })).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
   await expect(page.getByRole('button', { name: 'Context', exact: true })).toBeFocused();
   await page.keyboard.press('Control+b');
   await expect(nav).toBeVisible();

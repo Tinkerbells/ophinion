@@ -89,6 +89,7 @@ export type ToolProgressReporter = (update: ToolProgressUpdate) => void;
 
 export interface ToolExecutionContext {
   taskId: string;
+  callId?: string;
   callerId: string;
   workspaceId: string | null;
   signal: AbortSignal;
@@ -179,6 +180,8 @@ export interface TaskToolkitOptions {
   toolPolicy?: ToolPolicy;
   taskRequirements?: TaskToolRequirements;
   providerCapabilities?: Pick<ProviderCapabilities, 'toolCategories'> & { webTools?: boolean };
+  /** Optional live authorization checked at discovery and every invocation. */
+  authorizationCheck?: () => boolean;
   maxTools?: number;
   resultCapBytes?: number;
   toolTimeoutMs?: number;
@@ -1171,6 +1174,7 @@ export class TaskToolkit {
   private readonly toolGroups: ToolGroupsSettings;
   private readonly providerToolPolicy: ProviderToolPolicy | undefined;
   private readonly disabledTools: ReadonlySet<string>;
+  private readonly authorizationCheck: (() => boolean) | undefined;
   private readonly policy: ToolPolicy | undefined;
   private readonly requirements: TaskToolRequirements | undefined;
   private readonly capabilities: TaskToolkitOptions['providerCapabilities'];
@@ -1195,6 +1199,7 @@ export class TaskToolkit {
     this.toolGroups = options.toolGroups;
     this.providerToolPolicy = options.providerToolPolicy;
     this.disabledTools = new Set(options.providerToolPolicy?.disabledTools ?? []);
+    this.authorizationCheck = options.authorizationCheck;
     this.policy = options.toolPolicy;
     this.requirements = options.taskRequirements;
     this.capabilities = options.providerCapabilities;
@@ -1246,6 +1251,7 @@ export class TaskToolkit {
 
   private isToolAuthorized(tool: RegisteredTool): boolean {
     if (this.cleared) return false;
+    if (this.authorizationCheck !== undefined && !this.authorizationCheck()) return false;
     if (this.toolGroups.enabled !== true) return false;
     if (this.toolGroups.groups[tool.group] !== true) return false;
     if (!callerHasToolsGrant(this.callerGrants, this.callerId)) return false;
@@ -1257,18 +1263,22 @@ export class TaskToolkit {
     return true;
   }
 
+  private authorizationActive(): boolean {
+    return !this.cleared && (this.authorizationCheck === undefined || this.authorizationCheck());
+  }
+
   entries(): TaskToolkitEntry[] {
-    if (this.cleared) return [];
+    if (!this.authorizationActive()) return [];
     return [...this.entriesInOrder];
   }
 
   definitions(): ToolDefinition[] {
-    if (this.cleared) return [];
+    if (!this.authorizationActive()) return [];
     return this.entriesInOrder.map((entry) => entry.definition);
   }
 
   entryFor(wireName: string): TaskToolkitEntry | null {
-    if (this.cleared) return null;
+    if (!this.authorizationActive()) return null;
     return this.entriesByWireName.get(wireName) ?? null;
   }
 
@@ -1385,9 +1395,10 @@ export class TaskToolkit {
     return false;
   }
 
-  private buildContext(signal: AbortSignal): ToolExecutionContext {
+  private buildContext(signal: AbortSignal, callId: string): ToolExecutionContext {
     return {
       taskId: this.taskId,
+      callId,
       callerId: this.callerId,
       workspaceId: this.workspaceId,
       signal,
@@ -1448,7 +1459,7 @@ export class TaskToolkit {
         return abortedToolResult(callId, executionSignal.timedOut());
       }
       const handlerPromise = Promise.resolve().then(() =>
-        tool.execute(call.arguments, this.buildContext(executionSignal.signal)),
+        tool.execute(call.arguments, this.buildContext(executionSignal.signal, callId)),
       );
       const outcome = await raceWithAbort(handlerPromise, executionSignal.signal, (error) => {
         this.reportFailure(tool.name, error, toToolErrorCode(error));

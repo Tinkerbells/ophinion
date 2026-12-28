@@ -20,6 +20,7 @@ import {
   firstNumber,
   firstString,
   handleHarnessPermission,
+  harnessTaskSecrets,
   isRecord,
   mapHarnessFailureText,
   parseHarnessToolIdentity,
@@ -220,7 +221,7 @@ export function createAcpAdapter(config: AcpAdapterConfig = {}): HarnessAdapter 
     const pendingRpc = new Map<number, PendingRpc>();
     const pendingPermissions: Promise<void>[] = [];
     const outputParts: string[] = [];
-    const secrets = task.mcpEndpoint ? [task.mcpEndpoint.token] : [];
+    const secrets = harnessTaskSecrets(task);
     const now = deps.now ?? Date.now;
     let harness: HarnessProcess | null = null;
     let sessionId: string | null = null;

@@ -14,7 +14,18 @@ import {
   ChatTranscriptEventSchema,
   ChatTranscriptSnapshotSchema,
   ChatTurnSchema,
+  ExerciseActionSchema,
+  ExerciseResultSchema,
+  GetActiveStudyStepArgsSchema,
+  GetTutorAccessArgsSchema,
+  SetTutorAccessArgsSchema,
+  StudyActionSchema,
+  StudyResultSchema,
+  StudyStepSchema,
   TaskSubmitRequestSchema,
+  TutorAccessSchema,
+  TutorProgramActionSchema,
+  TutorProgramReviewSchema,
   HARNESS_PERMISSION_TIERS,
   LLM_CALLER_ID_MAX_LENGTH,
   LLM_CATALOG_MAX_MODELS,
@@ -68,6 +79,10 @@ import {
   type ChatTranscriptSnapshot,
   type ChatTurn,
   type ChatSessionDeleteResult,
+  type ExerciseAction,
+  type ExerciseResult,
+  type GetActiveStudyStepArgs,
+  type GetTutorAccessArgs,
   type JsonObject,
   type JsonValue,
   type LlmErrorEnvelope,
@@ -89,7 +104,14 @@ import {
   type ProviderTypesResult,
   type RouteFallbackSnapshot,
   type RouteSnapshot,
+  type SetTutorAccessArgs,
+  type StudyAction,
+  type StudyResult,
+  type StudyStep,
   type TaskBudget,
+  type TutorAccess,
+  type TutorProgramAction,
+  type TutorProgramReview,
   type TaskCancelResponse,
   type TaskCapabilityRequirements,
   type TaskImage,
@@ -460,6 +482,7 @@ function parseCapabilities(value: unknown, label: string): ProviderCapabilities 
   }
   const streaming = requireBoolean(value.streaming, label, 'streaming');
   const reasoningStream = optionalBoolean(value.reasoningStream, label, 'reasoningStream');
+  const isolatedMcpTools = optionalBoolean(value.isolatedMcpTools, label, 'isolatedMcpTools');
   const webTools = optionalBoolean(value.webTools, label, 'webTools');
   return {
     structuredOutput: requireBoolean(value.structuredOutput, label, 'structuredOutput'),
@@ -469,6 +492,7 @@ function parseCapabilities(value: unknown, label: string): ProviderCapabilities 
     toolCalling: requireBoolean(value.toolCalling, label, 'toolCalling'),
     harnessTools: requireBoolean(value.harnessTools, label, 'harnessTools'),
     coreMcpTools: requireBoolean(value.coreMcpTools, label, 'coreMcpTools'),
+    ...(isolatedMcpTools !== undefined ? { isolatedMcpTools } : {}),
     ...(webTools !== undefined ? { webTools } : {}),
     toolCategories: toolCategories as ProviderCapabilities['toolCategories'],
     permissionTiers: permissionTiers as ProviderCapabilities['permissionTiers'],
@@ -888,6 +912,65 @@ export function parseChatSessionDeleteResult(
   return parseSharedSchema(ChatSessionDeleteResultSchema, value, label);
 }
 
+export function parseStudyStep(value: unknown, label = 'study step'): StudyStep {
+  return parseSharedSchema(StudyStepSchema, value, label);
+}
+
+export function parseStudyAction(value: unknown, label = 'study action'): StudyAction {
+  return parseSharedSchema(StudyActionSchema, value, label);
+}
+
+export function parseStudyResult(value: unknown, label = 'study result'): StudyResult {
+  return parseSharedSchema(StudyResultSchema, value, label);
+}
+
+export function parseExerciseAction(value: unknown, label = 'exercise action'): ExerciseAction {
+  return parseSharedSchema(ExerciseActionSchema, value, label);
+}
+
+export function parseExerciseResult(value: unknown, label = 'exercise result'): ExerciseResult {
+  return parseSharedSchema(ExerciseResultSchema, value, label);
+}
+
+export function parseGetActiveStudyStepArgs(
+  value: unknown,
+  label = 'active study step request',
+): GetActiveStudyStepArgs {
+  return parseSharedSchema(GetActiveStudyStepArgsSchema, value, label);
+}
+
+export function parseTutorProgramAction(
+  value: unknown,
+  label = 'tutor program action',
+): TutorProgramAction {
+  return parseSharedSchema(TutorProgramActionSchema, value, label);
+}
+
+export function parseTutorProgramReview(
+  value: unknown,
+  label = 'tutor program review',
+): TutorProgramReview {
+  return parseSharedSchema(TutorProgramReviewSchema, value, label);
+}
+
+export function parseTutorAccess(value: unknown, label = 'tutor access'): TutorAccess {
+  return parseSharedSchema(TutorAccessSchema, value, label);
+}
+
+export function parseGetTutorAccessArgs(
+  value: unknown,
+  label = 'tutor access request',
+): GetTutorAccessArgs {
+  return parseSharedSchema(GetTutorAccessArgsSchema, value, label);
+}
+
+export function parseSetTutorAccessArgs(
+  value: unknown,
+  label = 'tutor access update',
+): SetTutorAccessArgs {
+  return parseSharedSchema(SetTutorAccessArgsSchema, value, label);
+}
+
 function parseTaskRoute(value: unknown, label: string): TaskRoute {
   if (!isRecord(value)) invalid(label, 'route is malformed');
   return {
@@ -1248,6 +1331,12 @@ function parseTaskRequest(value: unknown, label: string): TaskRequest {
   const deadlineAt = optionalTaskTimestamp(value.deadlineAt, label, 'request deadlineAt');
   const route = parseOptionalField(value.route, parseTaskRoute, label);
   const chat = parseOptionalField(value.chat, parseChatTurn, label);
+  if (
+    chat !== undefined &&
+    (tools !== undefined || toolPolicy !== undefined || workspace !== undefined)
+  ) {
+    invalid(label, 'chat requests must not set tools, toolPolicy or workspace');
+  }
   return {
     ...(purpose !== undefined ? { purpose } : {}),
     messages,

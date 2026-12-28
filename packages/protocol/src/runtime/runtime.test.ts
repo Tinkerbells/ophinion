@@ -156,7 +156,7 @@ function collectSchemas(root: z.ZodType): Array<{ def: SchemaDefRecord; path: st
 
 describe('runtime descriptor contract', () => {
   test('publishes message types, bounds and version guard', () => {
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(2);
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(7);
     expect(RUNTIME_MESSAGE_TYPES).toEqual([
       'runtime.hello',
       'runtime.welcome',
@@ -193,10 +193,10 @@ describe('runtime descriptor contract', () => {
     }
 
     expect(isSupportedRuntimeProtocolVersion(RUNTIME_PROTOCOL_VERSION)).toBe(true);
-    for (const version of [0, 1, 3, -1, 1.5, '2', null, undefined]) {
+    for (const version of [0, 1, 2, 3, 4, 5, 6, -1, 1.5, '7', null, undefined]) {
       expect(isSupportedRuntimeProtocolVersion(version), String(version)).toBe(false);
     }
-    expectTypeOf<RuntimeProtocolVersion>().toEqualTypeOf<2>();
+    expectTypeOf<RuntimeProtocolVersion>().toEqualTypeOf<7>();
   });
 
   test('descriptor has no runtime imports or zod dependency', () => {
@@ -438,7 +438,7 @@ describe('runtime schemas reject malformed messages and bounds violations', () =
       }).success,
     ).toBe(false);
 
-    for (const protocolVersionValue of [0, 1, 3, -1, 1.5, '2', null]) {
+    for (const protocolVersionValue of [0, 1, 2, 3, 4, 5, 6, -1, 1.5, '7', null]) {
       expect(
         schemas.RuntimeHelloSchema.safeParse({ ...hello, protocolVersion: protocolVersionValue })
           .success,

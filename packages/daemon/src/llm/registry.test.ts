@@ -603,6 +603,18 @@ describe('Provider capability derivation', () => {
     ).not.toHaveProperty('reasoningStream');
   });
 
+  test('ordinary MCP capability does not imply isolated tools and provider denial masks a probe', () => {
+    expect(deriveProviderCapabilities(BASE_CAPABILITIES).isolatedMcpTools).toBeUndefined();
+    const verified = { ...BASE_CAPABILITIES, isolatedMcpTools: true };
+    expect(deriveProviderCapabilities(verified).isolatedMcpTools).toBe(true);
+    expect(
+      deriveProviderCapabilities(
+        verified,
+        makeConfig({ tools: { enabled: false, disabledTools: [] } }),
+      ).isolatedMcpTools,
+    ).toBeUndefined();
+  });
+
   test('registry capabilities use adapter output, cached catalog and config policy', async () => {
     const state = createState();
     const { registry } = setup(state);

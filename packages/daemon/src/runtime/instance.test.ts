@@ -233,7 +233,7 @@ describe('runtime instance lock and record', () => {
       pid: 42,
       startedAt: '2026-12-25T00:00:00.000Z',
       endpoint: { kind: 'unix', path: join(dataDir, 'daemon.sock') },
-      protocolVersion: 2,
+      protocolVersion: RUNTIME_PROTOCOL_VERSION,
       serverVersion: '0.0.0',
       desktopManaged: false,
     };

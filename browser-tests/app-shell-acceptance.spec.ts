@@ -43,7 +43,8 @@ test('production shell stays unavailable without fixture models and keeps deskto
   await expect(nav).toBeVisible();
   expect(await controlHeight(nav.getByRole('button', { name: 'New session' }))).toBe(28);
   expect(await controlHeight(nav.getByRole('button', { name: 'Search sessions' }))).toBe(28);
-  for (const label of ['Session workspace', 'Practice', 'Settings']) {
+  await expect(nav.getByRole('button', { name: /^(Practice|Placement)$/ })).toHaveCount(0);
+  for (const label of ['Session workspace', 'Graph', 'Settings']) {
     expect(await controlHeight(nav.getByRole('button', { name: label, exact: true }))).toBe(32);
   }
 

@@ -2,14 +2,19 @@
 // No external model/provider requests: the browser talks only to the exported app origin and the
 // isolated loopback daemon, while the daemon talks to this loopback fake provider.
 
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable } from 'node:stream';
+import { randomBytes } from 'node:crypto';
+import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import type { Socket } from 'node:net';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test as base, expect, type Page } from '@playwright/test';
 
 import {
+  RUNTIME_PROTOCOL_VERSION,
   parseFrame,
   readDaemonLog,
   startIsolatedDaemon,
@@ -29,18 +34,53 @@ export interface FakeProviderModel {
   readonly label?: string;
 }
 
+export interface FakeProviderToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments: Readonly<Record<string, unknown>> | string;
+}
+
+export interface FakeProviderToolDefinition {
+  readonly name: string;
+  readonly description?: string;
+  readonly parameters?: unknown;
+}
+
+export interface FakeProviderMessage {
+  readonly role: string;
+  readonly content: string;
+  readonly toolCalls?: readonly FakeProviderToolCall[];
+  readonly toolCallId?: string;
+}
+
 export interface FakeProviderChatRequest {
   readonly index: number;
   readonly model: string;
-  readonly messages: readonly { readonly role: string; readonly content: string }[];
+  readonly messages: readonly FakeProviderMessage[];
+  readonly tools: readonly FakeProviderToolDefinition[];
   readonly authorization: string | null;
   readonly stream: boolean;
   aborted: boolean;
 }
 
+export interface FakeProviderResponse {
+  readonly status?: number;
+  readonly body?: unknown;
+  readonly text?: string;
+  readonly toolCalls?: readonly FakeProviderToolCall[];
+}
+
+export type FakeResponsePlan = (request: FakeProviderChatRequest) => FakeProviderResponse | null;
+
 export interface FakeStreamChunk {
   readonly content?: string;
   readonly reasoning_content?: string;
+  readonly tool_calls?: readonly {
+    index: number;
+    id?: string;
+    type?: 'function';
+    function: { name?: string; arguments: string };
+  }[];
 }
 
 export interface FakeStreamScript {
@@ -77,6 +117,7 @@ interface ParsedChatBody {
   readonly model?: unknown;
   readonly messages?: unknown;
   readonly stream?: unknown;
+  readonly tools?: unknown;
 }
 
 function parseChatBody(raw: string): ParsedChatBody | null {
@@ -129,6 +170,7 @@ export class FakeProviderServer {
   holdModels = false;
   slowMs: number;
   streamPlan: FakeStreamPlan | null = null;
+  responsePlan: FakeResponsePlan | null = null;
   reply: (request: FakeProviderChatRequest) => string = (request) =>
     `Reply to: ${lastUserMessage(request.messages)}`;
   baseUrl = '';
@@ -201,6 +243,11 @@ export class FakeProviderServer {
 
   chatRequestsFor(text: string): readonly FakeProviderChatRequest[] {
     return this.chatRequests.filter((request) => lastUserMessage(request.messages) === text);
+  }
+
+  /** Requests belonging to guided attempts that called tools during a continuation. */
+  toolRequests(): readonly FakeProviderChatRequest[] {
+    return this.chatRequests.filter((request) => request.tools.length > 0);
   }
 
   async waitForChatRequests(count: number): Promise<void> {
@@ -295,15 +342,15 @@ export class FakeProviderServer {
       return;
     }
     const messages = Array.isArray(parsed.messages)
-      ? parsed.messages.filter(isWireMessage).map((entry) => ({
-          role: entry.role,
-          content: entry.content,
-        }))
+      ? parsed.messages
+          .map((entry) => parseWireMessage(entry))
+          .filter((entry): entry is FakeProviderMessage => entry !== null)
       : [];
     const record: FakeProviderChatRequest = {
       index: this.chatRequests.length + 1,
       model: typeof parsed.model === 'string' ? parsed.model : '',
       messages,
+      tools: parseToolDefinitions(parsed.tools),
       authorization: req.headers.authorization ?? null,
       stream: parsed.stream === true,
       aborted: false,
@@ -338,19 +385,17 @@ export class FakeProviderServer {
       });
       return;
     }
+    const planned = this.responsePlan?.(record) ?? null;
+    if (planned !== null) {
+      if (planned.status !== undefined && (planned.status < 200 || planned.status >= 300)) {
+        finish(planned.status, planned.body ?? { error: FAKE_PROVIDER_RAW_BODY });
+        return;
+      }
+      finish(200, completionResponse(record, planned));
+      return;
+    }
     const reply = this.reply(record);
-    finish(200, {
-      id: `fake-completion-${record.index}`,
-      model: record.model,
-      choices: [
-        {
-          index: 0,
-          message: { role: 'assistant', content: reply },
-          finish_reason: 'stop',
-        },
-      ],
-      usage: { prompt_tokens: 5, completion_tokens: 7, total_tokens: 12 },
-    });
+    finish(200, completionResponse(record, { text: reply }));
   }
 
   private async preflightChat(
@@ -399,7 +444,7 @@ export class FakeProviderServer {
       const data = typeof payload === 'string' ? payload : JSON.stringify(payload);
       res.write(`data: ${data}\n\n`);
     };
-    const sendDelta = (delta: Record<string, unknown>): void => {
+    const sendDelta = (delta: FakeStreamChunk): void => {
       sendData({
         id: `fake-completion-${record.index}`,
         object: 'chat.completion.chunk',
@@ -426,12 +471,7 @@ export class FakeProviderServer {
       if (index > 0 && !(await pause(intervalMs))) return;
       const chunk = script.chunks[index];
       if (chunk === undefined) continue;
-      const delta: Record<string, unknown> = {};
-      if (chunk.reasoning_content !== undefined) {
-        delta.reasoning_content = chunk.reasoning_content;
-      }
-      if (chunk.content !== undefined) delta.content = chunk.content;
-      sendDelta(delta);
+      sendDelta(chunk);
     }
     if (ending === 'hold') {
       await closed;
@@ -456,12 +496,110 @@ export class FakeProviderServer {
   }
 }
 
-function isWireMessage(
-  value: unknown,
-): value is { readonly role: string; readonly content: string } {
-  if (typeof value !== 'object' || value === null) return false;
-  if (!('role' in value) || !('content' in value)) return false;
-  return typeof value.role === 'string' && typeof value.content === 'string';
+function parseToolCall(value: unknown, index: number): FakeProviderToolCall | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const fn =
+    typeof record.function === 'object' && record.function !== null
+      ? (record.function as Record<string, unknown>)
+      : null;
+  if (fn === null || typeof fn.name !== 'string') return null;
+  const args = fn.arguments;
+  let parsedArgs: Readonly<Record<string, unknown>> | string = '{}';
+  if (typeof args === 'string') parsedArgs = args;
+  else if (typeof args === 'object' && args !== null && !Array.isArray(args)) {
+    parsedArgs = args as Readonly<Record<string, unknown>>;
+  }
+  return {
+    id: typeof record.id === 'string' && record.id.length > 0 ? record.id : `call_${index}`,
+    name: fn.name,
+    arguments: parsedArgs,
+  };
+}
+
+function parseWireMessage(value: unknown): FakeProviderMessage | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.role !== 'string') return null;
+  let content = '';
+  if (typeof record.content === 'string') content = record.content;
+  else if (Array.isArray(record.content)) {
+    content = record.content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (typeof part === 'object' && part !== null) {
+          const entry = part as Record<string, unknown>;
+          if (entry.type === 'text' && typeof entry.text === 'string') return entry.text;
+        }
+        return '';
+      })
+      .join('');
+  } else if (record.content !== null && record.content !== undefined) return null;
+  const toolCalls = Array.isArray(record.tool_calls)
+    ? record.tool_calls
+        .map((entry, index) => parseToolCall(entry, index))
+        .filter((entry): entry is FakeProviderToolCall => entry !== null)
+    : undefined;
+  const toolCallId = typeof record.tool_call_id === 'string' ? record.tool_call_id : undefined;
+  return {
+    role: record.role,
+    content,
+    ...(toolCalls !== undefined && toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(toolCallId !== undefined ? { toolCallId } : {}),
+  };
+}
+
+function parseToolDefinitions(value: unknown): FakeProviderToolDefinition[] {
+  if (!Array.isArray(value)) return [];
+  const tools: FakeProviderToolDefinition[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    const fn =
+      typeof record.function === 'object' && record.function !== null
+        ? (record.function as Record<string, unknown>)
+        : null;
+    if (fn === null || typeof fn.name !== 'string') continue;
+    tools.push({
+      name: fn.name,
+      ...(typeof fn.description === 'string' ? { description: fn.description } : {}),
+      ...(fn.parameters !== undefined ? { parameters: fn.parameters } : {}),
+    });
+  }
+  return tools;
+}
+
+function completionResponse(
+  record: FakeProviderChatRequest,
+  response: FakeProviderResponse,
+): Record<string, unknown> {
+  const toolCalls = (response.toolCalls ?? []).map((call) => ({
+    id: call.id,
+    type: 'function',
+    function: {
+      name: call.name,
+      arguments:
+        typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments),
+    },
+  }));
+  const text = response.text ?? '';
+  const content = toolCalls.length > 0 && text.length === 0 ? null : text;
+  return {
+    id: `fake-completion-${record.index}`,
+    model: record.model,
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: 'assistant',
+          content,
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        },
+        finish_reason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+      },
+    ],
+    usage: { prompt_tokens: 5, completion_tokens: 7, total_tokens: 12 },
+  };
 }
 
 export function lastUserMessage(
@@ -513,6 +651,10 @@ const args = process.argv.slice(2);
 const models = ${JSON.stringify(models)};
 if (args.includes('--version')) {
   process.stdout.write('omp/19.8.14\\n');
+  process.exit(0);
+}
+if (args.includes('--help')) {
+  process.stdout.write('Fake CLI: models, --no-tools\\n');
   process.exit(0);
 }
 if (args[0] === 'models') {
@@ -633,7 +775,7 @@ export async function openDaemonSettingsClient(
       requestId: 'llm-helper-hello',
       clientId: `llm-browser-helper-${++daemonHelperClientCounter}`,
       token: daemon.token,
-      protocolVersion: 2,
+      protocolVersion: RUNTIME_PROTOCOL_VERSION,
     }),
   );
   await welcome.promise;
@@ -673,6 +815,62 @@ export async function openDaemonSettingsClient(
   };
 }
 
+export interface DaemonClock {
+  readonly env: Readonly<Record<string, string>>;
+  setOffset(offsetMs: number): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+const CLOCK_PRELOAD = `const fs = require('node:fs');
+const clockFile = process.env.OPHINION_TEST_CLOCK_FILE;
+let lastOffset = 0;
+function offsetMs() {
+  if (!clockFile) return lastOffset;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(clockFile, 'utf8'));
+    const value = Number(parsed.offsetMs);
+    if (Number.isFinite(value)) lastOffset = value;
+  } catch {
+    // Keep the last complete offset while a test writes the clock file.
+  }
+  return lastOffset;
+}
+const RealDate = Date;
+class TestDate extends RealDate {
+  constructor(...args) {
+    if (args.length === 0) super(RealDate.now() + offsetMs());
+    else super(...args);
+  }
+  static now() {
+    return RealDate.now() + offsetMs();
+  }
+}
+globalThis.Date = TestDate;
+`;
+
+/** Creates a test-only daemon preload that advances the process clock from a file. */
+export async function createDaemonClock(): Promise<DaemonClock> {
+  const dir = await mkdtemp(join(tmpdir(), 'ophinion-tutor-clock-'));
+  const filePath = join(dir, 'clock.json');
+  const preloadPath = join(dir, 'clock-preload.cjs');
+  await writeFile(filePath, JSON.stringify({ offsetMs: 0 }), 'utf8');
+  await writeFile(preloadPath, CLOCK_PRELOAD, 'utf8');
+  return {
+    env: {
+      OPHINION_TEST_CLOCK_FILE: filePath,
+      NODE_OPTIONS: `--require ${preloadPath}`,
+    },
+    async setOffset(offsetMs) {
+      const temporary = `${filePath}.tmp`;
+      await writeFile(temporary, JSON.stringify({ offsetMs }), 'utf8');
+      await rename(temporary, filePath);
+    },
+    async dispose() {
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 export async function daemonSettingsRequest(
   daemon: DaemonHandle,
   action: string,
@@ -695,6 +893,7 @@ export interface HttpProviderSetup {
   readonly timeoutMs?: number;
   readonly enabled?: boolean;
   readonly refresh?: boolean;
+  readonly toolsEnabled?: boolean;
   readonly settings?: Readonly<Record<string, boolean | number | string>>;
 }
 
@@ -714,7 +913,7 @@ export async function configureHttpProvider(
       ...(setup.timeoutMs !== undefined ? { timeoutMs: setup.timeoutMs } : {}),
       ...(setup.settings ?? {}),
     },
-    tools: { enabled: false, disabledTools: [] },
+    tools: { enabled: setup.toolsEnabled ?? false, disabledTools: [] },
   };
   const saved = await daemonSettingsRequest(daemon, 'setProviderConfig', { config });
   if (saved.error !== null && saved.error !== undefined) {
@@ -750,6 +949,154 @@ export async function grantLocalChat(daemon: DaemonHandle): Promise<void> {
   if (granted.error !== null && granted.error !== undefined) {
     throw new Error(`setGrant failed: ${JSON.stringify(granted.error)}`);
   }
+}
+
+/** Explicit paid-review consent for one encoded model route; revoke with enabled: false. */
+export async function setTutorConsent(
+  daemon: DaemonHandle,
+  modelId: string,
+  enabled: boolean,
+): Promise<void> {
+  const result = await daemonSettingsRequest(daemon, 'setTutorAccess', { modelId, enabled });
+  if (result.error !== null && result.error !== undefined) {
+    throw new Error(`setTutorAccess failed: ${JSON.stringify(result.error)}`);
+  }
+}
+
+const PLUGIN_FREE_RUNNER = (mainUrl: string): string =>
+  `import { startDaemon } from ${JSON.stringify(mainUrl)};
+const started = await startDaemon(process.env);
+for (const plugin of started.runtime.pluginHost.getSnapshot().plugins) {
+  await started.runtime.pluginHost.disable(plugin.id);
+}
+console.log('[ophinion/test-daemon] ' + started.address.url);
+const shutdown = async () => {
+  try { await started.stop(); } finally { process.exit(0); }
+};
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
+await started.runtime.whenStopped();
+`;
+
+type DaemonChild = ChildProcessByStdio<null, Readable, Readable>;
+
+async function spawnDaemonProcess(
+  scriptPath: string,
+  dataDir: string,
+  token: string,
+  port: number,
+  extraEnv: Readonly<Record<string, string>>,
+): Promise<{ child: DaemonChild; port: number }> {
+  const {
+    promise,
+    resolve: resolveStart,
+    reject: rejectStart,
+  } = Promise.withResolvers<{
+    child: DaemonChild;
+    port: number;
+  }>();
+  const child = spawn(process.execPath, [scriptPath], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      ...extraEnv,
+      OPHINION_DATA_DIR: dataDir,
+      OPHINION_DAEMON_TOKEN: token,
+      OPHINION_DAEMON_HOST: '127.0.0.1',
+      OPHINION_DAEMON_PORT: String(port),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  let settled = false;
+  const finish = (error?: Error, bound?: number) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (error !== undefined || bound === undefined) {
+      child.kill('SIGKILL');
+      rejectStart(error ?? new Error(`plugin-free daemon did not report a port: ${output}`));
+      return;
+    }
+    resolveStart({ child, port: bound });
+  };
+  const timer = setTimeout(
+    () => finish(new Error(`plugin-free daemon did not start in time: ${output}`)),
+    15_000,
+  );
+  const read = (chunk: Buffer) => {
+    output += chunk.toString();
+    const match = /\[ophinion\/test-daemon\] ws:\/\/127\.0\.0\.1:(\d+)/.exec(output);
+    if (match !== null) finish(undefined, Number(match[1]));
+  };
+  child.stdout.on('data', read);
+  child.stderr.on('data', read);
+  child.once('error', (error) => finish(error));
+  child.once('exit', (code) => {
+    finish(new Error(`plugin-free daemon exited with ${code}: ${output}`));
+  });
+  return promise;
+}
+
+async function stopDaemonProcess(child: DaemonChild): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const { promise: exited, resolve: resolveExit } = Promise.withResolvers<void>();
+  child.once('exit', () => resolveExit());
+  child.kill('SIGTERM');
+  const { promise: timedOut, resolve: resolveTimeout } = Promise.withResolvers<'timeout'>();
+  setTimeout(() => resolveTimeout('timeout'), 5_000);
+  if ((await Promise.race([exited, timedOut])) === 'timeout') {
+    child.kill('SIGKILL');
+    await exited;
+  }
+}
+
+/**
+ * Real daemon process with every registered plugin disabled after startup, including the bundled
+ * tutor plugin. Used to verify provider-free and plugin-free manual learning through the browser.
+ */
+export async function startPluginFreeDaemon(
+  options: { readonly env?: Readonly<Record<string, string>> } = {},
+): Promise<DaemonHandle> {
+  const dataDir = await mkdtemp(join(tmpdir(), 'ophinion-plugin-free-'));
+  const runnerDir = await mkdtemp(join(tmpdir(), 'ophinion-plugin-runner-'));
+  const token = randomBytes(24).toString('base64url');
+  const scriptPath = join(runnerDir, 'runner.mjs');
+  const mainUrl = pathToFileURL(
+    resolve(process.cwd(), 'packages/daemon/dist/runtime/main.js'),
+  ).href;
+  const extraEnv = options.env ?? {};
+  await writeFile(scriptPath, PLUGIN_FREE_RUNNER(mainUrl), 'utf8');
+  let running: { child: DaemonChild; port: number };
+  try {
+    running = await spawnDaemonProcess(scriptPath, dataDir, token, 0, extraEnv);
+  } catch (error) {
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(runnerDir, { recursive: true, force: true });
+    throw error;
+  }
+  const stop = () => stopDaemonProcess(running.child);
+  const restart = async () => {
+    await stop();
+    running = await spawnDaemonProcess(scriptPath, dataDir, token, running.port, extraEnv);
+  };
+  return {
+    get endpoint() {
+      return `ws://127.0.0.1:${running.port}`;
+    },
+    get port() {
+      return running.port;
+    },
+    token,
+    dataDir,
+    stop,
+    restart,
+    dispose: async () => {
+      await stop();
+      await rm(dataDir, { recursive: true, force: true });
+      await rm(runnerDir, { recursive: true, force: true });
+    },
+  };
 }
 
 export interface ProvidersSyncRoute {

@@ -46,6 +46,7 @@ const CAPABILITY_KEYS: Record<string, true> = {
   toolCalling: true,
   harnessTools: true,
   coreMcpTools: true,
+  isolatedMcpTools: true,
   webTools: true,
   toolCategories: true,
   permissionTiers: true,
@@ -192,6 +193,9 @@ function parseCapabilities(raw: unknown): ProviderCapabilities | undefined {
   if (raw.reasoningStream !== undefined && typeof raw.reasoningStream !== 'boolean') {
     return undefined;
   }
+  if (raw.isolatedMcpTools !== undefined && typeof raw.isolatedMcpTools !== 'boolean') {
+    return undefined;
+  }
   const toolCategories = normalizeEnumList<ToolCategory>(raw.toolCategories, TOOL_CATEGORIES);
   const permissionTiers = normalizeEnumList<HarnessPermissionTier>(
     raw.permissionTiers,
@@ -206,6 +210,9 @@ function parseCapabilities(raw: unknown): ProviderCapabilities | undefined {
     toolCalling: raw.toolCalling as boolean,
     harnessTools: raw.harnessTools as boolean,
     coreMcpTools: raw.coreMcpTools as boolean,
+    ...(raw.isolatedMcpTools !== undefined
+      ? { isolatedMcpTools: raw.isolatedMcpTools as boolean }
+      : {}),
     ...(raw.webTools !== undefined ? { webTools: raw.webTools } : {}),
     toolCategories,
     permissionTiers,

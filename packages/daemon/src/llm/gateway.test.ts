@@ -1,7 +1,12 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { PROGRAM_AUTHORING_SKILL } from '@ophinion/program';
+import { TaskMcpEndpoint } from './mcp-server.js';
+import { registerProgramAuthoringTools } from './program-tools.js';
+import { TaskMcpTokenRegistry } from './token-registry.js';
+import { TASK_MCP_TOKEN_ENV, TASK_MCP_URL_ENV } from './program-workspace.js';
 import { openDaemonDatabase } from '../database/index.js';
 import { ChatSessionCoordinator } from './chat-coordinator.js';
 import { ChatSessionStore, chatSessionsModule, ChatStoreError } from './chat-store.js';
@@ -849,6 +854,44 @@ describe('persisted chat lifecycle', () => {
       });
     } finally {
       gate.resolve(response('late'));
+      await env.cleanup();
+    }
+  });
+
+  test('an upgrade restores a committed legacy reply but never dispatches a retired tutor command', async () => {
+    const provider = makeClient(async () => response('Existing lesson'));
+    const env = await chatEnvironment(provider);
+    try {
+      const { taskId } = await env.gateway.submitTask('caller', chatRequest(1));
+      await waitFor(() => env.taskStore.get(taskId)?.status === 'succeeded');
+      const previous = env.taskStore.get(taskId)!;
+      for (const [index, id] of [taskId, 'uncommitted'].entries()) {
+        const chat = { ...chatRequest(index + 1).chat, tutor: { intent: 'teach' } };
+        await env.taskStore.save({
+          ...previous,
+          id,
+          idempotencyKey: `legacy-${id}`,
+          status: 'queued',
+          result: null,
+          finishedAt: null,
+          request: {
+            ...previous.request,
+            chat: chat as unknown as NonNullable<TaskRecord['request']['chat']>,
+          },
+        });
+      }
+      await env.gateway.recover();
+      expect(env.taskStore.get(taskId)).toMatchObject({
+        status: 'succeeded',
+        result: { text: 'Existing lesson' },
+      });
+      expect(env.taskStore.get('uncommitted')).toMatchObject({
+        status: 'failed',
+        error: { code: 'llm_interrupted', retryable: false },
+      });
+      expect(env.chat.transcript('lesson').messages).toHaveLength(2);
+      expect(provider.requests).toHaveLength(1);
+    } finally {
       await env.cleanup();
     }
   });
@@ -5435,6 +5478,375 @@ describe('LlmGateway per-dispatch admission and durable usage', () => {
       expect(provider.requests).toHaveLength(1);
       expect(env.taskStore.usageLedger.period(env.clock.now).knownSpendUsd).toBeCloseTo(0.003, 9);
       expect(env.gateway.getRecoveryStatus().state).toBe('ready');
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+async function listWorkspaceFiles(root: string): Promise<string[]> {
+  const files: string[] = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const directory = stack.pop();
+    if (!directory) continue;
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) stack.push(path);
+      else files.push(path);
+    }
+  }
+  return files;
+}
+
+describe('LlmGateway program authoring workspace provisioning', () => {
+  test('provisions a granted task workspace with shim, skill and task-only env without owner secrets', async () => {
+    const port = new FakePort();
+    let child: FakeChild | null = null;
+    port.onSpawn = (record) => {
+      child = record.child;
+    };
+    const tokens = new TaskMcpTokenRegistry();
+    const endpoint = new TaskMcpEndpoint({ tokenRegistry: tokens });
+    const ownerToken = 'owner-runtime-token-sentinel';
+    const cliEntry = '/opt/ophinion/cli/main.js';
+    const env = await setupHarnessEnvironment(port, {
+      extraGateway: {
+        tokenRegistry: tokens,
+        mcpEndpoint: endpoint,
+        getMcpEndpointUrl: () => 'http://127.0.0.1:4567/internal/mcp',
+        cliEntry,
+        redactionSecrets: [ownerToken],
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      const spawned = port.spawns[0];
+      const spawnedChild = child as FakeChild | null;
+      const workspace = spawned?.options.cwd;
+      if (!spawned || !spawnedChild || !workspace) throw new Error('harness child did not spawn');
+      const spawnedEnv = spawned.options.env ?? {};
+      const taskToken = spawnedEnv[TASK_MCP_TOKEN_ENV];
+      expect(taskToken).toMatch(/^[A-Za-z0-9_-]+$/);
+      expect(taskToken).not.toBe(ownerToken);
+      expect(spawnedEnv[TASK_MCP_URL_ENV]).toBe('http://127.0.0.1:4567/internal/mcp');
+      expect(spawnedEnv.PATH?.startsWith(`${join(workspace, '.ophinion/bin')}:`)).toBe(true);
+      expect(spawned.args.join(' ')).not.toContain(taskToken ?? '');
+      expect(spawned.args.join(' ')).not.toContain(ownerToken);
+
+      const skillPath = join(workspace, '.ophinion/skills/program-authoring/SKILL.md');
+      const shimPath = join(workspace, '.ophinion/bin/ophinion');
+      expect(await readFile(skillPath, 'utf8')).toBe(PROGRAM_AUTHORING_SKILL);
+      const shim = await readFile(shimPath, 'utf8');
+      expect(shim).toContain(cliEntry);
+      expect(shim).not.toContain(taskToken ?? '');
+      expect(shim).not.toContain(ownerToken);
+      expect((await stat(shimPath)).mode & 0o111).not.toBe(0);
+      for (const file of await listWorkspaceFiles(workspace)) {
+        const content = await readFile(file, 'utf8');
+        expect(content).not.toContain(ownerToken);
+        if (file.includes('.ophinion/skills') || file.includes('.ophinion/bin')) {
+          expect(content).not.toContain(taskToken ?? '');
+        }
+      }
+      expect(JSON.stringify(spawnedEnv)).not.toContain(ownerToken);
+      expect(spawnedEnv.OPHINION_OWNER_TOKEN).toBeUndefined();
+
+      emitLine(spawnedChild, { type: 'result', result: 'done' });
+      spawnedChild.exit(0, null);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      await waitFor(() => env.workspaces.listHandles().length === 0);
+      expect(port.spawns).toHaveLength(1);
+
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(JSON.stringify(record)).not.toContain(taskToken ?? '');
+      expect(JSON.stringify(record)).not.toContain(ownerToken);
+      expect(JSON.stringify(env.logs)).not.toContain(taskToken ?? '');
+      expect(JSON.stringify(env.logs)).not.toContain(ownerToken);
+
+      const afterEnd = await endpoint.handleRequest({
+        authorization: `Bearer ${taskToken}`,
+        body: { jsonrpc: '2.0', id: '1', method: 'tools/list' },
+      });
+      expect(afterEnd.status).toBe(401);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('does not provision CLI files or env when the task has no program authoring grant', async () => {
+    const port = new FakePort();
+    let child: FakeChild | null = null;
+    port.onSpawn = (record) => {
+      child = record.child;
+    };
+    const tokens = new TaskMcpTokenRegistry();
+    const endpoint = new TaskMcpEndpoint({ tokenRegistry: tokens });
+    const ownerToken = 'owner-runtime-token-sentinel';
+    const env = await setupHarnessEnvironment(port, {
+      capabilities: { ...HARNESS_CAPS, coreMcpTools: false },
+      toolPolicy: toolPolicy({
+        harnessTier: 'workspace',
+        coreTools: false,
+        unmatched: 'deny',
+      }),
+      grants: (grants) => grants.setRouteGrants('default', { harnessTier: 'workspace' }),
+      extraGateway: {
+        tokenRegistry: tokens,
+        mcpEndpoint: endpoint,
+        mcpEndpointUrl: 'http://127.0.0.1:4567/internal/mcp',
+        redactionSecrets: [ownerToken],
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      const spawned = port.spawns[0];
+      const spawnedChild = child as FakeChild | null;
+      const workspace = spawned?.options.cwd;
+      if (!spawned || !spawnedChild || !workspace) throw new Error('harness child did not spawn');
+      const spawnedEnv = spawned.options.env ?? {};
+      expect(spawnedEnv[TASK_MCP_TOKEN_ENV]).toBeUndefined();
+      expect(spawnedEnv[TASK_MCP_URL_ENV]).toBeUndefined();
+      expect(spawnedEnv.PATH).not.toContain(join(workspace, '.ophinion/bin'));
+      await expect(stat(join(workspace, '.ophinion'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(JSON.stringify(spawnedEnv)).not.toContain(ownerToken);
+      expect(tokens.activeCount).toBe(0);
+
+      emitLine(spawnedChild, { type: 'result', result: 'done' });
+      spawnedChild.exit(0, null);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('shared workspaces retain provisioned files after release while task tokens are revoked on cancel', async () => {
+    const port = new FakePort();
+    let child: FakeChild | null = null;
+    port.onSpawn = (record) => {
+      child = record.child;
+    };
+    const tokens = new TaskMcpTokenRegistry();
+    const endpoint = new TaskMcpEndpoint({ tokenRegistry: tokens });
+    const env = await setupHarnessEnvironment(port, {
+      extraGateway: {
+        tokenRegistry: tokens,
+        mcpEndpoint: endpoint,
+        mcpEndpointUrl: 'http://127.0.0.1:4567/internal/mcp',
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask(
+        'caller',
+        submitRequest({ workspace: { kind: 'shared', id: 'shared-program' } }),
+      );
+      await waitFor(() => port.spawns.length > 0);
+      const spawned = port.spawns[0];
+      const workspace = spawned?.options.cwd;
+      if (!child || !spawned || !workspace) throw new Error('harness child did not spawn');
+      const taskToken = (spawned.options.env ?? {})[TASK_MCP_TOKEN_ENV];
+      expect(taskToken).toBeDefined();
+      const skillPath = join(workspace, '.ophinion/skills/program-authoring/SKILL.md');
+      const shimPath = join(workspace, '.ophinion/bin/ophinion');
+      await stat(skillPath);
+      await stat(shimPath);
+
+      const cancelled = await env.gateway.cancelTask('caller', submitted.taskId);
+      expect(cancelled).toMatchObject({ status: 'cancelled', cancelled: true });
+      await waitFor(() => env.workspaces.listHandles().length === 0);
+      await expect(stat(skillPath)).resolves.toBeDefined();
+      await expect(stat(shimPath)).resolves.toBeDefined();
+      const afterCancel = await endpoint.handleRequest({
+        authorization: `Bearer ${taskToken}`,
+        body: { jsonrpc: '2.0', id: '1', method: 'tools/list' },
+      });
+      expect(afterCancel.status).toBe(401);
+      expect(await readFile(skillPath, 'utf8')).not.toContain(taskToken ?? '');
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('executes a preapproved program apply through core tools and records audit entries', async () => {
+    const programDocument = {
+      schemaVersion: 1,
+      program: 'frontend-interview',
+      concepts: [
+        {
+          id: 'javascript-scope',
+          title: 'Lexical scope',
+          topic: 'javascript',
+          prerequisites: [],
+        },
+      ],
+    };
+    const commit = vi.fn(async () => ({ status: 'accepted' as const, syncId: 41 }));
+    const tools = new ToolRegistry();
+    registerProgramAuthoringTools(tools, {
+      learning: { conceptViews: () => [], commitProgramIntent: commit },
+    });
+    const learningIds: number[] = [];
+    const provider = makeClient(async (request) => {
+      if (request.messages.some((message) => message.role === 'tool')) {
+        learningIds.push(1);
+        return response('program-applied');
+      }
+      return response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'program-call-1',
+            name: 'core_program_apply',
+            arguments: { document: programDocument },
+          },
+        ],
+      });
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      tools: tools.list(),
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({
+            coreTools: true,
+            preapproved: [{ kind: 'tool', name: 'program.apply' }],
+            unmatched: 'deny',
+          }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      expect(commit).toHaveBeenCalledTimes(1);
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.result?.text).toBe('program-applied');
+      expect(learningIds).toHaveLength(1);
+      expect(record.toolCalls.events).toEqual([
+        expect.objectContaining({
+          callId: 'program-call-1',
+          name: 'core_program_apply',
+          source: { kind: 'core' },
+          category: 'other',
+          status: 'succeeded',
+        }),
+      ]);
+      expect(env.logs.some((entry) => entry.event === 'llm.tool.call')).toBe(true);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('asks permission for an unmatched program apply and denies without mutating graph', async () => {
+    const programDocument = {
+      schemaVersion: 1,
+      program: 'frontend-interview',
+      concepts: [
+        {
+          id: 'javascript-scope',
+          title: 'Lexical scope',
+          topic: 'javascript',
+          prerequisites: [],
+        },
+      ],
+    };
+    const commit = vi.fn(async () => ({ status: 'accepted' as const, syncId: 42 }));
+    const tools = new ToolRegistry();
+    registerProgramAuthoringTools(tools, {
+      learning: { conceptViews: () => [], commitProgramIntent: commit },
+    });
+    const provider = makeClient(async (request) => {
+      if (request.messages.some((message) => message.role === 'tool')) {
+        return response('permission-denied-done');
+      }
+      return response('', {
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'program-call-2',
+            name: 'core_program_apply',
+            arguments: { document: programDocument },
+          },
+        ],
+      });
+    });
+    const env = await setupEnvironment({
+      client: provider.client,
+      tools: tools.list(),
+      routing: {
+        defaultRoute: {
+          configId: 'p1',
+          model: 'model-a',
+          toolPolicy: toolPolicy({ coreTools: true, unmatched: 'ask', preapproved: [] }),
+        },
+        purposes: {},
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'awaiting_permission');
+      const pending = env.permissions.listPending()[0];
+      if (!pending) throw new Error('missing permission request');
+      await env.gateway.respondToPermission('caller', {
+        requestId: pending.id,
+        decision: 'deny',
+      });
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'succeeded');
+      expect(commit).not.toHaveBeenCalled();
+      const record = await env.gateway.getTask('caller', submitted.taskId);
+      expect(record.toolCalls.events).toEqual([
+        expect.objectContaining({
+          callId: 'program-call-2',
+          name: 'core_program_apply',
+          status: 'denied',
+        }),
+      ]);
+      expect(provider.requests.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('revokes task credentials and removes ephemeral workspace files when the harness fails', async () => {
+    const port = new FakePort();
+    let child: FakeChild | null = null;
+    port.onSpawn = (record) => {
+      child = record.child;
+    };
+    const tokens = new TaskMcpTokenRegistry();
+    const endpoint = new TaskMcpEndpoint({ tokenRegistry: tokens });
+    const env = await setupHarnessEnvironment(port, {
+      extraGateway: {
+        tokenRegistry: tokens,
+        mcpEndpoint: endpoint,
+        getMcpEndpointUrl: () => 'http://127.0.0.1:4567/internal/mcp',
+      },
+    });
+    try {
+      const submitted = await env.gateway.submitTask('caller', submitRequest());
+      await waitFor(() => port.spawns.length > 0);
+      const spawned = port.spawns[0];
+      const spawnedChild = child as FakeChild | null;
+      const workspace = spawned?.options.cwd;
+      if (!spawned || !spawnedChild || !workspace) throw new Error('harness child did not spawn');
+      const taskToken = (spawned.options.env ?? {})[TASK_MCP_TOKEN_ENV];
+      expect(taskToken).toBeDefined();
+      emitLine(spawnedChild, { type: 'result', is_error: true, result: 'authentication failed' });
+      spawnedChild.exit(1, null);
+      await waitFor(() => env.taskStore.get(submitted.taskId)?.status === 'failed');
+      await waitFor(() => env.workspaces.listHandles().length === 0);
+      await expect(stat(workspace)).rejects.toMatchObject({ code: 'ENOENT' });
+      const afterFailure = await endpoint.handleRequest({
+        authorization: `Bearer ${taskToken}`,
+        body: { jsonrpc: '2.0', id: '1', method: 'tools/list' },
+      });
+      expect(afterFailure.status).toBe(401);
+      expect(JSON.stringify(env.logs)).not.toContain(taskToken ?? '');
     } finally {
       await env.cleanup();
     }

@@ -5,7 +5,10 @@
 // clearSecret, testProvider, refreshCatalog, setMcpServer, testMcpServer, refreshMcpCatalog,
 // setToolsEnabled, setToolGroup, setRouting, setGrant, setConsent, setWebConfig,
 // respondToPermission, submitTask, getTask, cancelTask, updateChatSession, forkChatSession,
-// deleteChatSession.
+// deleteChatSession, studyAction, exerciseAction, getActiveStudyStep, getTutorAccess,
+// setTutorAccess, tutorProgramAction, submitProgramGeneration,
+// getProgramGeneration, listProgramGenerations, cancelProgramGeneration,
+// applyProgramGeneration, rejectProgramGeneration.
 // Secrets are write-only; results, errors, logs and sync projections carry presence booleans only.
 
 import {
@@ -13,6 +16,17 @@ import {
   ChatSessionDeleteSchema,
   ChatSessionForkSchema,
   ChatSessionUpdateSchema,
+  ChatTurnTutorSchema,
+  ExerciseActionSchema,
+  ExerciseResultSchema,
+  GetTutorAccessArgsSchema,
+  SetTutorAccessArgsSchema,
+  TutorProgramActionSchema,
+  type GetTutorAccessArgs,
+  type SetTutorAccessArgs,
+  type TutorAccess,
+  type TutorProgramAction,
+  type TutorProgramReview,
   HARNESS_PERMISSION_TIERS,
   LLM_CALLER_ID_MAX_LENGTH,
   LLM_ERROR_MESSAGE_MAX_LENGTH,
@@ -33,6 +47,9 @@ import {
   type ChatSessionFork,
   type ChatSessionSummary,
   type ChatSessionUpdate,
+  type ExerciseAction,
+  type ExerciseResult,
+  type GetActiveStudyStepArgs,
   type JsonSchema,
   type LlmErrorCode,
   type LlmErrorEnvelope,
@@ -57,15 +74,32 @@ import {
   type ToolGrants,
   type ToolGroup,
   type ToolGroupsSettings,
+  type StudyAction,
+  type StudyResult,
   type ToolSourceSnapshot,
   type WebConfigSnapshot,
   type WebConfigUpdate,
 } from '@ophinion/protocol/llm';
+import {
+  ProgramGenerationIdArgsSchema,
+  ProgramGenerationListArgsSchema,
+  ProgramGenerationRequestSchema,
+  type ProgramGenerationListResult,
+  type ProgramGenerationRecord,
+  type ProgramGenerationRequest,
+} from '@ophinion/protocol/program';
 import type { ChatSessionCoordinator } from './chat-coordinator.js';
 import { ChatStoreError } from './chat-store.js';
 import { ConfigStore, ConfigStoreError, validateMcpServerConfig } from './config.js';
 import { GatewayError, boundedDiagnostic, type SafeLogger } from './errors.js';
-import { GrantStore, GrantStoreError, type ConsentName, type ConsentSettings } from './grants.js';
+import {
+  EXERCISE_GENERATION_CALLER_ID,
+  EXERCISE_GENERATION_PURPOSE,
+  GrantStore,
+  GrantStoreError,
+  type ConsentName,
+  type ConsentSettings,
+} from './grants.js';
 import { McpOperationError, type McpServerEntry } from './mcp.js';
 import { PermissionEngine } from './permissions.js';
 import {
@@ -73,6 +107,7 @@ import {
   ProviderRegistry,
   ProviderRegistryError,
   parseProviderConfigValue,
+  providerConfigFingerprint,
 } from './registry.js';
 import { validateRoutingConfig, type RoutingEnvironment } from './routing.js';
 import { SecretStore, SecretStoreError, mcpSecretKey, providerSecretKey } from './secrets.js';
@@ -110,6 +145,18 @@ export const LLM_SETTINGS_ACTIONS = [
   'updateChatSession',
   'forkChatSession',
   'deleteChatSession',
+  'studyAction',
+  'exerciseAction',
+  'getActiveStudyStep',
+  'getTutorAccess',
+  'setTutorAccess',
+  'tutorProgramAction',
+  'submitProgramGeneration',
+  'getProgramGeneration',
+  'listProgramGenerations',
+  'cancelProgramGeneration',
+  'applyProgramGeneration',
+  'rejectProgramGeneration',
 ] as const;
 export type LlmSettingsAction = (typeof LLM_SETTINGS_ACTIONS)[number];
 
@@ -138,6 +185,18 @@ const ADMIN_ONLY_SETTINGS_ACTIONS: Readonly<Record<LlmSettingsAction, boolean>> 
   updateChatSession: true,
   forkChatSession: true,
   deleteChatSession: true,
+  studyAction: true,
+  exerciseAction: true,
+  getActiveStudyStep: true,
+  getTutorAccess: true,
+  setTutorAccess: true,
+  tutorProgramAction: true,
+  submitProgramGeneration: true,
+  getProgramGeneration: true,
+  listProgramGenerations: true,
+  cancelProgramGeneration: true,
+  applyProgramGeneration: true,
+  rejectProgramGeneration: true,
 };
 
 export type LlmSettingsSecretTarget = 'provider' | 'mcp';
@@ -183,7 +242,19 @@ export type LlmSettingsRequest =
   | LlmSettingsRequestBase<'cancelTask', TaskCancelRequest>
   | LlmSettingsRequestBase<'updateChatSession', ChatSessionUpdate>
   | LlmSettingsRequestBase<'forkChatSession', ChatSessionFork>
-  | LlmSettingsRequestBase<'deleteChatSession', ChatSessionDelete>;
+  | LlmSettingsRequestBase<'deleteChatSession', ChatSessionDelete>
+  | LlmSettingsRequestBase<'studyAction', StudyAction>
+  | LlmSettingsRequestBase<'exerciseAction', ExerciseAction>
+  | LlmSettingsRequestBase<'getActiveStudyStep', GetActiveStudyStepArgs>
+  | LlmSettingsRequestBase<'getTutorAccess', GetTutorAccessArgs>
+  | LlmSettingsRequestBase<'setTutorAccess', SetTutorAccessArgs>
+  | LlmSettingsRequestBase<'tutorProgramAction', TutorProgramAction>
+  | LlmSettingsRequestBase<'submitProgramGeneration', ProgramGenerationRequest>
+  | LlmSettingsRequestBase<'getProgramGeneration', { generationId: string }>
+  | LlmSettingsRequestBase<'listProgramGenerations', { limit?: number }>
+  | LlmSettingsRequestBase<'cancelProgramGeneration', { generationId: string }>
+  | LlmSettingsRequestBase<'applyProgramGeneration', { generationId: string }>
+  | LlmSettingsRequestBase<'rejectProgramGeneration', { generationId: string }>;
 
 export interface LlmSettingsResults {
   setProviderConfig: { snapshot: ProviderConfigSnapshot };
@@ -225,6 +296,18 @@ export interface LlmSettingsResults {
   updateChatSession: ChatSessionSummary;
   forkChatSession: ChatSessionSummary;
   deleteChatSession: ChatSessionDeleteResult;
+  studyAction: StudyResult;
+  exerciseAction: ExerciseResult;
+  getActiveStudyStep: StudyResult;
+  getTutorAccess: TutorAccess;
+  setTutorAccess: TutorAccess;
+  tutorProgramAction: TutorProgramReview;
+  submitProgramGeneration: ProgramGenerationRecord;
+  getProgramGeneration: ProgramGenerationRecord;
+  listProgramGenerations: ProgramGenerationListResult;
+  cancelProgramGeneration: ProgramGenerationRecord;
+  applyProgramGeneration: ProgramGenerationRecord;
+  rejectProgramGeneration: ProgramGenerationRecord;
 }
 
 export interface LlmSettingsResponse {
@@ -254,6 +337,24 @@ export interface LlmSettingsTaskPort {
   resolvePermission?(resolution: PermissionResolution): void | Promise<void>;
 }
 
+export interface LlmSettingsStudyPort {
+  studyAction(action: unknown): Promise<StudyResult>;
+  getActiveStudyStep(args: unknown): Promise<StudyResult>;
+}
+
+export interface LlmSettingsExercisePort {
+  exerciseAction(args: ExerciseAction): Promise<ExerciseResult>;
+}
+
+export interface LlmSettingsProgramGenerationPort {
+  submit(callerId: string, request: ProgramGenerationRequest): Promise<ProgramGenerationRecord>;
+  get(callerId: string, generationId: string): Promise<ProgramGenerationRecord>;
+  list(callerId: string, limit?: number): Promise<ProgramGenerationListResult>;
+  cancel(callerId: string, generationId: string): Promise<ProgramGenerationRecord>;
+  apply(callerId: string, generationId: string): Promise<ProgramGenerationRecord>;
+  reject(callerId: string, generationId: string): Promise<ProgramGenerationRecord>;
+}
+
 export interface LlmSettingsDeps {
   configStore: ConfigStore;
   secrets: SecretStore;
@@ -263,6 +364,14 @@ export interface LlmSettingsDeps {
   mcp: LlmSettingsMcpPort;
   projections: LlmSyncProjections;
   chat?: Pick<ChatSessionCoordinator, 'update' | 'fork' | 'delete' | 'stop'>;
+  study?: LlmSettingsStudyPort;
+  exercise?: LlmSettingsExercisePort;
+  tutor?: {
+    get(modelId: string): TutorAccess;
+    set(modelId: string, enabled: boolean, discoverWidgets?: boolean): Promise<TutorAccess>;
+    removeProvider(configId: string): Promise<void>;
+    action(callerId: string, args: TutorProgramAction): Promise<TutorProgramReview>;
+  };
   tasks?: LlmSettingsTaskPort;
   taskQueue?: Pick<TaskQueue, 'getTask' | 'cancel' | 'resolvePermission'>;
   taskStore?: Pick<TaskStore, 'get' | 'resolvePermission'>;
@@ -271,6 +380,7 @@ export interface LlmSettingsDeps {
     callerId: string,
     request: TaskSubmitRequest,
   ) => Promise<TaskSubmitResponse> | TaskSubmitResponse;
+  programGeneration?: LlmSettingsProgramGenerationPort;
   onPermissionResolved?: (resolution: PermissionResolution) => void | Promise<void>;
   listToolDefinitions?: () => readonly ToolDefinition[] | Promise<readonly ToolDefinition[]>;
   webTools?: {
@@ -582,7 +692,7 @@ function validateToolGrantsShape(value: unknown, label: string): ToolGrants {
       });
     }
   }
-  if (value.coreTools !== undefined && value.coreTools !== true) {
+  if (value.coreTools !== undefined && typeof value.coreTools !== 'boolean') {
     if (
       !Array.isArray(value.coreTools) ||
       value.coreTools.length > LLM_TOOL_LIST_MAX_COUNT ||
@@ -1080,6 +1190,63 @@ async function cancelTaskRecord(deps: LlmSettingsDeps, taskId: string): Promise<
   });
 }
 
+function requireStudy(deps: LlmSettingsDeps): LlmSettingsStudyPort {
+  if (!deps.study) {
+    throw new GatewayError({ code: 'unsupported', message: 'Study steps are unavailable' });
+  }
+  return deps.study;
+}
+
+function requireExercise(deps: LlmSettingsDeps): LlmSettingsExercisePort {
+  if (!deps.exercise) {
+    throw new GatewayError({ code: 'unsupported', message: 'Exercise actions are unavailable' });
+  }
+  return deps.exercise;
+}
+
+function parseExerciseActionArgs(args: unknown): ExerciseAction {
+  const parsed = ExerciseActionSchema.safeParse(args);
+  if (!parsed.success) {
+    // Never echo the draft or key: validation detail can include private exercise content.
+    throw new GatewayError({ code: 'invalid_request', message: 'Invalid exercise action' });
+  }
+  return parsed.data;
+}
+
+function parseExerciseActionResult(result: unknown): ExerciseResult {
+  const parsed = ExerciseResultSchema.safeParse(result);
+  if (!parsed.success) {
+    throw new GatewayError({
+      code: 'internal',
+      message: 'Exercise action returned an invalid result',
+    });
+  }
+  return parsed.data;
+}
+
+function requireProgramGeneration(deps: LlmSettingsDeps): LlmSettingsProgramGenerationPort {
+  if (!deps.programGeneration) {
+    throw new GatewayError({
+      code: 'unsupported',
+      message: 'Program generation is not available on this daemon',
+    });
+  }
+  return deps.programGeneration;
+}
+
+function settingsCallerId(context: LlmSettingsContext): string {
+  return typeof context.callerId === 'string' && context.callerId.length > 0
+    ? context.callerId
+    : LOCAL_RUNTIME_CALLER_ID;
+}
+
+function invalidProgramGenerationArgs(): never {
+  throw new GatewayError({
+    code: 'invalid_request',
+    message: 'Invalid program generation request',
+  });
+}
+
 function requireChat(deps: LlmSettingsDeps) {
   if (!deps.chat) {
     throw new GatewayError({ code: 'unsupported', message: 'Chat sessions are unavailable' });
@@ -1096,12 +1263,20 @@ function chatArgs<T>(result: { success: true; data: T } | { success: false }): T
 
 function projectTask(task: TaskRecord): TaskRecord {
   const { request } = task;
-  if (!request.chat || request.messages.length <= 1) return task;
-  // The provider sees expanded history; the caller submitted only the final learner message.
-  return { ...task, request: { ...request, messages: request.messages.slice(-1) } };
+  if (!request.chat) return task;
+  // Retained pre-upgrade tasks can be inspected but cannot supply a new tutor command.
+  const legacy = request.chat.tutor && !ChatTurnTutorSchema.safeParse(request.chat.tutor).success;
+  if (!legacy && request.messages.length <= 1) return task;
+  const chat = { ...request.chat };
+  if (legacy) delete chat.tutor;
+  return { ...task, request: { ...request, chat, messages: request.messages.slice(-1) } };
 }
 
 function assertTaskOwner(record: TaskRecord, context: LlmSettingsContext): void {
+  // Internal exercise-generation tasks stay invisible and immutable through public task commands.
+  if (record.callerId === EXERCISE_GENERATION_CALLER_ID) {
+    throw new GatewayError({ code: 'not_found', message: `Task ${record.id} was not found` });
+  }
   if (context.admin === true) return;
   if (context.callerId !== record.callerId) {
     throw new GatewayError({ code: 'not_found', message: `Task ${record.id} was not found` });
@@ -1139,6 +1314,14 @@ async function validateAndSaveProvider(
       first?.message ?? 'Provider configuration is invalid',
       { issues: validation.issues },
     );
+  }
+  if (
+    previous &&
+    (!parsed.enabled ||
+      !parsed.tools.enabled ||
+      providerConfigFingerprint(previous) !== providerConfigFingerprint(parsed))
+  ) {
+    await deps.tutor?.removeProvider(parsed.id);
   }
   const saved = await deps.configStore.upsertProvider(parsed);
   try {
@@ -1860,7 +2043,19 @@ export class LlmSettingsRouter {
         action === 'cancelTask' ||
         action === 'updateChatSession' ||
         action === 'forkChatSession' ||
-        action === 'deleteChatSession'
+        action === 'deleteChatSession' ||
+        action === 'studyAction' ||
+        action === 'exerciseAction' ||
+        action === 'getActiveStudyStep' ||
+        action === 'getTutorAccess' ||
+        action === 'setTutorAccess' ||
+        action === 'tutorProgramAction' ||
+        action === 'submitProgramGeneration' ||
+        action === 'getProgramGeneration' ||
+        action === 'listProgramGenerations' ||
+        action === 'cancelProgramGeneration' ||
+        action === 'applyProgramGeneration' ||
+        action === 'rejectProgramGeneration'
       ) {
         await this.initializeLocal();
       } else {
@@ -1886,6 +2081,7 @@ export class LlmSettingsRouter {
     args: Record<string, unknown>,
     context: LlmSettingsContext,
   ): Promise<unknown> {
+    // eslint-disable-next-line sonarjs/max-switch-cases
     switch (action) {
       case 'updateChatSession':
         return requireChat(this.deps).update(chatArgs(ChatSessionUpdateSchema.safeParse(args)));
@@ -1895,6 +2091,41 @@ export class LlmSettingsRouter {
         return requireChat(this.deps).delete(
           chatArgs(ChatSessionDeleteSchema.safeParse(args)).sessionId,
         );
+      case 'studyAction':
+        return (await requireStudy(this.deps).studyAction(args)) satisfies StudyResult;
+      case 'exerciseAction': {
+        if (settingsCallerId(context) !== LOCAL_RUNTIME_CALLER_ID) {
+          throw new GatewayError({
+            code: 'unauthorized',
+            message: 'Local exercise access required',
+          });
+        }
+        const exercise = requireExercise(this.deps);
+        const action = parseExerciseActionArgs(args);
+        return parseExerciseActionResult(await exercise.exerciseAction(action));
+      }
+      case 'getActiveStudyStep':
+        return (await requireStudy(this.deps).getActiveStudyStep(args)) satisfies StudyResult;
+      case 'getTutorAccess':
+      case 'setTutorAccess':
+      case 'tutorProgramAction': {
+        const callerId = settingsCallerId(context);
+        if (callerId !== LOCAL_RUNTIME_CALLER_ID) {
+          throw new GatewayError({ code: 'unauthorized', message: 'Local tutor access required' });
+        }
+        const tutor = this.deps.tutor;
+        if (!tutor) throw new GatewayError({ code: 'unsupported', message: 'Tutor unavailable' });
+        if (action === 'getTutorAccess') {
+          return tutor.get(chatArgs(GetTutorAccessArgsSchema.safeParse(args)).modelId);
+        }
+        if (action === 'setTutorAccess') {
+          const { modelId, enabled, discoverWidgets } = chatArgs(
+            SetTutorAccessArgsSchema.safeParse(args),
+          );
+          return await tutor.set(modelId, enabled, discoverWidgets);
+        }
+        return await tutor.action(callerId, chatArgs(TutorProgramActionSchema.safeParse(args)));
+      }
       case 'setProviderConfig': {
         rejectUnknownKeys(args, ['config'], 'args');
         const snapshot = await validateAndSaveProvider(this.deps, args.config);
@@ -1955,6 +2186,7 @@ export class LlmSettingsRouter {
           });
         }
         const fields = providerSecretFields(this.deps, config);
+        await this.deps.tutor?.removeProvider(configId);
         await this.deps.configStore.removeProvider(configId);
         try {
           this.deps.registry.removeConfig(configId);
@@ -2154,6 +2386,15 @@ export class LlmSettingsRouter {
           typeof context.callerId === 'string' && context.callerId.length > 0
             ? context.callerId
             : LOCAL_RUNTIME_CALLER_ID;
+        if (
+          callerId === EXERCISE_GENERATION_CALLER_ID ||
+          request.purpose === EXERCISE_GENERATION_PURPOSE
+        ) {
+          throw new GatewayError({
+            code: 'unauthorized',
+            message: 'Exercise generation tasks are not available through this command',
+          });
+        }
         return (await this.deps.submitTask(callerId, request)) satisfies TaskSubmitResponse;
       }
       case 'getTask': {
@@ -2199,6 +2440,60 @@ export class LlmSettingsRouter {
           status,
           cancelled: cancelled || status === 'cancelled',
         } satisfies LlmSettingsResults['cancelTask'];
+      }
+      case 'submitProgramGeneration': {
+        const service = requireProgramGeneration(this.deps);
+        const parsed = ProgramGenerationRequestSchema.safeParse(args);
+        if (!parsed.success) invalidProgramGenerationArgs();
+        return (await service.submit(
+          settingsCallerId(context),
+          parsed.data,
+        )) satisfies LlmSettingsResults['submitProgramGeneration'];
+      }
+      case 'getProgramGeneration': {
+        const service = requireProgramGeneration(this.deps);
+        const parsed = ProgramGenerationIdArgsSchema.safeParse(args);
+        if (!parsed.success) invalidProgramGenerationArgs();
+        return (await service.get(
+          settingsCallerId(context),
+          parsed.data.generationId,
+        )) satisfies LlmSettingsResults['getProgramGeneration'];
+      }
+      case 'listProgramGenerations': {
+        const service = requireProgramGeneration(this.deps);
+        const parsed = ProgramGenerationListArgsSchema.safeParse(args);
+        if (!parsed.success) invalidProgramGenerationArgs();
+        return (await service.list(
+          settingsCallerId(context),
+          parsed.data.limit,
+        )) satisfies LlmSettingsResults['listProgramGenerations'];
+      }
+      case 'cancelProgramGeneration': {
+        const service = requireProgramGeneration(this.deps);
+        const parsed = ProgramGenerationIdArgsSchema.safeParse(args);
+        if (!parsed.success) invalidProgramGenerationArgs();
+        return (await service.cancel(
+          settingsCallerId(context),
+          parsed.data.generationId,
+        )) satisfies LlmSettingsResults['cancelProgramGeneration'];
+      }
+      case 'applyProgramGeneration': {
+        const service = requireProgramGeneration(this.deps);
+        const parsed = ProgramGenerationIdArgsSchema.safeParse(args);
+        if (!parsed.success) invalidProgramGenerationArgs();
+        return (await service.apply(
+          settingsCallerId(context),
+          parsed.data.generationId,
+        )) satisfies LlmSettingsResults['applyProgramGeneration'];
+      }
+      case 'rejectProgramGeneration': {
+        const service = requireProgramGeneration(this.deps);
+        const parsed = ProgramGenerationIdArgsSchema.safeParse(args);
+        if (!parsed.success) invalidProgramGenerationArgs();
+        return (await service.reject(
+          settingsCallerId(context),
+          parsed.data.generationId,
+        )) satisfies LlmSettingsResults['rejectProgramGeneration'];
       }
     }
   }

@@ -1,5 +1,4 @@
-// New file (not derived from Paseo): app-local session-scoped practice connection over the
-// client sync layer. Opens nothing until connect(); credentials stay in memory only.
+// Learning projections borrow the window's authenticated transport. Only the owner handles tokens.
 
 import {
   createLearningClient,
@@ -13,7 +12,8 @@ import {
   SyncedStoreRegistry,
   type SyncTransactionResult,
 } from '@ophinion/client/sync';
-import { WebSocketSyncHost, type WebSocketSyncHostStatus } from '@ophinion/client/transport';
+import type { WebSocketSyncHost, WebSocketSyncHostStatus } from '@ophinion/client/transport';
+import type { LlmConnectionHandle } from '../llm/connection';
 import type {
   AttemptInput,
   ConceptInput,
@@ -63,7 +63,6 @@ const AUTH_ERROR = 'Authentication failed. Check the access token.';
 const UNSUPPORTED_ERROR = 'The daemon protocol is not compatible with this app.';
 const UNREACHABLE_ERROR =
   "Could not reach the daemon at that endpoint. Check the address and that the daemon accepts this app's origin.";
-const CLOSED_ERROR = 'The connection to the daemon closed. Reconnect to continue.';
 const NOT_CONNECTED_ERROR = 'Not connected to the daemon.';
 const LOADING_ERROR = 'Learning data is still loading. Try again when it is ready.';
 const RECONNECTING_ERROR = 'The daemon connection is reconnecting. Try again when it is ready.';
@@ -79,113 +78,29 @@ const DESKTOP_DAEMON_UNAVAILABLE_ERROR = 'The local daemon is not available.';
 const DESKTOP_CONNECTION_UNAVAILABLE_ERROR = 'The desktop daemon connection is not available.';
 export const PENDING_DISCONNECT_ERROR = 'Wait for the pending save to finish before disconnecting.';
 export const PENDING_CONNECT_ERROR = 'Wait for the pending save to finish before reconnecting.';
-const MAX_ERROR_LENGTH = 240;
 
-interface ValidatedConnection {
-  readonly endpoint: string;
-  readonly token: string;
-}
+type Redact = (text: string) => string;
 
-type ValidationResult =
-  | { readonly ok: true; readonly value: ValidatedConnection }
-  | { readonly ok: false; readonly message: string };
-
-function isLoopbackHostname(hostname: string): boolean {
-  const normalized = hostname.toLowerCase();
-  return (
-    normalized === 'localhost' ||
-    normalized === '127.0.0.1' ||
-    normalized === '[::1]' ||
-    normalized === '::1'
-  );
-}
-
-/** Accepts a loopback WebSocket endpoint or a secure endpoint, never embedded secrets or queries. */
-function validateConnection(endpoint: string, token: string): ValidationResult {
-  const trimmedEndpoint = endpoint.trim();
-  if (trimmedEndpoint.length === 0) {
-    return {
-      ok: false,
-      message: 'Enter a daemon WebSocket endpoint such as ws://127.0.0.1:4317.',
-    };
-  }
-  let url: URL;
-  try {
-    url = new URL(trimmedEndpoint);
-  } catch {
-    return {
-      ok: false,
-      message: 'Enter a valid WebSocket endpoint such as ws://127.0.0.1:4317.',
-    };
-  }
-  if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
-    return { ok: false, message: 'Use a loopback ws:// endpoint or a secure wss:// endpoint.' };
-  }
-  if (url.username.length > 0 || url.password.length > 0) {
-    return {
-      ok: false,
-      message: 'Remove credentials from the endpoint. Enter the access token separately.',
-    };
-  }
-  if (url.search.length > 0 || url.hash.length > 0) {
-    return {
-      ok: false,
-      message: 'Remove query parameters and fragments from the endpoint.',
-    };
-  }
-  if (url.hostname.length === 0) {
-    return { ok: false, message: 'Enter an endpoint with a host.' };
-  }
-  if (url.protocol === 'ws:' && !isLoopbackHostname(url.hostname)) {
-    return {
-      ok: false,
-      message: 'Use a loopback ws:// endpoint or a secure wss:// endpoint.',
-    };
-  }
-  const trimmedToken = token.trim();
-  if (trimmedToken.length === 0) {
-    return { ok: false, message: 'Enter the daemon access token.' };
-  }
-  return { ok: true, value: { endpoint: url.toString(), token: trimmedToken } };
-}
-
-/**
- * One active daemon connection: host, store registry, learning projections and transaction
- * client. Disposal is one-way and late callbacks from a retired session are ignored.
- */
 interface ConnectionSession {
   readonly host: WebSocketSyncHost;
-  readonly ownedHost: boolean;
-  readonly shared: boolean;
+  readonly daemonId: string | null;
   readonly registry: SyncedStoreRegistry;
   readonly stores: LearningSyncStores;
   readonly client: LearningClient;
-  readonly token: string;
+  readonly redact: Redact;
   readonly unsubscribes: Array<() => void>;
   storesStarted: boolean;
   hostConnected: boolean;
   hostStatus: WebSocketSyncHostStatus;
   everReady: boolean;
-  fatalError: string | null;
   disposed: boolean;
   pendingWrites: number;
 }
 
-export interface PracticeConnectionOptions {
-  /** Borrowed shell-owned host source for desktop builds; omitted for explicit connections. */
-  readonly sharedHost?: SharedHostSource;
-}
+export type PracticeConnectionOptions =
+  { readonly sharedHost: SharedHostSource } | { readonly direct: LlmConnectionHandle };
 
-function safeText(value: string | null | undefined, token: string, fallback: string): string {
-  const trimmed = (value ?? '').trim();
-  if (trimmed.length === 0) return fallback;
-  const scrubbed = token.length > 0 ? trimmed.split(token).join('[redacted]') : trimmed;
-  return scrubbed.length > MAX_ERROR_LENGTH
-    ? `${scrubbed.slice(0, MAX_ERROR_LENGTH - 3)}...`
-    : scrubbed;
-}
-
-function envelopeMessage(envelope: SyncErrorEnvelope, token: string, fallback: string): string {
+function envelopeMessage(envelope: SyncErrorEnvelope, redact: Redact, fallback: string): string {
   if (envelope.code === 'unauthorized') return AUTH_ERROR;
   if (envelope.code === 'unsupported') return UNSUPPORTED_ERROR;
   if (envelope.code === 'unavailable') {
@@ -197,23 +112,22 @@ function envelopeMessage(envelope: SyncErrorEnvelope, token: string, fallback: s
     }
     if (envelope.message.includes('is closed')) return CLOSED_BEFORE_CONFIRMATION_ERROR;
   }
-  return safeText(envelope.message, token, fallback);
+  return redact(envelope.message) || fallback;
 }
 
-function refreshErrorText(error: unknown, token: string): string {
-  if (error instanceof SyncRpcError) return envelopeMessage(error.envelope, token, REFRESH_ERROR);
-  if (error instanceof Error) return safeText(error.message, token, REFRESH_ERROR);
-  return REFRESH_ERROR;
+function refreshErrorText(error: unknown, redact: Redact): string {
+  if (error instanceof SyncRpcError) return envelopeMessage(error.envelope, redact, REFRESH_ERROR);
+  return (error instanceof Error && redact(error.message)) || REFRESH_ERROR;
 }
 
-function writeResultErrorText(result: SyncTransactionResult, token: string): string {
+function writeResultErrorText(result: SyncTransactionResult, redact: Redact): string {
   return result.error === null
     ? REFUSED_ERROR
-    : envelopeMessage(result.error, token, REFUSED_ERROR);
+    : envelopeMessage(result.error, redact, REFUSED_ERROR);
 }
 
-function storeFailureText(error: SyncErrorEnvelope | null, token: string): string {
-  return error === null ? REFRESH_ERROR : envelopeMessage(error, token, REFRESH_ERROR);
+function storeFailureText(error: SyncErrorEnvelope | null, redact: Redact): string {
+  return error === null ? REFRESH_ERROR : envelopeMessage(error, redact, REFRESH_ERROR);
 }
 
 /**
@@ -227,11 +141,14 @@ export class PracticeConnection {
   plan: readonly LearningPlanItem[] = EMPTY_PLAN;
   private session: ConnectionSession | null = null;
   private readonly sharedSource: SharedHostSource | null;
+  private readonly direct: LlmConnectionHandle | null;
+  studyPending = false;
   private sharedActive = false;
   private unsubscribeShared: (() => void) | null = null;
 
-  constructor(options: PracticeConnectionOptions = {}) {
-    this.sharedSource = options.sharedHost ?? null;
+  constructor(options: PracticeConnectionOptions) {
+    this.sharedSource = 'sharedHost' in options ? options.sharedHost : null;
+    this.direct = 'direct' in options ? options.direct : null;
     if (this.isDesktop) this.status = 'connecting';
     makeObservable(this, {
       status: observableRef,
@@ -250,79 +167,21 @@ export class PracticeConnection {
     return this.sharedSource?.isDesktop === true;
   }
 
-  /** Replaces any active session; an invalid endpoint or blank token never opens a socket. */
-  connect(endpoint: string, token: string): void {
-    if ((this.session?.pendingWrites ?? 0) > 0) {
-      throw new Error(PENDING_CONNECT_ERROR);
-    }
-    this.stopShared();
-    this.teardownSession();
-    const validation = validateConnection(endpoint, token);
-    if (!validation.ok) {
-      this.resetObservables();
-      this.updateObservables(() => {
-        this.status = 'error';
-        this.error = validation.message;
-      });
-      return;
-    }
-    const value = validation.value;
-    this.updateObservables(() => {
-      this.status = 'connecting';
-      this.error = null;
-      this.graph = EMPTY_GRAPH;
-      this.plan = EMPTY_PLAN;
-    });
-    let session: ConnectionSession | null = null;
-    const host = new WebSocketSyncHost({
-      url: value.endpoint,
-      token: value.token,
-      onError: (error, context) => {
-        if (session !== null) this.handleHostError(session, error, context);
-      },
-      onStatusChange: (hostStatus) => {
-        if (session !== null) this.handleHostStatus(session, hostStatus);
-      },
-    });
-    const registry = new SyncedStoreRegistry({ host, onError: () => undefined });
-    const stores = openLearningStores(registry);
-    const client = createLearningClient({
-      host,
-      clientId: 'practice',
-      registry,
-    });
-    session = {
-      host,
-      ownedHost: true,
-      shared: false,
-      registry,
-      stores,
-      client,
-      token: value.token,
-      unsubscribes: [],
-      storesStarted: false,
-      hostConnected: false,
-      hostStatus: host.status,
-      everReady: false,
-      fatalError: null,
-      disposed: false,
-      pendingWrites: 0,
-    };
-    this.session = session;
-    if (host.status !== 'connecting') this.handleHostStatus(session, host.status);
+  get canChangeConnection(): boolean {
+    return !this.studyPending && !this.session?.pendingWrites;
   }
 
-  /**
-   * Tears down the active session and clears confirmed data. Refuses while a write is pending so
-   * an unacknowledged attempt cannot be silently forgotten and later duplicated.
-   */
+  connect(endpoint: string, token: string): void {
+    if (!this.canChangeConnection) throw new Error(PENDING_CONNECT_ERROR);
+    if (!this.direct) throw new Error('The desktop host manages this connection.');
+    this.startShared();
+    this.direct.connect(endpoint, token);
+  }
+
   disconnect(): void {
-    if ((this.session?.pendingWrites ?? 0) > 0) {
-      throw new Error(PENDING_DISCONNECT_ERROR);
-    }
-    this.stopShared();
-    this.teardownSession();
-    this.resetObservables();
+    if (!this.canChangeConnection) throw new Error(PENDING_DISCONNECT_ERROR);
+    if (!this.direct) throw new Error('The desktop host manages this connection.');
+    this.direct.disconnect();
   }
 
   /**
@@ -336,11 +195,20 @@ export class PracticeConnection {
   }
 
   /**
-   * Borrows the shell-owned desktop host without owning it. Idempotent and safe to call again
+   * Borrows the window's host without owning it. Idempotent and safe to call again
    * after disposal, so a StrictMode effect cleanup and remount reuses the same host.
    */
   startShared(): void {
     const source = this.sharedSource;
+    if (this.direct) {
+      if (this.sharedActive) return;
+      this.sharedActive = true;
+      const owner = this.direct;
+      const update = () => this.applyDirectSource(owner);
+      this.unsubscribeShared = owner.addChangeListener(update);
+      update();
+      return;
+    }
     if (source === null || !source.isDesktop) return;
     if (this.sharedActive) {
       this.applySharedSource();
@@ -401,13 +269,36 @@ export class PracticeConnection {
     }
   }
 
+  private applyDirectSource(owner: LlmConnectionHandle): void {
+    if (!this.sharedActive) return;
+    const host = owner.syncHost;
+    if (!host) {
+      this.teardownSession();
+      this.updateObservables(() => {
+        this.graph = EMPTY_GRAPH;
+        this.plan = EMPTY_PLAN;
+        this.status = owner.status;
+        this.error = owner.error;
+      });
+      return;
+    }
+    const current = this.session;
+    if (current?.host === host && current.daemonId === owner.daemonId) {
+      if (current.hostStatus !== host.status) this.handleHostStatus(current, host.status);
+      return;
+    }
+    this.teardownSession();
+    this.resetObservables();
+    this.attachSharedSession(host);
+  }
+
   private applySharedSource(): void {
     if (!this.sharedActive) return;
     const source = this.sharedSource;
     if (source === null || !source.isDesktop) return;
     const host = source.host;
     const current = this.session;
-    if (current !== null && !(current.shared && current.host === host)) {
+    if (current !== null && current.host !== host) {
       this.teardownSession(current);
     }
     if (host === null) {
@@ -415,7 +306,7 @@ export class PracticeConnection {
       return;
     }
     const existing = this.session;
-    if (existing !== null && existing.shared && existing.host === host) {
+    if (existing !== null && existing.host === host) {
       this.refreshSharedStatus(existing);
       return;
     }
@@ -453,9 +344,14 @@ export class PracticeConnection {
 
   private attachSharedSession(host: WebSocketSyncHost): void {
     let session: ConnectionSession | null = null;
-    const unsubscribeHost = host.addStatusListener((status) => {
-      if (session !== null) this.handleHostStatus(session, status);
-    });
+    const unsubscribes: Array<() => void> = [];
+    if (this.isDesktop) {
+      unsubscribes.push(
+        host.addStatusListener((status) => {
+          if (session !== null) this.handleHostStatus(session, status);
+        }),
+      );
+    }
     const registry = new SyncedStoreRegistry({ host, onError: () => undefined });
     const stores = openLearningStores(registry);
     const client = createLearningClient({
@@ -465,18 +361,18 @@ export class PracticeConnection {
     });
     session = {
       host,
-      ownedHost: false,
-      shared: true,
+      daemonId: host.daemonId,
       registry,
       stores,
       client,
-      token: '',
-      unsubscribes: [unsubscribeHost],
+      redact: this.direct
+        ? this.direct.redact.bind(this.direct)
+        : (text) => text.trim().slice(0, 240),
+      unsubscribes,
       storesStarted: false,
       hostConnected: false,
       hostStatus: host.status,
       everReady: false,
-      fatalError: null,
       disposed: false,
       pendingWrites: 0,
     };
@@ -505,7 +401,7 @@ export class PracticeConnection {
   }
 
   private refreshSharedStatus(session: ConnectionSession): void {
-    if (this.session !== session || session.disposed || !session.shared) return;
+    if (this.session !== session || session.disposed) return;
     const source = this.sharedSource;
     if (source === null || !source.isDesktop) return;
     const status = source.status;
@@ -575,7 +471,7 @@ export class PracticeConnection {
       ]);
     } catch (error) {
       if (this.session === session && !session.disposed) this.applyStoreState(session);
-      throw new Error(refreshErrorText(error, session.token), { cause: error });
+      throw new Error(refreshErrorText(error, session.redact), { cause: error });
     }
     if (this.session !== session || session.disposed) {
       throw new Error(CLOSED_BEFORE_CONFIRMATION_ERROR);
@@ -594,9 +490,7 @@ export class PracticeConnection {
         result = await submit(session);
       } catch (error) {
         const message =
-          error instanceof Error
-            ? safeText(error.message, session.token, REFUSED_ERROR)
-            : REFUSED_ERROR;
+          error instanceof Error ? session.redact(error.message) || REFUSED_ERROR : REFUSED_ERROR;
         throw new PracticeWriteError(message, 'uncertain', { cause: error });
       }
       if (result.status === 'accepted') return;
@@ -620,7 +514,7 @@ export class PracticeConnection {
     if (envelope.code === 'unavailable' && envelope.message === 'Transaction client disposed') {
       return new PracticeWriteError(UNCERTAIN_WRITE_ERROR, 'uncertain');
     }
-    return new PracticeWriteError(writeResultErrorText(result, session.token), 'refused', {
+    return new PracticeWriteError(writeResultErrorText(result, session.redact), 'refused', {
       ...(envelope.domainCode !== undefined ? { domainCode: envelope.domainCode } : {}),
     });
   }
@@ -646,7 +540,7 @@ export class PracticeConnection {
     if (this.session !== session || session.disposed) return;
     session.hostStatus = status;
     if (status === 'connecting') {
-      if (session.shared) this.refreshSharedStatus(session);
+      if (this.isDesktop) this.refreshSharedStatus(session);
       return;
     }
     const connected = status === 'connected';
@@ -660,55 +554,10 @@ export class PracticeConnection {
       session.client.disconnected();
     }
     if (this.session !== session || session.disposed) return;
-    if (session.shared) {
-      if (connected) this.startStores(session);
-      this.refreshSharedStatus(session);
-      return;
-    }
-    if (connected) {
-      this.startStores(session);
-      this.applyStoreState(session);
-      return;
-    }
-    if (status === 'closed') {
-      this.updateObservables(() => {
-        this.status = 'error';
-        this.error = session.fatalError ?? CLOSED_ERROR;
-      });
-      return;
-    }
-    if (session.everReady) {
-      this.updateObservables(() => {
-        this.status = 'reconnecting';
-        this.error = null;
-      });
-    } else if (session.fatalError === null) {
-      this.updateObservables(() => {
-        this.status = 'error';
-        this.error = UNREACHABLE_ERROR;
-      });
-    }
-  }
-
-  private handleHostError(session: ConnectionSession, error: unknown, context: string): void {
-    if (this.session !== session || session.disposed) return;
-    if (!(error instanceof SyncRpcError)) return;
-    const { envelope } = error;
-    const fatal =
-      envelope.code === 'unauthorized' ||
-      envelope.code === 'unsupported' ||
-      (context === 'handshake' && !envelope.retryable);
-    if (!fatal) return;
-    const message = envelopeMessage(envelope, session.token, REFUSED_ERROR);
-    session.fatalError = message;
-    this.updateObservables(() => {
-      this.status = 'error';
-      this.error = message;
-      this.graph = EMPTY_GRAPH;
-      this.plan = EMPTY_PLAN;
-    });
-    // The host cannot recover from a fatal handshake refusal: settle pending writes and release it.
-    this.teardownSession(session);
+    if (connected) this.startStores(session);
+    if (this.isDesktop) this.refreshSharedStatus(session);
+    else if (connected) this.applyStoreState(session);
+    else this.setSharedStatus(session, 'reconnecting', null);
   }
 
   private startStores(session: ConnectionSession): void {
@@ -724,10 +573,7 @@ export class PracticeConnection {
       );
     } catch (error) {
       const message =
-        error instanceof Error
-          ? safeText(error.message, session.token, REFRESH_ERROR)
-          : REFRESH_ERROR;
-      session.fatalError = message;
+        error instanceof Error ? session.redact(error.message) || REFRESH_ERROR : REFRESH_ERROR;
       this.updateObservables(() => {
         this.status = 'error';
         this.error = message;
@@ -743,10 +589,10 @@ export class PracticeConnection {
     const plan = planSnapshot.data?.items ?? (session.everReady ? this.plan : EMPTY_PLAN);
     const graphFailure =
       graphSnapshot.status === 'error'
-        ? storeFailureText(graphSnapshot.error, session.token)
+        ? storeFailureText(graphSnapshot.error, session.redact)
         : null;
     const planFailure =
-      planSnapshot.status === 'error' ? storeFailureText(planSnapshot.error, session.token) : null;
+      planSnapshot.status === 'error' ? storeFailureText(planSnapshot.error, session.redact) : null;
     const failure = graphFailure ?? planFailure;
     const fatalEnvelope = [
       graphSnapshot.status === 'error' ? graphSnapshot.error : null,
@@ -765,11 +611,11 @@ export class PracticeConnection {
       if (this.graph !== graph) this.graph = graph;
       if (this.plan !== plan) this.plan = plan;
       if (!session.hostConnected || session.disposed || this.session !== session) return;
-      if (session.shared && !this.sharedCanSetStatus(session)) return;
+      if (this.isDesktop && !this.sharedCanSetStatus(session)) return;
       if (failure !== null) {
         if (fatalEnvelope !== undefined && fatalEnvelope !== null) {
           this.status = 'error';
-          this.error = envelopeMessage(fatalEnvelope, session.token, REFUSED_ERROR);
+          this.error = envelopeMessage(fatalEnvelope, session.redact, REFUSED_ERROR);
           return;
         }
         if (session.everReady) {
@@ -833,14 +679,7 @@ export class PracticeConnection {
     try {
       session.registry.clear();
     } catch {
-      // Teardown continues to close the transport.
-    }
-    if (session.ownedHost) {
-      try {
-        session.host.dispose();
-      } catch {
-        // The transport is already closed or closing.
-      }
+      // The window owns the transport; a retired registry cannot close it.
     }
   }
 }

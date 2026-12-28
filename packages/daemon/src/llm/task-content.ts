@@ -22,6 +22,7 @@ import type { SyncCursor } from '@ophinion/protocol/sync/descriptor';
 import { SyncDomainError, type SyncSequencer } from '../sync/index.js';
 import type { SyncBackend, SyncLiveFrame, SyncReadResult } from '../sync/handler.js';
 import { redactSecretsWithMarker } from './errors.js';
+import { EXERCISE_GENERATION_CALLER_ID } from './grants.js';
 import type { TaskQueueScheduler } from './task-queue.js';
 import type { TaskContentDeltaEvent, TaskContentEvent } from './task-execution.js';
 import {
@@ -487,7 +488,7 @@ export class TaskContentService implements SyncBackend<
 
   private isAllowed(taskId: string, identity: TaskContentCallerIdentity): boolean {
     const task = this.resolveTask?.(taskId);
-    if (!task) return false;
+    if (!task || task.callerId === EXERCISE_GENERATION_CALLER_ID) return false;
     if (identity.admin === true) return true;
     return identity.callerId !== undefined && identity.callerId === task.callerId;
   }

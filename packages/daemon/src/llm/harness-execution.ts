@@ -9,12 +9,15 @@ import type {
   ProviderConfig,
   TaskRecord,
   TaskResult,
+  ToolGroupsSettings,
   ToolPolicy,
   ToolRef,
   ToolSourceRef,
 } from '@ophinion/protocol/llm';
 import { GatewayError, type SafeLogger } from './errors.js';
 import type { TaskMcpEndpoint } from './mcp-server.js';
+import { hasProgramAuthoringGrant } from './program-tools.js';
+import { provisionProgramAuthoringWorkspace } from './program-workspace.js';
 import type { TaskQueueScheduler } from './task-queue.js';
 import { matchesToolRef, type TaskToolkit } from './tools.js';
 import type { TaskMcpTokenRegistry } from './token-registry.js';
@@ -52,6 +55,36 @@ function nativePreapprovals(toolkit: TaskToolkit | null, policy: ToolPolicy): To
     );
     return entry ? { kind: 'tool' as const, name: entry.wireName } : ref;
   });
+}
+
+type TutorTaskRequest = {
+  readonly tutor?: unknown;
+};
+
+/** True only when the gateway explicitly authorized tutoring on this chat turn. */
+export function isTutorTask(record: Pick<TaskRecord, 'request'>): boolean {
+  const chat = record.request.chat as (TutorTaskRequest & object) | undefined;
+  return chat !== undefined && chat.tutor !== undefined;
+}
+
+/**
+ * Capability gate for tutor tool use. Only adapters that expose a verified isolated
+ * task-MCP contract may run tutor tools; ordinary MCP capability is not enough.
+ * OMP advertises isolatedMcpTools only after its exact version/help contract probe
+ * succeeds; older persisted snapshots without the marker fail closed.
+ */
+export function supportsIsolatedTutorMcp(
+  providerType: string,
+  capabilities: ProviderCapabilities,
+): boolean {
+  return (
+    providerType === 'omp' &&
+    capabilities.harnessTools === true &&
+    capabilities.coreMcpTools === true &&
+    capabilities.isolatedMcpTools === true &&
+    capabilities.permissionTiers.includes('no_tools') &&
+    capabilities.toolCategories.includes('mcp')
+  );
 }
 
 interface TrackedHarnessChild {
@@ -253,7 +286,10 @@ export interface HarnessExecutionOptions {
   workspace: WorkspaceManager | undefined;
   mcpEndpoint: TaskMcpEndpoint | undefined;
   mcpEndpointUrl: string | undefined;
+  getMcpEndpointUrl?: (() => string | undefined) | undefined;
   tokenRegistry: TaskMcpTokenRegistry | undefined;
+  toolGroups?: ToolGroupsSettings | undefined;
+  cliEntry?: string | undefined;
   harnessRunDeps: Partial<HarnessRunDeps> | undefined;
   toGatewayError: (error: unknown) => GatewayError;
 }
@@ -331,15 +367,33 @@ export class HarnessExecution {
     const { record, execution, scheduler, clock } = this.options;
     const tracker = execution.createBudgetTracker(model);
     const pricing = execution.pricingFor(model);
+    if (this.endpointRegistered && this.options.mcpEndpoint) {
+      this.options.mcpEndpoint.endTask(record.id);
+      this.endpointRegistered = false;
+    }
+    const endpointUrl = this.options.getMcpEndpointUrl?.() ?? this.options.mcpEndpointUrl;
+    const tutor = isTutorTask(record);
+    const isolatedTutor = tutor && supportsIsolatedTutorMcp(config.type, capabilities);
+    if (tutor && !isolatedTutor) {
+      throw new GatewayError({
+        code: 'unauthorized',
+        message: 'Isolated tutor tools are unavailable for this provider',
+      });
+    }
+    const programGrant =
+      !tutor &&
+      hasProgramAuthoringGrant(execution.effectiveGrants.coreTools, this.options.toolGroups);
     let endpoint: { url: string; token: string; serverName: string } | undefined;
+    let envOverrides: Record<string, string> | undefined;
+    let taskToken: string | undefined;
+    const canAttachTaskMcp = tutor ? isolatedTutor : capabilities.coreMcpTools || programGrant;
     if (
+      endpointUrl !== undefined &&
       toolkit &&
-      toolkit.size > 0 &&
-      capabilities.coreMcpTools &&
       this.options.tokenRegistry &&
-      this.options.mcpEndpoint
+      this.options.mcpEndpoint &&
+      canAttachTaskMcp
     ) {
-      const endpointUrl = this.options.mcpEndpointUrl ?? 'http://127.0.0.1/internal/mcp';
       const registered = this.options.mcpEndpoint.registerTask({
         taskId: record.id,
         toolkit,
@@ -380,7 +434,20 @@ export class HarnessExecution {
         },
       });
       this.endpointRegistered = true;
-      endpoint = { url: endpointUrl, token: registered.token, serverName: 'ophinion' };
+      taskToken = registered.token;
+      if ((tutor ? isolatedTutor : capabilities.coreMcpTools) && toolkit.size > 0) {
+        endpoint = { url: endpointUrl, token: registered.token, serverName: 'ophinion' };
+      }
+      if (programGrant && execution.workspace?.path) {
+        const provisioned = await provisionProgramAuthoringWorkspace({
+          workspacePath: execution.workspace.path,
+          mcpUrl: endpointUrl,
+          token: registered.token,
+          ...(this.options.cliEntry !== undefined ? { cliEntry: this.options.cliEntry } : {}),
+          existingPath: this.options.harnessRunDeps?.env?.PATH ?? process.env.PATH ?? '',
+        });
+        envOverrides = provisioned.envOverrides;
+      }
     }
     const harnessWorkspacePath = execution.workspace?.path;
     if (!harnessWorkspacePath) {
@@ -449,20 +516,29 @@ export class HarnessExecution {
     );
     this.activePorts.add(cancelPort);
     execution.setAbortCleanup(cancelPort.cleanup);
-    const tier =
+    const requestedTier =
       record.routeSnapshot.toolPolicy.harnessTier ??
       record.request.tools?.harnessTier ??
       'no_tools';
+    const tier = tutor ? 'no_tools' : requestedTier;
     const reasoningLevel = record.request.route?.reasoningLevel;
+    const isolatedToolNames =
+      isolatedTutor && toolkit ? toolkit.entries().map((entry) => entry.wireName) : undefined;
     const harnessTask: HarnessRunTask = {
       prompt: record.request.messages
         .map((message) => `${message.role}: ${message.content}`)
         .join('\n\n'),
       cwd: harnessWorkspacePath,
       tier,
-      network: execution.effectiveGrants.network === true,
-      preapproved: nativePreapprovals(toolkit, record.routeSnapshot.toolPolicy),
+      network: tutor ? false : execution.effectiveGrants.network === true,
+      preapproved: tutor ? [] : nativePreapprovals(toolkit, record.routeSnapshot.toolPolicy),
+      ...(isolatedTutor ? { isolatedMcp: true } : {}),
+      ...(isolatedToolNames !== undefined && isolatedToolNames.length > 0
+        ? { mcpToolNames: isolatedToolNames }
+        : {}),
       ...(endpoint !== undefined ? { mcpEndpoint: endpoint } : {}),
+      ...(envOverrides !== undefined ? { envOverrides } : {}),
+      ...(taskToken !== undefined ? { redactionSecrets: [taskToken] } : {}),
       model: record.routeSnapshot.model,
       ...(reasoningLevel !== undefined && model.thinkingOptions?.includes(reasoningLevel)
         ? { reasoningLevel }
@@ -631,6 +707,8 @@ export class HarnessExecution {
             network: false,
             preapproved: [],
             mcpEndpoint: undefined,
+            envOverrides: undefined,
+            redactionSecrets: undefined,
             timeoutMs: Math.max(1, tracker.remainingWallMs()),
           };
           const repairPort = createCancelablePort(

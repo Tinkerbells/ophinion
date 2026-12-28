@@ -14,6 +14,7 @@ import {
 import type { SyncErrorEnvelope } from '@ophinion/protocol/sync/descriptor';
 import { SyncErrorEnvelopeSchema } from '@ophinion/protocol/sync/schemas';
 import type { SerializedLearningState } from './model.js';
+import type { StudyStepReceipt } from './study.js';
 
 export const LEARNING_JOURNAL_SCHEMA_VERSION = 2 as const;
 export const LEARNING_SNAPSHOT_SCHEMA_VERSION = 2 as const;
@@ -114,6 +115,8 @@ export interface LearningSnapshot {
   journalSeq: number;
   maxSyncId: number;
   state: SerializedLearningState;
+  /** Accepted study-step confirmation receipts resolved through this snapshot boundary. */
+  stepReceipts?: StudyStepReceipt[];
 }
 
 export interface LearningPreUpgradeBackup {

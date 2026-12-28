@@ -671,7 +671,7 @@ export class TaskQueue {
       task.permissionSummary.requested > 0 ||
       task.permissionSummary.allowed > 0 ||
       task.permissionSummary.denied > 0 ||
-      (!knownPrelaunch && taskMayUseTools(task));
+      (!knownPrelaunch && (task.request.chat?.tutor !== undefined || taskMayUseTools(task)));
     if (uncertainToolEffects) {
       const saved = await this.failRecovered(
         task,

@@ -20,6 +20,7 @@ vi.mock('@ophinion/ui', async () => ({
   ...(await import('../../../../packages/ui/src/components/ui/shell/registry')),
   ...(await import('../../../../packages/ui/src/components/ui/shell/safe-reason')),
   ...(await import('../../../../packages/ui/src/components/ui/shell/composer-attachment-uri')),
+  ...(await import('../../../../packages/ui/src/components/ui/shell/slash-commands')),
 }));
 
 const ready = {
@@ -156,6 +157,63 @@ describe('daemon-backed session history', () => {
     expect(shell.isSavedSession(local)).toBe(false);
     shell.dispose();
     expect(lists.size).toBe(0);
+  });
+
+  test('keeps a home /program local session navigable after its ephemeral reply', async () => {
+    const { shell, source } = history();
+    source.sendMessage.mockResolvedValueOnce({ text: 'Status: ready', persisted: false });
+    shell.setHomeDraft('/program javascript interview questions');
+    await shell.send();
+    const id = shell.activeSessionId;
+    expect(id).not.toBeNull();
+    expect(shell.sessionRouteStatus(id!)).toBe('available');
+    expect(source.loadSession).not.toHaveBeenCalled();
+    expect(shell.messagesFor(id!).map((message) => message.text)).toEqual([
+      '/program javascript interview questions',
+      'Status: ready',
+    ]);
+    const call = source.sendMessage.mock.calls[0];
+    expect(call?.slice(0, 3)).toEqual([
+      id,
+      '/program javascript interview questions',
+      { modelId: ready.id, reasoningLevel: 'low' },
+    ]);
+    expect(call?.[7]).toMatchObject({
+      create: true,
+      learnerMessageId: expect.any(String),
+      assistantMessageId: expect.any(String),
+    });
+    shell.dispose();
+  });
+
+  test('keeps a home /program local session navigable after Stop', async () => {
+    const { shell, source } = history();
+    source.sendMessage.mockImplementationOnce(
+      (_id, _text, _selection, signal, _a, _h, observer) => {
+        observer?.onUpdate({
+          attempt: 1,
+          segment: 0,
+          seq: 1,
+          text: 'Generating program...',
+          reasoning: '',
+          truncated: false,
+        });
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () =>
+            reject(new WorkspaceSendError('cancelled', 'The reply was stopped.')),
+          );
+        });
+      },
+    );
+    shell.setHomeDraft('/program javascript interview questions');
+    const sending = shell.send();
+    await Promise.resolve();
+    const id = shell.activeSessionId!;
+    shell.stop();
+    await sending;
+    expect(shell.sessionRouteStatus(id)).toBe('available');
+    expect(source.loadSession).not.toHaveBeenCalled();
+    shell.dispose();
   });
 
   test('reconnects without losing drafts but isolates a new daemon even if a session id is reused', async () => {

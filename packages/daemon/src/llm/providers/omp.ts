@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import {
   LLM_CATALOG_MAX_MODELS,
   LLM_LABEL_MAX_LENGTH,
@@ -21,6 +22,7 @@ import {
   firstNumber,
   firstString,
   handleHarnessPermission,
+  harnessTaskSecrets,
   isRecord,
   mapHarnessErrorText,
   parseHarnessToolIdentity,
@@ -33,6 +35,7 @@ import {
   type HarnessAdapter,
   type HarnessAdapterConfigBase,
   type HarnessAdapterRunResult,
+  type HarnessFileWrite,
   type HarnessInvocation,
   type HarnessProbeDeps,
   type HarnessProbeResult,
@@ -52,9 +55,32 @@ export const OMP_DEFAULT_COMMAND = 'omp';
 export const OMP_MCP_TOKEN_ENV = 'OPHINION_MCP_TOKEN';
 export const OMP_MCP_URL_ENV = 'OPHINION_MCP_URL';
 export const OMP_MCP_SERVER_ENV = 'OPHINION_MCP_SERVER';
-const OMP_MINIMUM_MCP_VERSION = '0.1.0';
+/** Exact OMP release whose real local dry run verified the isolated MCP catalog contract. */
+export const OMP_ISOLATED_MCP_VERSION = '19.8.14';
+/** CLI flags required for the verified isolated task-MCP invocation. */
+export const OMP_ISOLATED_MCP_FLAGS = [
+  '--mode',
+  '--no-session',
+  '--no-title',
+  '--model',
+  '--thinking',
+  '--system-prompt',
+  '--tools',
+  '--only-mcp',
+  '--no-extensions',
+  '--no-skills',
+  '--no-rules',
+  '--no-context-files',
+  '--no-lsp',
+  '--no-pty',
+  '--no-judge',
+  '--no-spotlight',
+] as const;
 const OMP_MINIMUM_NO_TOOLS_VERSION = '19.8.14';
 const OMP_PROMPT_ID = 'ophinion-prompt-1';
+const OMP_AUTO_QA_ENV = 'PI_AUTO_QA';
+const OMP_ISOLATED_SYSTEM_PROMPT =
+  'You are a careful tutor. Follow the task instructions and use only the provided tools.';
 const OMP_NO_TOOLS_ARGS = [
   '--no-tools',
   '--no-lsp',
@@ -190,7 +216,8 @@ function resolveOmpMode(config: OmpAdapterConfig): OmpMode {
 
 function ompCapabilities(config: OmpAdapterConfig): ProviderCapabilities {
   // Both the JSONL no_tools path and workspace rpc/headless paths emit text and displayable
-  // reasoning deltas (thinking_delta) separately.
+  // reasoning deltas (thinking_delta) separately. coreMcpTools is enabled only after the
+  // isolated task-MCP capability contract is probed; ordinary MCP support is not assumed.
   return {
     structuredOutput: false,
     streaming: true,
@@ -198,7 +225,7 @@ function ompCapabilities(config: OmpAdapterConfig): ProviderCapabilities {
     vision: false,
     toolCalling: false,
     harnessTools: true,
-    coreMcpTools: true,
+    coreMcpTools: false,
     webTools: false,
     toolCategories: ['web', 'shell', 'files', 'mcp', 'other'],
     permissionTiers: config.hostConsent
@@ -208,6 +235,133 @@ function ompCapabilities(config: OmpAdapterConfig): ProviderCapabilities {
     costReporting: true,
     modelDiscovery: true,
   };
+}
+
+function helpDeclaresFlag(helpText: string, flag: string): boolean {
+  return new RegExp(`(?:^|\\s)${flag}(?==|\\s)`).test(helpText);
+}
+
+/**
+ * The isolated tutor path is enabled only for the exact OMP release and CLI contract
+ * verified by a real local dry run. Version/help alone are not treated as proof by
+ * themselves; any other release remains on the safe no-tools path.
+ */
+export function ompSupportsIsolatedMcp(
+  version: string | undefined,
+  helpText: string | undefined,
+): boolean {
+  if (version !== OMP_ISOLATED_MCP_VERSION || helpText === undefined) return false;
+  return OMP_ISOLATED_MCP_FLAGS.every((flag) => helpDeclaresFlag(helpText, flag));
+}
+
+function sanitizeOmpMcpPart(value: string, fallback: string): string {
+  const normalized = value
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/_+/g, '_');
+  let start = 0;
+  while (start < normalized.length && normalized[start] === '_') start += 1;
+  let end = normalized.length;
+  while (end > start && normalized[end - 1] === '_') end -= 1;
+  const trimmed = normalized.slice(start, end);
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
+/** Mirrors OMP 19.8.14's minted MCP tool alias: mcp__<server>_<tool>. */
+export function ompMcpToolName(serverName: string, toolName: string): string {
+  const server = sanitizeOmpMcpPart(serverName, 'server');
+  const sanitizedTool = sanitizeOmpMcpPart(toolName, 'tool');
+  const serverPrefix = `${server}_`;
+  const tool = sanitizedTool.startsWith(serverPrefix)
+    ? sanitizedTool.slice(serverPrefix.length)
+    : sanitizedTool;
+  return `mcp__${server}_${tool}`;
+}
+
+function ompIsolatedToolNames(task: HarnessRunTask): string[] {
+  if (!task.mcpEndpoint) {
+    throw new HarnessInvocationError(
+      'unauthorized',
+      'Oh My Pi isolated MCP requires a task-scoped MCP endpoint',
+    );
+  }
+  if (!task.mcpToolNames || task.mcpToolNames.length === 0) {
+    throw new HarnessInvocationError(
+      'unauthorized',
+      'Oh My Pi isolated MCP requires explicit task tool names',
+    );
+  }
+  const serverName = task.mcpEndpoint.serverName ?? 'ophinion';
+  if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(serverName)) {
+    throw new HarnessInvocationError('unauthorized', 'Oh My Pi MCP server name is invalid');
+  }
+  const names: string[] = [];
+  for (const wireName of task.mcpToolNames) {
+    if (typeof wireName !== 'string' || wireName.length === 0 || wireName.length > 128) {
+      throw new HarnessInvocationError('unauthorized', 'Oh My Pi MCP tool name is invalid');
+    }
+    const minted = ompMcpToolName(serverName, wireName);
+    if (minted.length > 64) {
+      throw new HarnessInvocationError('unauthorized', 'Oh My Pi MCP tool name is too long');
+    }
+    if (!names.includes(minted)) names.push(minted);
+  }
+  if (names.length === 0) {
+    throw new HarnessInvocationError(
+      'unauthorized',
+      'Oh My Pi isolated MCP requires explicit task tool names',
+    );
+  }
+  return names;
+}
+
+function ompIsolatedConfigFile(task: HarnessRunTask): HarnessFileWrite {
+  const endpoint = task.mcpEndpoint;
+  if (!endpoint) {
+    throw new HarnessInvocationError(
+      'unauthorized',
+      'Oh My Pi isolated MCP requires a task-scoped MCP endpoint',
+    );
+  }
+  const serverName = endpoint.serverName ?? 'ophinion';
+  return {
+    path: join(task.cwd, '.omp', 'mcp.json'),
+    mode: 0o600,
+    content: `${JSON.stringify(
+      {
+        mcpServers: {
+          [serverName]: {
+            type: 'http',
+            url: endpoint.url,
+            headers: { Authorization: `Bearer ${endpoint.token}` },
+            enabled: true,
+            instructions: false,
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  };
+}
+
+function ompToolIdentity(name: string, task: HarnessRunTask): ParsedHarnessTool {
+  if (task.isolatedMcp === true && task.mcpEndpoint) {
+    const serverName = task.mcpEndpoint.serverName ?? 'ophinion';
+    for (const wireName of task.mcpToolNames ?? []) {
+      if (ompMcpToolName(serverName, wireName) === name) {
+        return parseHarnessToolIdentity(name, { server: serverName, tool: wireName });
+      }
+    }
+    const prefix = `mcp__${sanitizeOmpMcpPart(serverName, 'server')}_`;
+    if (name.startsWith(prefix) && name.length > prefix.length) {
+      return parseHarnessToolIdentity(name, {
+        server: serverName,
+        tool: name.slice(prefix.length),
+      });
+    }
+  }
+  return parseHarnessToolIdentity(name);
 }
 
 function ompPreapprovedTools(task: HarnessRunTask): string[] {
@@ -348,6 +502,8 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
   const model = resolveHarnessModel(config);
   const configuredMode = resolveOmpMode(config);
   let probedVersion: string | undefined;
+  let probedIsolatedMcp = false;
+  let isolatedProbeChecked = false;
 
   // eslint-disable-next-line sonarjs/cognitive-complexity -- tier and grant flag mapping
   const buildInvocation = (task: HarnessRunTask): HarnessInvocation => {
@@ -359,6 +515,56 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
     }
     const taskModel = task.model ?? model;
     const timeoutMs = task.timeoutMs ?? config.timeoutMs;
+    const isolatedMcp = task.isolatedMcp === true;
+
+    if (isolatedMcp) {
+      if (!probedIsolatedMcp) {
+        throw new HarnessInvocationError(
+          'unauthorized',
+          'Oh My Pi isolated MCP capability has not been verified',
+        );
+      }
+      if (config.extraArgs && config.extraArgs.length > 0) {
+        throw new HarnessInvocationError(
+          'unauthorized',
+          'Oh My Pi isolated MCP does not allow extra arguments',
+        );
+      }
+      const toolNames = ompIsolatedToolNames(task);
+      const serverName = task.mcpEndpoint?.serverName ?? 'ophinion';
+      const args: string[] = ['--mode', 'rpc', '--no-session', '--no-title'];
+      if (taskModel !== undefined) args.push('--model', taskModel);
+      if (task.reasoningLevel !== undefined) args.push(`--thinking=${task.reasoningLevel}`);
+      args.push(
+        '--system-prompt',
+        OMP_ISOLATED_SYSTEM_PROMPT,
+        '--tools',
+        toolNames.join(','),
+        '--only-mcp',
+        serverName,
+        '--no-extensions',
+        '--no-skills',
+        '--no-rules',
+        '--no-context-files',
+        '--no-lsp',
+        '--no-pty',
+        '--no-judge',
+        '--no-spotlight',
+      );
+      return {
+        command,
+        args,
+        cwd: task.cwd,
+        stdin: `${JSON.stringify({ type: 'prompt', id: OMP_PROMPT_ID, message: task.prompt })}\n`,
+        closeStdin: false,
+        files: [ompIsolatedConfigFile(task)],
+        envOverrides: { ...(task.envOverrides ?? {}), [OMP_AUTO_QA_ENV]: '0' },
+        ...(config.envAllowlist !== undefined ? { envAllowlist: config.envAllowlist } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(config.killGraceMs !== undefined ? { killGraceMs: config.killGraceMs } : {}),
+      };
+    }
+
     const noTools = task.tier === 'no_tools';
 
     if (noTools) {
@@ -448,14 +654,49 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
     probedVersion = probeResult.version;
   };
 
+  const probeIsolation = async (deps: HarnessRunDeps): Promise<void> => {
+    const probeResult = await probeHarnessExecutable(
+      { command, versionArgs: ['--version'], helpArgs: ['--help'] },
+      {
+        ...(deps.port !== undefined ? { port: deps.port } : {}),
+        ...(config.env !== undefined ? { env: config.env } : {}),
+        ...(config.envAllowlist !== undefined ? { envAllowlist: config.envAllowlist } : {}),
+        ...(config.probeTimeoutMs !== undefined ? { timeoutMs: config.probeTimeoutMs } : {}),
+      },
+    );
+    probedVersion = probeResult.version;
+    probedIsolatedMcp = ompSupportsIsolatedMcp(probeResult.version, probeResult.helpText);
+    isolatedProbeChecked = true;
+  };
+
   /* eslint-disable sonarjs/cognitive-complexity -- no_tools JSONL and legacy event paths */
   const run = async (
     task: HarnessRunTask,
     deps: HarnessRunDeps = {},
   ): Promise<HarnessAdapterRunResult> => {
-    if (task.tier === 'no_tools' && probedVersion === undefined) await probeVersion(deps);
+    let runTask: HarnessRunTask = task;
+    if (task.isolatedMcp === true) {
+      if (!isolatedProbeChecked) await probeIsolation(deps);
+      if (
+        !probedIsolatedMcp ||
+        !task.mcpEndpoint ||
+        !task.mcpToolNames ||
+        task.mcpToolNames.length === 0
+      ) {
+        // Refuse tutor dispatch when the verified isolation contract is unavailable;
+        // ordinary no_tools tasks remain on the plain no-tools path.
+        return failedAdapterRunResult(
+          createLlmErrorEnvelope({
+            code: 'unauthorized',
+            message: 'Oh My Pi isolated MCP capability is unavailable',
+          }),
+        );
+      }
+      runTask = { ...task, tier: 'no_tools', network: false, preapproved: [] };
+    }
+    if (runTask.tier === 'no_tools' && probedVersion === undefined) await probeVersion(deps);
     if (
-      task.tier === 'no_tools' &&
+      runTask.tier === 'no_tools' &&
       (probedVersion === undefined ||
         !supportsMinimumVersion(probedVersion, OMP_MINIMUM_NO_TOOLS_VERSION))
     ) {
@@ -468,7 +709,7 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
     }
     let invocation: HarnessInvocation;
     try {
-      invocation = buildInvocation(task);
+      invocation = buildInvocation(runTask);
     } catch (error) {
       if (error instanceof HarnessInvocationError) {
         return failedAdapterRunResult(
@@ -512,9 +753,9 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
       });
     };
 
-    const secrets = task.mcpEndpoint ? [task.mcpEndpoint.token] : [];
+    const secrets = harnessTaskSecrets(runTask);
 
-    if (task.tier === 'no_tools') {
+    if (runTask.tier === 'no_tools') {
       let errorEmitted = false;
       let finalEmitted = false;
       let terminalHandled = false;
@@ -639,6 +880,57 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
           currentAssistantHadTextDelta = false;
           latestAssistant = assistant;
           recordUsage(assistant);
+          return;
+        }
+        if (
+          type === 'tool_execution_start' ||
+          type === 'tool_start' ||
+          type === 'tool_call_started'
+        ) {
+          generatedCallId += 1;
+          const callId =
+            firstString(event, 'toolCallId', 'id', 'call_id') ?? `omp-tool-${generatedCallId}`;
+          const name = firstString(event, 'toolName', 'name', 'tool_name') ?? 'unknown_tool';
+          pushStart(callId, name, ompToolIdentity(name, runTask), control.clock());
+          return;
+        }
+        if (
+          type === 'tool_execution_end' ||
+          type === 'tool_end' ||
+          type === 'tool_result' ||
+          type === 'tool_call_finished'
+        ) {
+          const callId = firstString(event, 'toolCallId', 'id', 'call_id') ?? '';
+          const existing = callId.length > 0 ? starts.get(callId) : undefined;
+          const name =
+            firstString(event, 'toolName', 'name', 'tool_name') ?? existing?.name ?? 'unknown_tool';
+          const identity = existing?.identity ?? ompToolIdentity(name, runTask);
+          const effectiveCallId = callId.length > 0 ? callId : `omp-tool-${starts.size + 1}`;
+          if (!existing) pushStart(effectiveCallId, name, identity, control.clock());
+          const statusText = firstString(event, 'status') ?? '';
+          const failed =
+            event.isError === true ||
+            event.is_error === true ||
+            event.error !== undefined ||
+            statusText === 'failed';
+          let status: 'succeeded' | 'failed' | 'denied' | 'cancelled' = 'succeeded';
+          if (statusText === 'denied') status = 'denied';
+          else if (statusText === 'cancelled') status = 'cancelled';
+          else if (failed) status = 'failed';
+          const rawDuration = firstNumber(event, 'durationMs', 'duration_ms');
+          const durationMs =
+            rawDuration !== undefined && Number.isFinite(rawDuration)
+              ? Math.max(0, rawDuration)
+              : Math.max(0, control.clock() - (existing?.startedAt ?? control.clock()));
+          collector.push({
+            type: 'tool_call_finished',
+            callId: effectiveCallId,
+            name,
+            source: identity.source,
+            category: identity.category,
+            durationMs,
+            status,
+          });
           return;
         }
         if (type === 'turn_end') {
@@ -936,6 +1228,7 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         command,
         versionArgs: ['--version'],
         authArgs: ['models', '--json', '--no-extensions'],
+        helpArgs: ['--help'],
         interpretAuth: (result) => interpretOmpAuth(result, model),
         extractModels: parseOmpModelsFromOutput,
       },
@@ -949,13 +1242,13 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
       },
     );
     probedVersion = probeResult.version;
-    const capabilities = ompCapabilities(config);
-    if (
-      probeResult.version === undefined ||
-      !supportsMinimumVersion(probeResult.version, OMP_MINIMUM_MCP_VERSION)
-    ) {
-      capabilities.coreMcpTools = false;
-    }
+    probedIsolatedMcp = ompSupportsIsolatedMcp(probeResult.version, probeResult.helpText);
+    isolatedProbeChecked = true;
+    const capabilities: ProviderCapabilities = {
+      ...ompCapabilities(config),
+      coreMcpTools: probedIsolatedMcp,
+      isolatedMcpTools: probedIsolatedMcp,
+    };
     if (
       probeResult.version === undefined ||
       !supportsMinimumVersion(probeResult.version, OMP_MINIMUM_NO_TOOLS_VERSION)
@@ -964,12 +1257,21 @@ export function createOmpAdapter(config: OmpAdapterConfig = {}): HarnessAdapter 
         (tier) => tier !== 'no_tools',
       );
     }
-    return { ...probeResult, capabilities };
+    return {
+      status: probeResult.status,
+      ...(probeResult.version !== undefined ? { version: probeResult.version } : {}),
+      ...(probeResult.models !== undefined ? { models: probeResult.models } : {}),
+      capabilities,
+    };
   };
 
   return {
     type: 'omp',
-    capabilities: () => ompCapabilities(config),
+    capabilities: (): ProviderCapabilities => ({
+      ...ompCapabilities(config),
+      coreMcpTools: probedIsolatedMcp,
+      isolatedMcpTools: probedIsolatedMcp,
+    }),
     probe,
     buildInvocation,
     run,

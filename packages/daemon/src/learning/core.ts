@@ -1,7 +1,9 @@
 // Imperative shell around the append-only learning journal and derived projections.
 
 import { randomUUID } from 'node:crypto';
+import type { ProgramDocument } from '@ophinion/program';
 import {
+  ATTEMPT_RECORDED_EVENT_TYPE,
   LEARNING_PLAN_DEFAULT_LIMIT,
   LEARNING_PLAN_MAX_LIMIT,
   LEARNING_SCHEMA_VERSION,
@@ -9,11 +11,14 @@ import {
   learningGraph,
   learningGraphTransaction,
   learningPlan,
+  learningProgramTransaction,
   type LearningAttemptsIntent,
   type LearningConceptView,
   type LearningGraphIntent,
   type LearningJournalEvent,
   type LearningJournalRecord,
+  type LearningPlanItem,
+  type LearningProgramIntent,
 } from '@ophinion/protocol/learning/descriptor';
 import type { SyncTransactionRequest } from '@ophinion/protocol/sync/descriptor';
 import {
@@ -43,16 +48,23 @@ import {
 import {
   buildAttemptRecordedEvent,
   computePlan,
+  computeStudyPlan,
+  conceptVersionFor,
+  conceptVersionOf,
   createInitialState,
   deriveConceptView,
   deriveConceptViews,
+  isConceptEligible,
+  LEARNING_DOMAIN_CODES,
   parseSerializedLearningState,
+  programReviewFingerprintForState,
   reduceEvent,
   replayEvents,
   restoreState,
   serializeState,
   validateAttemptIntent,
   validateGraphIntent,
+  validateProgramIntent,
   type LearningPlanResult,
   type LearningState,
 } from './model.js';
@@ -62,6 +74,17 @@ import {
   type LearningPlanBackend,
   type LearningRegistrar,
 } from './projections.js';
+import {
+  parseConfirmStudyStepInput,
+  sameStudyStepReceipt,
+  studyReceiptSummary,
+  studyStepReceiptFromAttemptPayload,
+  studyStepReceiptsForSnapshot,
+  type ConfirmStudyStepInput,
+  type StudyPlanOptions,
+  type StudyReceiptSummary,
+  type StudyStepReceipt,
+} from './study.js';
 
 export const LEARNING_SNAPSHOT_INTERVAL = 100;
 
@@ -136,6 +159,7 @@ export class LearningCore {
   private readonly idFactory: () => string;
   private readonly onError: (error: unknown, context: string) => void;
   private state: LearningState = createInitialState();
+  private studyReceipts = new Map<string, StudyStepReceipt>();
   private appliedSeq = 0;
   private lastAppliedSyncId = 0;
   private versionedSessionRequired = false;
@@ -234,6 +258,49 @@ export class LearningCore {
    * A record can become durable while its acknowledgement or receipt lookup fails; validating,
    * snapshotting or exporting from older state would skip that committed record.
    */
+  private collectStudyReceipts(
+    events: readonly LearningJournalEvent[],
+    syncId: number,
+    existing: ReadonlyMap<string, StudyStepReceipt>,
+  ): StudyStepReceipt[] {
+    const local = new Map<string, StudyStepReceipt>();
+    const added: StudyStepReceipt[] = [];
+    for (const event of events) {
+      if (event.type !== ATTEMPT_RECORDED_EVENT_TYPE) continue;
+      const receipt = studyStepReceiptFromAttemptPayload(event.payload, syncId);
+      if (receipt === null) continue;
+      const prior = local.get(receipt.stepId) ?? existing.get(receipt.stepId);
+      if (prior !== undefined) {
+        if (!sameStudyStepReceipt(prior, receipt)) {
+          throw new LearningJournalError(
+            'malformed',
+            `Learning journal has conflicting study step receipt for ${receipt.stepId}`,
+          );
+        }
+        continue;
+      }
+      local.set(receipt.stepId, receipt);
+      added.push(receipt);
+    }
+    return added;
+  }
+
+  private studyReceiptsFromLoaded(
+    loaded: LearningJournalLoadResult,
+  ): Map<string, StudyStepReceipt> {
+    const receipts = new Map<string, StudyStepReceipt>();
+    for (const receipt of loaded.snapshot?.stepReceipts ?? []) {
+      receipts.set(receipt.stepId, receipt);
+    }
+    for (const entry of loaded.entries) {
+      if (entry.outcome !== 'accepted') continue;
+      for (const receipt of this.collectStudyReceipts(entry.events, entry.syncId, receipts)) {
+        receipts.set(receipt.stepId, receipt);
+      }
+    }
+    return receipts;
+  }
+
   private async synchronizeJournalState(): Promise<void> {
     if (!this.resyncRequired && this.journal.loaded && this.journal.lastSeq <= this.appliedSeq) {
       return;
@@ -263,6 +330,8 @@ export class LearningCore {
       );
     }
     const records: LearningJournalRecord[] = [];
+    const pendingReceipts = new Map(this.studyReceipts);
+    const addedReceipts: StudyStepReceipt[] = [];
     let hasAccepted = false;
     let acceptedCount = 0;
     let lastAcceptedSeq = previousSeq;
@@ -280,9 +349,19 @@ export class LearningCore {
         lastAcceptedSeq = entry.seq;
         maxAppliedSyncId = Math.max(maxAppliedSyncId, entry.syncId);
         records.push(...eventRecordsFor(entry));
+        for (const receipt of this.collectStudyReceipts(
+          entry.events,
+          entry.syncId,
+          pendingReceipts,
+        )) {
+          pendingReceipts.set(receipt.stepId, receipt);
+          addedReceipts.push(receipt);
+        }
       }
     }
-    this.state = this.replayCommittedRecords(records);
+    const nextState = this.replayCommittedRecords(records);
+    this.state = nextState;
+    for (const receipt of addedReceipts) this.studyReceipts.set(receipt.stepId, receipt);
     this.appliedSeq = loaded.lastSeq;
     this.lastAppliedSyncId = maxAppliedSyncId;
     this.versionedSessionRequired = loaded.requiresVersionedSession;
@@ -349,7 +428,9 @@ export class LearningCore {
           { cause: error },
         );
       }
+      const studyReceipts = this.studyReceiptsFromLoaded(loaded);
       this.state = nextState;
+      this.studyReceipts = studyReceipts;
       this.appliedSeq = loaded.lastSeq;
       this.lastAppliedSyncId = loaded.maxSyncId;
       this.versionedSessionRequired = loaded.requiresVersionedSession;
@@ -398,6 +479,12 @@ export class LearningCore {
       isSessionRetired: (clientId) => this.isSessionRetired(clientId),
       commit: (request, context) => this.commitAttemptsTransaction(request, context),
     });
+    registrar.registerTransaction({
+      transaction: learningProgramTransaction,
+      resolveReceipt: (query) => this.resolveReceipt(query),
+      isSessionRetired: (clientId) => this.isSessionRetired(clientId),
+      commit: (request, context) => this.commitProgramTransaction(request, context),
+    });
   }
 
   conceptViews(): LearningConceptView[] {
@@ -413,6 +500,30 @@ export class LearningCore {
     return computePlan(this.state, this.now(), this.planLimit);
   }
 
+  studyConceptVersion(conceptId: string): string | undefined {
+    return conceptVersionFor(this.state, conceptId);
+  }
+
+  studyEligible(conceptId: string): boolean {
+    return isConceptEligible(this.state, conceptId, this.now());
+  }
+
+  studyPlan(options: StudyPlanOptions): LearningPlanItem[] {
+    const reviewOnly = options?.reviewOnly === true;
+    const excludeTopics = Array.isArray(options?.excludeTopics)
+      ? options.excludeTopics.filter((topic): topic is string => typeof topic === 'string')
+      : [];
+    return computeStudyPlan(this.state, this.now(), this.planLimit, {
+      reviewOnly,
+      excludeTopics,
+    }).items;
+  }
+
+  studyReceipt(stepId: string): StudyReceiptSummary | undefined {
+    const receipt = this.studyReceipts.get(stepId);
+    return receipt === undefined ? undefined : studyReceiptSummary(receipt);
+  }
+
   /** Advances applied state for a committed record that carries no domain events. */
   private markNonEventRecordApplied(record: { seq: number; maxSyncId: number }): void {
     if (record.seq !== this.appliedSeq + 1 || record.maxSyncId > this.lastAppliedSyncId) return;
@@ -422,11 +533,17 @@ export class LearningCore {
   /** Applies newly durable events to derived state once, keyed by journal sequence. */
   private applyAcceptedRecord(record: LearningAcceptedRecord): boolean {
     if (record.seq <= this.appliedSeq) return false;
+    const addedReceipts = this.collectStudyReceipts(
+      record.events,
+      record.syncId,
+      this.studyReceipts,
+    );
     let next = this.state;
     for (const eventRecord of eventRecordsFor(record)) {
       next = reduceEvent(next, eventRecord);
     }
     this.state = next;
+    for (const receipt of addedReceipts) this.studyReceipts.set(receipt.stepId, receipt);
     this.appliedSeq = record.seq;
     this.lastAppliedSyncId = Math.max(this.lastAppliedSyncId, record.syncId);
     this.eventsSinceSnapshot += 1;
@@ -468,7 +585,12 @@ export class LearningCore {
   private async writeAutoSnapshot(seq: number): Promise<void> {
     if (this.snapshotEvery <= 0 || this.eventsSinceSnapshot < this.snapshotEvery) return;
     try {
-      await this.journal.writeSnapshot(seq, serializeState(this.state));
+      await this.journal.writeSnapshot(
+        seq,
+        serializeState(this.state),
+        undefined,
+        studyStepReceiptsForSnapshot(this.studyReceipts),
+      );
       this.eventsSinceSnapshot = 0;
     } catch (error) {
       this.report(error, 'snapshot:auto');
@@ -757,6 +879,18 @@ export class LearningCore {
     );
   }
 
+  commitProgramTransaction(
+    request: SyncTransactionRequest<Record<never, never>, LearningProgramIntent>,
+    context?: SyncTransactionCommitContext,
+  ): Promise<SyncTransactionCommitResult> {
+    return this.commitTransaction(
+      request as SyncTransactionRequest<Record<never, never>, unknown>,
+      context,
+      learningProgramTransaction.responseType,
+      (intent) => validateProgramIntent(this.state, intent),
+    );
+  }
+
   private commitLocalEvent(
     buildEvent: () => LearningJournalEvent,
   ): Promise<SyncTransactionCommitResult> {
@@ -795,6 +929,172 @@ export class LearningCore {
     });
   }
 
+  commitProgramIntent(intent: unknown): Promise<SyncTransactionCommitResult> {
+    return this.commitLocalEvent(() => validateProgramIntent(this.state, intent));
+  }
+
+  /** Current graph fingerprint for a reviewed program document. */
+  programReviewFingerprint(document: ProgramDocument): string {
+    return programReviewFingerprintForState(this.state, document);
+  }
+
+  /**
+   * Applies a program only while the exact graph state captured during review is still current.
+   * The fingerprint check and journal append run inside the same serialized writer command.
+   */
+  commitReviewedProgramIntent(
+    intent: unknown,
+    expectedGraphFingerprint: string,
+  ): Promise<SyncTransactionCommitResult> {
+    if (this.closed) return this.rejectUnavailable('Learning core is closed');
+    if (!this.initializedValue) {
+      return this.rejectUnavailable('Learning core is not initialized');
+    }
+    if (
+      typeof expectedGraphFingerprint !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(expectedGraphFingerprint)
+    ) {
+      return Promise.resolve({
+        status: 'rejected',
+        error: new SyncDomainError({
+          code: 'invalid_request',
+          message: 'Invalid program review fingerprint',
+          domainCode: LEARNING_DOMAIN_CODES.invalidInput,
+        }),
+      });
+    }
+    return this.enqueueCommand(async () => {
+      try {
+        await this.synchronizeJournalState();
+      } catch (error) {
+        this.report(error, 'journal:resync');
+        return {
+          status: 'rejected',
+          error: unavailableError('Learning state could not be synchronized'),
+        };
+      }
+      try {
+        const event = validateProgramIntent(this.state, intent);
+        if (event.type !== 'program.applied') {
+          throw new SyncDomainError({
+            code: 'invalid_request',
+            message: 'Invalid learning program intent',
+            domainCode: LEARNING_DOMAIN_CODES.invalidInput,
+          });
+        }
+        const document: ProgramDocument = {
+          schemaVersion: 1,
+          program: event.payload.program,
+          concepts: event.payload.concepts,
+        };
+        const actual = programReviewFingerprintForState(this.state, document);
+        if (actual !== expectedGraphFingerprint) {
+          return {
+            status: 'rejected',
+            error: new SyncDomainError({
+              code: 'conflict',
+              message: 'The program or graph changed since it was reviewed',
+              domainCode: LEARNING_DOMAIN_CODES.programDrift,
+            }),
+          };
+        }
+        return await this.commitAccepted(null, [event]);
+      } catch (error) {
+        if (error instanceof SyncDomainError) return { status: 'rejected', error };
+        throw error;
+      }
+    });
+  }
+
+  confirmStudyStep(input: ConfirmStudyStepInput): Promise<SyncTransactionCommitResult> {
+    if (this.closed) return this.rejectUnavailable('Learning core is closed');
+    if (!this.initializedValue) {
+      return this.rejectUnavailable('Learning core is not initialized');
+    }
+    return this.enqueueCommand(async () => {
+      try {
+        await this.synchronizeJournalState();
+      } catch (error) {
+        this.report(error, 'journal:resync');
+        return {
+          status: 'rejected',
+          error: unavailableError('Learning state could not be synchronized'),
+        };
+      }
+      const parsed = parseConfirmStudyStepInput(input);
+      if (!parsed.ok) return { status: 'rejected', error: parsed.error };
+      const confirmation = parsed.value;
+      const existing = this.studyReceipts.get(confirmation.stepId);
+      if (existing !== undefined) {
+        if (
+          existing.revision === confirmation.revision &&
+          existing.conceptVersion === confirmation.conceptVersion &&
+          existing.binding === confirmation.binding
+        ) {
+          return { status: 'accepted', syncId: existing.syncId };
+        }
+        return {
+          status: 'rejected',
+          error: new SyncDomainError({
+            code: 'conflict',
+            message: 'Study step was already confirmed with different content',
+            domainCode: LEARNING_DOMAIN_CODES.studyStepConflict,
+          }),
+        };
+      }
+      const concept = this.state.concepts.get(confirmation.attempt.conceptId);
+      if (concept === undefined) {
+        return {
+          status: 'rejected',
+          error: new SyncDomainError({
+            code: 'not_found',
+            message: 'Concept does not exist',
+            domainCode: LEARNING_DOMAIN_CODES.conceptMissing,
+          }),
+        };
+      }
+      if (conceptVersionOf(concept) !== confirmation.conceptVersion) {
+        return {
+          status: 'rejected',
+          error: new SyncDomainError({
+            code: 'conflict',
+            message: 'Study step refers to a stale concept version',
+            domainCode: LEARNING_DOMAIN_CODES.conceptVersionMismatch,
+          }),
+        };
+      }
+      if (confirmation.attempt.mode === 'recall') {
+        const view = deriveConceptView(this.state, concept.id);
+        if (view !== null && !view.unlocked && view.mastery === 'unseen') {
+          return {
+            status: 'rejected',
+            error: new SyncDomainError({
+              code: 'conflict',
+              message: 'Concept prerequisites are not mastered',
+              domainCode: LEARNING_DOMAIN_CODES.conceptLocked,
+            }),
+          };
+        }
+        if (!this.studyEligible(concept.id)) {
+          return {
+            status: 'rejected',
+            error: new SyncDomainError({
+              code: 'conflict',
+              message: 'Concept is not currently eligible for study',
+              domainCode: LEARNING_DOMAIN_CODES.conceptNotEligible,
+            }),
+          };
+        }
+      }
+      const event = buildAttemptRecordedEvent(confirmation.attempt, this.idFactory(), {
+        stepId: confirmation.stepId,
+        stepRevision: confirmation.revision,
+        conceptVersion: confirmation.conceptVersion,
+      });
+      return this.commitAccepted(null, [event]);
+    });
+  }
+
   private async isSessionRetired(clientId: string): Promise<boolean> {
     if (this.closed || !this.initializedValue) return false;
     return this.enqueueCommand(async () => this.journal.isSessionRetired(clientId));
@@ -824,6 +1124,8 @@ export class LearningCore {
       const snapshot = await this.journal.writeSnapshot(
         this.journal.lastSeq,
         serializeState(this.state),
+        undefined,
+        studyStepReceiptsForSnapshot(this.studyReceipts),
       );
       this.eventsSinceSnapshot = 0;
       return snapshot;
@@ -840,11 +1142,13 @@ export class LearningCore {
       await this.synchronizeJournalState();
       await this.journal.flush();
       const seq = this.journal.lastSeq;
+      const stepReceipts = studyStepReceiptsForSnapshot(this.studyReceipts);
       const snapshot: LearningSnapshot = {
         schemaVersion: LEARNING_SNAPSHOT_SCHEMA_VERSION,
         journalSeq: seq,
         maxSyncId: this.journal.maxSyncId,
         state: serializeState(this.state),
+        ...(stepReceipts.length > 0 ? { stepReceipts } : {}),
       };
       return exportLearningBackup({
         dataDir: this.dataDir,

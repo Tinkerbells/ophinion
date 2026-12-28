@@ -1,4 +1,4 @@
-// Shared production-browser fixture for the Practice acceptance suite.
+// Shared production-browser fixture for the chat-first learning acceptance suite.
 // Starts a real loopback daemon on a temporary store; no production fault hooks.
 
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -7,6 +7,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test as base, expect, type Page, type WebSocketRoute } from '@playwright/test';
+import { RUNTIME_PROTOCOL_VERSION } from '../packages/protocol/src/runtime/descriptor';
+
+export { RUNTIME_PROTOCOL_VERSION };
 
 const DAEMON_MAIN = resolve(process.cwd(), 'packages/daemon/dist/runtime/main.js');
 const LISTENING = /listening on ws:\/\/127\.0\.0\.1:(\d+)/;
@@ -25,6 +28,8 @@ export interface JournalAttempt {
   readonly outcome: string;
   readonly selfExplanation?: string;
   readonly sessionId?: string;
+  readonly stepId?: string;
+  readonly stepRevision?: number;
 }
 
 export interface DaemonHandle {
@@ -37,16 +42,22 @@ export interface DaemonHandle {
   dispose(): Promise<void>;
 }
 
+export interface DaemonStartOptions {
+  readonly env?: Readonly<Record<string, string>>;
+}
+
 function spawnDaemon(
   dataDir: string,
   token: string,
   port: number,
+  extraEnv: Readonly<Record<string, string>> = {},
 ): Promise<{ child: ChildProcess; port: number }> {
   return new Promise((resolveStart, rejectStart) => {
     const child = spawn(process.execPath, [DAEMON_MAIN], {
       cwd: process.cwd(),
       env: {
         ...process.env,
+        ...extraEnv,
         OPHINION_DATA_DIR: dataDir,
         OPHINION_DAEMON_HOST: '127.0.0.1',
         OPHINION_DAEMON_PORT: String(port),
@@ -103,13 +114,14 @@ async function stopChild(child: ChildProcess): Promise<void> {
   });
 }
 
-export async function startIsolatedDaemon(): Promise<DaemonHandle> {
+export async function startIsolatedDaemon(options: DaemonStartOptions = {}): Promise<DaemonHandle> {
   const dataDir = await mkdtemp(join(tmpdir(), 'ophinion-practice-'));
   const token = randomBytes(24).toString('base64url');
+  const extraEnv = options.env ?? {};
   let child: ChildProcess;
   let port: number;
   try {
-    const started = await spawnDaemon(dataDir, token, 0);
+    const started = await spawnDaemon(dataDir, token, 0, extraEnv);
     child = started.child;
     port = started.port;
   } catch (error) {
@@ -121,7 +133,7 @@ export async function startIsolatedDaemon(): Promise<DaemonHandle> {
   };
   const restart = async () => {
     await stop();
-    child = (await spawnDaemon(dataDir, token, port)).child;
+    child = (await spawnDaemon(dataDir, token, port, extraEnv)).child;
   };
   return {
     endpoint: `ws://127.0.0.1:${port}`,
@@ -229,7 +241,7 @@ export async function removeConceptFromDaemon(
         requestId: 'helper-hello',
         clientId: 'practice-browser-helper',
         token,
-        protocolVersion: 2,
+        protocolVersion: RUNTIME_PROTOCOL_VERSION,
       }),
     );
   });
@@ -270,15 +282,22 @@ export interface WireFrame {
   readonly [key: string]: unknown;
 }
 
-export interface AttemptRequestSummary {
+export type StudyActionKind = 'start' | 'answer' | 'reveal' | 'skip' | 'confirm' | 'begin';
+
+export interface StudyRequestSummary {
   readonly requestId: string;
-  readonly clientId: string;
-  readonly transactionId: number;
-  readonly conceptId: string;
-  readonly outcome: string;
-  readonly mode: string;
-  readonly selfExplanation?: string;
+  readonly action: 'studyAction' | 'getActiveStudyStep';
+  readonly kind?: StudyActionKind;
+  readonly startAction?: string;
   readonly sessionId?: string;
+  readonly operationId?: string;
+  readonly stepId?: string;
+  readonly revision?: number;
+  readonly outcome?: string;
+  readonly answer?: string;
+  readonly conceptId?: string;
+  readonly modelId?: string;
+  readonly reviewModelId?: string;
 }
 
 export interface ConceptRequestSummary {
@@ -288,24 +307,25 @@ export interface ConceptRequestSummary {
 }
 
 export interface PracticeWire {
-  readonly attemptRequests: AttemptRequestSummary[];
+  readonly studyRequests: StudyRequestSummary[];
   readonly conceptRequests: ConceptRequestSummary[];
-  readonly attemptResponses: WireFrame[];
+  readonly studyResponses: WireFrame[];
   readonly sentAmbiguousResponses: WireFrame[];
   readonly liveUpdates: string[];
   readonly failedReadRequests: string[];
   readonly connections: number[];
-  droppedResponse: WireFrame | null;
+  droppedStudyRequest: StudyRequestSummary | null;
   heldAt: Promise<void>;
   conceptHeldAt: Promise<void>;
-  armResponseHold(): void;
+  armResponseHold(kind?: StudyActionKind): void;
+  armDropStudyRequest(kind?: StudyActionKind): void;
   armConceptHold(): void;
-  armUncertainAttemptResponse(): void;
   armUncertainConceptResponse(): void;
   armReadFailure(count?: number): void;
   suppressLiveUpdates(enabled: boolean): void;
-  waitForAttemptRequest(count?: number): Promise<void>;
+  waitForStudyAction(kind: StudyActionKind, count?: number): Promise<void>;
   waitForConceptRequest(count?: number): Promise<void>;
+  waitForConnections(count: number): Promise<void>;
   waitForHold(): Promise<void>;
   waitForConceptHold(): Promise<void>;
   waitForLiveUpdate(type?: string): Promise<void>;
@@ -325,22 +345,23 @@ export function parseFrame(message: string | Buffer): WireFrame | null {
 }
 
 interface WireState {
-  attemptRequests: AttemptRequestSummary[];
+  studyRequests: StudyRequestSummary[];
   conceptRequests: ConceptRequestSummary[];
-  attemptResponses: WireFrame[];
+  studyRequestIds: Set<string>;
+  studyResponses: WireFrame[];
   sentAmbiguousResponses: WireFrame[];
   liveUpdates: string[];
   failedReadRequests: string[];
-  attemptRequestIds: Set<string>;
   graphRequestIds: Set<string>;
-  holdArmed: boolean;
+  holdKind: StudyActionKind | null;
+  heldRequestId: string | null;
   heldRelease: (() => void) | null;
   heldDrop: (() => void) | null;
-  droppedResponse: WireFrame | null;
+  dropKind: StudyActionKind | null;
+  droppedStudyRequest: StudyRequestSummary | null;
   conceptHoldArmed: boolean;
   conceptHoldRequestId: string | null;
   heldConceptRelease: (() => void) | null;
-  uncertainAttemptArmed: boolean;
   uncertainConceptArmed: boolean;
   failReadsRemaining: number;
   suppressUpdates: boolean;
@@ -357,6 +378,14 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function conceptIdOf(concept: unknown): string {
   if (typeof concept !== 'object' || concept === null || !('id' in concept)) return '';
   return typeof concept.id === 'string' ? concept.id : '';
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined;
 }
 
 function ambiguousTransactionFrame(
@@ -393,23 +422,52 @@ function sendAmbiguous(
   ws.send(JSON.stringify(ambiguous));
 }
 
-function summarizeAttemptRequest(frame: WireFrame): AttemptRequestSummary | null {
+function summarizeStudyRequest(frame: WireFrame): StudyRequestSummary | null {
   const payload = asRecord(frame.payload ?? frame);
   if (!payload) return null;
-  const intent = asRecord(payload.intent);
-  const attempt = asRecord(intent?.attempt);
-  if (!attempt) return null;
+  const envelopeAction = optionalString(payload.action);
+  if (envelopeAction !== 'studyAction' && envelopeAction !== 'getActiveStudyStep') return null;
+  const args = asRecord(payload.args) ?? {};
+  const rawKind = optionalString(args.kind);
+  const kind =
+    rawKind === 'start' ||
+    rawKind === 'answer' ||
+    rawKind === 'reveal' ||
+    rawKind === 'skip' ||
+    rawKind === 'confirm' ||
+    rawKind === 'begin'
+      ? rawKind
+      : undefined;
   return {
     requestId: String(payload.requestId ?? ''),
-    clientId: String(payload.clientId ?? ''),
-    transactionId: Number(payload.transactionId ?? 0),
-    conceptId: String(attempt.conceptId ?? ''),
-    outcome: String(attempt.outcome ?? ''),
-    mode: String(attempt.mode ?? ''),
-    ...(typeof attempt.selfExplanation === 'string'
-      ? { selfExplanation: attempt.selfExplanation }
+    action: envelopeAction,
+    ...(kind !== undefined ? { kind } : {}),
+    ...(optionalString(args.action) !== undefined
+      ? { startAction: optionalString(args.action) }
       : {}),
-    ...(typeof attempt.sessionId === 'string' ? { sessionId: attempt.sessionId } : {}),
+    ...(optionalString(args.sessionId) !== undefined
+      ? { sessionId: optionalString(args.sessionId) }
+      : {}),
+    ...(optionalString(args.operationId) !== undefined
+      ? { operationId: optionalString(args.operationId) }
+      : {}),
+    ...(optionalString(args.stepId) !== undefined ? { stepId: optionalString(args.stepId) } : {}),
+    ...(optionalNumber(args.revision) !== undefined
+      ? { revision: optionalNumber(args.revision) }
+      : {}),
+    ...(optionalString(args.outcome) !== undefined
+      ? { outcome: optionalString(args.outcome) }
+      : {}),
+    ...(optionalString(args.answer) !== undefined ? { answer: optionalString(args.answer) } : {}),
+    ...(optionalString(args.conceptId) !== undefined
+      ? { conceptId: optionalString(args.conceptId) }
+      : {}),
+    ...(optionalString(args.modelId) !== undefined
+      ? { modelId: optionalString(args.modelId) }
+      : {}),
+    ...(optionalString(args.reviewModelId) !== undefined
+      ? { reviewModelId: optionalString(args.reviewModelId) }
+      : {}),
   };
 }
 
@@ -432,6 +490,36 @@ function handleConceptRequest(state: WireState, ws: WebSocketRoute, frame: WireF
   if (!state.uncertainConceptArmed) return false;
   state.uncertainConceptArmed = false;
   sendAmbiguous(state, ws, 'learning.graph.transaction.response', requestId, transactionId);
+  return true;
+}
+
+function handleStudyRequest(
+  state: WireState,
+  ws: WebSocketRoute,
+  server: WebSocketRoute,
+  frame: WireFrame,
+  message: string | Buffer,
+): boolean {
+  const summary = summarizeStudyRequest(frame);
+  if (!summary) return false;
+  state.studyRequestIds.add(summary.requestId);
+  state.studyRequests.push(summary);
+  if (summary.action === 'studyAction' && summary.kind === state.dropKind) {
+    state.dropKind = null;
+    state.droppedStudyRequest = summary;
+    // Drop the request before the daemon sees it and tear the page socket down: the outcome is
+    // unresolved on both sides until the client reconciles.
+    void ws.close({ code: 1011, reason: 'request lost before acknowledgement' });
+    return true;
+  }
+  if (
+    summary.action === 'studyAction' &&
+    summary.kind === state.holdKind &&
+    state.heldRequestId === null
+  ) {
+    state.heldRequestId = summary.requestId;
+  }
+  server.send(message);
   return true;
 }
 
@@ -465,14 +553,10 @@ function handlePageMessage(
     server.send(message);
     return;
   }
-  if (frame.type === 'learning.attempts.transaction.request') {
-    const summary = summarizeAttemptRequest(frame);
-    if (summary) {
-      state.attemptRequestIds.add(summary.requestId);
-      state.attemptRequests.push(summary);
-    }
-    server.send(message);
-    return;
+  const envelope = asRecord(frame.payload ?? frame);
+  const envelopeAction = envelope ? optionalString(envelope.action) : undefined;
+  if (envelopeAction === 'studyAction' || envelopeAction === 'getActiveStudyStep') {
+    if (handleStudyRequest(state, ws, server, frame, message)) return;
   }
   if (frame.type === 'learning.graph.transaction.request') {
     if (!handleConceptRequest(state, ws, frame)) server.send(message);
@@ -486,37 +570,25 @@ function handlePageMessage(
 }
 
 function isLiveUpdate(type: string | undefined): type is string {
-  return typeof type === 'string' && type.startsWith('learning.') && type.endsWith('.update');
+  return typeof type === 'string' && type.endsWith('.update');
 }
 
-function handleAttemptResponse(
+function handleStudyResponse(
   state: WireState,
   ws: WebSocketRoute,
   message: string | Buffer,
   frame: WireFrame,
 ): boolean {
-  const payload = asRecord(frame.payload);
+  const payload = asRecord(frame.payload ?? frame);
   if (!payload) return false;
   const requestId = String(payload.requestId ?? '');
-  if (!state.attemptRequestIds.has(requestId)) return false;
-  state.attemptResponses.push(frame);
-  if (state.uncertainAttemptArmed) {
-    state.uncertainAttemptArmed = false;
-    sendAmbiguous(
-      state,
-      ws,
-      frame.type ?? 'learning.attempts.transaction.response',
-      requestId,
-      payload.transactionId,
-    );
-    return true;
-  }
-  if (!state.holdArmed) return false;
-  state.holdArmed = false;
+  if (!state.studyRequestIds.has(requestId)) return false;
+  state.studyResponses.push(frame);
+  if (state.heldRequestId !== requestId) return false;
+  state.heldRequestId = null;
+  state.holdKind = null;
   state.heldRelease = () => ws.send(message);
   state.heldDrop = () => {
-    state.droppedResponse = frame;
-    // Deliver the daemon acknowledgement to nobody and tear the page socket down.
     void ws.close({ code: 1011, reason: 'acknowledgement lost' });
   };
   state.resolveHold();
@@ -529,7 +601,7 @@ function handleConceptResponse(
   message: string | Buffer,
   frame: WireFrame,
 ): boolean {
-  const payload = asRecord(frame.payload);
+  const payload = asRecord(frame.payload ?? frame);
   if (!payload) return false;
   const requestId = String(payload.requestId ?? '');
   if (!state.graphRequestIds.has(requestId) || state.conceptHoldRequestId !== requestId) {
@@ -553,10 +625,7 @@ function handleServerMessage(state: WireState, ws: WebSocketRoute, message: stri
     if (!state.suppressUpdates) ws.send(message);
     return;
   }
-  if (
-    frame.type === 'learning.attempts.transaction.response' &&
-    handleAttemptResponse(state, ws, message, frame)
-  ) {
+  if (frame.type === 'llm.settings.response' && handleStudyResponse(state, ws, message, frame)) {
     return;
   }
   if (
@@ -574,22 +643,23 @@ export async function routePracticeWire(page: Page): Promise<PracticeWire> {
   const { promise: heldAt, resolve: resolveHold } = Promise.withResolvers<void>();
   const { promise: conceptHeldAt, resolve: resolveConceptHold } = Promise.withResolvers<void>();
   const state: WireState = {
-    attemptRequests: [],
+    studyRequests: [],
     conceptRequests: [],
-    attemptResponses: [],
+    studyRequestIds: new Set<string>(),
+    studyResponses: [],
     sentAmbiguousResponses: [],
     liveUpdates: [],
     failedReadRequests: [],
-    attemptRequestIds: new Set<string>(),
     graphRequestIds: new Set<string>(),
-    holdArmed: false,
+    holdKind: null,
+    heldRequestId: null,
     heldRelease: null,
     heldDrop: null,
-    droppedResponse: null,
+    dropKind: null,
+    droppedStudyRequest: null,
     conceptHoldArmed: false,
     conceptHoldRequestId: null,
     heldConceptRelease: null,
-    uncertainAttemptArmed: false,
     uncertainConceptArmed: false,
     failReadsRemaining: 0,
     suppressUpdates: false,
@@ -605,29 +675,30 @@ export async function routePracticeWire(page: Page): Promise<PracticeWire> {
   });
 
   return {
-    attemptRequests: state.attemptRequests,
+    studyRequests: state.studyRequests,
     conceptRequests: state.conceptRequests,
-    attemptResponses: state.attemptResponses,
+    studyResponses: state.studyResponses,
     sentAmbiguousResponses: state.sentAmbiguousResponses,
     liveUpdates: state.liveUpdates,
     failedReadRequests: state.failedReadRequests,
     connections,
-    get droppedResponse() {
-      return state.droppedResponse;
+    get droppedStudyRequest() {
+      return state.droppedStudyRequest;
     },
-    set droppedResponse(value: WireFrame | null) {
-      state.droppedResponse = value;
+    set droppedStudyRequest(value: StudyRequestSummary | null) {
+      state.droppedStudyRequest = value;
     },
     heldAt,
     conceptHeldAt,
-    armResponseHold: () => {
-      state.holdArmed = true;
+    armResponseHold: (kind = 'confirm') => {
+      state.holdKind = kind;
+      state.heldRequestId = null;
+    },
+    armDropStudyRequest: (kind = 'confirm') => {
+      state.dropKind = kind;
     },
     armConceptHold: () => {
       state.conceptHoldArmed = true;
-    },
-    armUncertainAttemptResponse: () => {
-      state.uncertainAttemptArmed = true;
     },
     armUncertainConceptResponse: () => {
       state.uncertainConceptArmed = true;
@@ -638,14 +709,25 @@ export async function routePracticeWire(page: Page): Promise<PracticeWire> {
     suppressLiveUpdates: (enabled) => {
       state.suppressUpdates = enabled;
     },
-    waitForAttemptRequest: async (count = 1) => {
+    waitForStudyAction: async (kind, count = 1) => {
       await expect
-        .poll(() => state.attemptRequests.length, { timeout: 15_000 })
+        .poll(
+          () =>
+            state.studyRequests.filter(
+              (entry) => entry.action === 'studyAction' && entry.kind === kind,
+            ).length,
+          { timeout: 15_000 },
+        )
         .toBeGreaterThanOrEqual(count);
     },
     waitForConceptRequest: async (count = 1) => {
       await expect
         .poll(() => state.conceptRequests.length, { timeout: 15_000 })
+        .toBeGreaterThanOrEqual(count);
+    },
+    waitForConnections: async (count) => {
+      await expect
+        .poll(() => connections.length, { timeout: 20_000 })
         .toBeGreaterThanOrEqual(count);
     },
     waitForHold: async () => {

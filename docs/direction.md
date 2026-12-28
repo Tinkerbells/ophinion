@@ -50,6 +50,27 @@ different ways to create or extend the same loop.
 Poorly understood material does not get a longer interval: it goes into re-explanation and
 prerequisite checks.
 
+## Agent-led learning in chat
+
+With tutoring enabled, the learner describes a goal or asks a question. The tutor decides when
+it needs clarification, a diagnostic, an explanation or another attempt. It reads eligible work
+and proposes a path through the graph using granted tools. The learner reviews consequential
+changes in the conversation: agreeing to generate a program does not apply it. The core validates
+prerequisites, owns scheduling and records only confirmed ratings.
+
+A session puts one question in front of the learner. When there is a useful choice, suggest a
+next task and a small number of alternatives with reasons, rather than a curriculum browser.
+For new material, work an example, remove support gradually and vary the problem. For a due
+review, ask before explaining. In practice, show the reasoning even after a correct choice;
+check the justification separately when it matters. In a test, show answered and unanswered
+counts and withhold solutions and verdicts until submission. Daily effort, demonstrated mastery
+and any forecast are different measures. See the [Math Academy walkthrough](math-academy.md).
+
+The tutor can compose explanations, math, code, diagrams and interactive questions in a message.
+The learner can change a choice before submission, ask a side question and return to the same
+work. Submission continues the lesson without a separate grading command. A one-off exercise
+can be solved unseen; admitting it to the reusable question bank is a separate decision.
+
 ## Plugin-first
 
 The app is clay: a small core plus one plugin contract. First-party and third-party
@@ -60,11 +81,13 @@ There is no separate "extensions" category for in-house features.
   daily plan, the graph and its integrity, secrets and LLM access, storage, transport, plugin host.
 - **A plugin proposes, the core records.** A plugin does not rewrite history or silently replace
   the scheduler.
-- **With all plugins disabled, the app remains a working trainer:**
-  manual graph, manual questions, repetitions, attempt statistics.
+- **With all plugins disabled and no model configured, the app remains a working trainer.**
+  A learner can create a first concept in chat, check prior knowledge, recall, reveal a reference,
+  assess the answer, confirm progress and return for scheduled reviews.
 - **Three plugin environments:** shared part (contract), server side (daemon), client side (native
-  React Native components in each connected client). A plugin does not ship an abstract UI description;
-  it registers real components; no per-plugin build of the app is needed.
+  React Native components in each connected client). Plugins register real components; no
+  per-plugin build of the app is needed. A tutor can select and combine those components as data.
+  Generated material never installs a plugin, defines a trusted action or inherits plugin privileges.
 - **Trust model:** plugins are trusted, not sandboxed. Installing or updating one that requires new
   capabilities happens only after explicit consent. This is a deliberate price for rich UI and
   a native stack.
@@ -94,16 +117,22 @@ while product screens and panels may come from plugins.
 ### Application shell
 
 The primary frame is a familiar AI workspace: a collapsible leading sidebar with new session,
-search, session history and navigation; a flexible central workspace that hosts the active learning
-session (transcript and bottom composer) and other learning screens; and an optional trailing
+search, session history and navigation; a central chat workspace for study and diagnostics;
+and an optional trailing
 context pane on wide viewports. Compact viewports show one active pane, with the sidebar and
 context pane presented as overlays.
 
 The shell is core, not a plugin; product screens and plugin panels fill its regions through the
 public slot contract. Model and reasoning selection belongs to the session composer or top bar and
-binds to the active session rather than a global default. The shell serves the learning loop:
-a chat session is a working surface, not a separate product, and must still lead to concepts,
-questions, evidence and repetitions.
+binds to the active session rather than a global default. Graph and Settings are optional supporting
+surfaces. Practice and placement are actions in chat, not separate destinations.
+
+Keep the question, response and feedback in the transcript. Use one composer for free text.
+Make its destination clear at submission without a permanent Answer/Ask switch, tutor toolbar
+or separate task panel. Keep both drafts when asking for help. Keep one primary action visible
+at a time, including on short screens. Manual actions and slash shortcuts remain available in
+chat without model calls. Only explicit confirmation of a rating records evidence. Reading,
+asking, revealing a reference, skipping and model suggestions never grant credit.
 
 ## Client and synchronization
 
@@ -130,8 +159,12 @@ questions, evidence and repetitions.
 - Goals, materials (textbooks, documents, web pages), chat → concept graph with prerequisites;
   manual graph editing.
 - Diagnostics (placement) and mastery states distinguishable from "just looked at it".
-- Sessions: recall, explain, code-reading (quizzes on code comprehension — predicting output or
-  execution order, without running code), optional multiple choice.
+- Agent-led sessions and manual study in chat: recall, explanation, code reading without
+  execution, choice and structured responses, guided practice and deferred-feedback tests.
+- Native learning widgets from a bounded catalog, with specialized widgets available on demand.
+- **Scope amendment: optional interactive demonstrations.** A learner may open a generated
+  illustration in isolation, with a readable alternative wherever isolation is unavailable.
+  Illustrations cannot run learner submissions, assess answers or modify learning state.
 - Spaced repetition, re-explanation for poorly understood material, daily plan.
 - Application shell: collapsible sidebar with navigation, search and session history; central
   session workspace with transcript, bottom composer and per-session model selection; optional
@@ -142,8 +175,9 @@ questions, evidence and repetitions.
 
 ## Out of v1
 
-- Code execution for learning exercises, runners, sandboxes, an editor and console inside the app;
-  the app runs no user or exercise code itself. Model tool use is limited to granted web, MCP,
+- Running learner or exercise code, general-purpose runners, an editor or console inside the app.
+  The only generated-code exception is an isolated illustrative demonstration, never code in
+  ordinary messages or assessed work. Model tool use is limited to granted web, MCP,
   core/plugin and harness tools under explicit permission policies.
 - Built-in browser automation broker/host and `browser_*` tools; browser use is available only
   through a user-configured MCP server or harness-native tooling, and a built-in browser broker is

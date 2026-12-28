@@ -33,7 +33,9 @@ vi.mock('@ophinion/ui', async () => {
   const safeReason = await import('../../../../packages/ui/src/components/ui/shell/safe-reason');
   const attachmentUri =
     await import('../../../../packages/ui/src/components/ui/shell/composer-attachment-uri');
-  return { ...registry, ...safeReason, ...attachmentUri };
+  const slashCommands =
+    await import('../../../../packages/ui/src/components/ui/shell/slash-commands');
+  return { ...registry, ...safeReason, ...attachmentUri, ...slashCommands };
 });
 
 const flush = async (turns = 12): Promise<void> => {

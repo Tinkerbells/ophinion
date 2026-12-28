@@ -199,6 +199,7 @@ export interface TextProps {
   ink?: string;
   variant?: TextVariant;
   muted?: boolean;
+  numberOfLines?: number;
   /** Constrains body copy to the reading measure declared in tokens. */
   measure?: boolean;
 }
@@ -212,6 +213,7 @@ export function Text({
   children,
   variant = 'body',
   muted = false,
+  numberOfLines,
   measure = false,
   focusOnMount: focus = false,
   ink,
@@ -220,12 +222,15 @@ export function Text({
     <NativeText
       ref={focus ? focusOnMount : undefined}
       accessible={focus || undefined}
+      numberOfLines={numberOfLines}
       role={
         variant === 'title' || variant === 'pageTitle' || variant === 'sectionTitle'
           ? 'heading'
           : undefined
       }
-      className={[muted ? 'text-foregroundMuted' : 'text-foreground', 'break-words'].join(' ')}
+      className={[muted ? 'text-foregroundMuted' : 'text-foreground', 'min-w-0 break-words'].join(
+        ' ',
+      )}
       style={[
         TEXT_VARIANT_STYLES[variant],
         measure && measureStyle(variant),

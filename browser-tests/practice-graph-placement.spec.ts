@@ -10,19 +10,32 @@ import {
   test,
 } from './practice-fixtures';
 import {
+  answerField,
   chooseAssessment,
-  connectDaemon,
+  chooseIntent,
+  chooseStudyAction,
+  closePlacementPicker,
+  closeStudyActions,
+  confirmOutcomeButton,
+  connectGraphDaemon,
   controlHeight,
   controlWidth,
   DARK_SURFACE,
   expectNoHorizontalScroll,
+  latestStudyCard,
   LIGHT_SURFACE,
-  planRow,
+  openDestination,
+  openPlacementPicker,
+  openStudyActions,
+  placementRow,
+  revealReference,
+  selectPlacementConcept,
+  sendAnswerButton,
+  studyActionButton,
+  studyActionsDialog,
   surfaceBackground,
   tabTo,
 } from './practice-helpers';
-
-type LearningDestination = 'Graph' | 'Placement' | 'Practice';
 
 interface ConceptValues {
   readonly title: string;
@@ -40,22 +53,6 @@ interface ConceptUpsertRecord {
 async function openGraph(page: Page): Promise<void> {
   await page.goto('/graph');
   await expect(page.getByRole('heading', { name: 'Graph', exact: true })).toBeVisible();
-}
-
-async function openPlacement(page: Page): Promise<void> {
-  await page.goto('/placement');
-  await expect(page.getByRole('heading', { name: 'Placement', exact: true })).toBeVisible();
-}
-
-async function switchDestination(page: Page, label: LearningDestination): Promise<void> {
-  const showSidebar = page.getByRole('button', { name: 'Show sidebar', exact: true });
-  if (await showSidebar.isVisible()) {
-    await showSidebar.click();
-  }
-  const destination = page.getByRole('button', { name: label, exact: true });
-  await expect(destination).toBeVisible();
-  await destination.click();
-  await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
 }
 
 async function fillConceptForm(page: Page, values: ConceptValues): Promise<void> {
@@ -89,35 +86,6 @@ async function openConceptEditor(page: Page, title: string): Promise<void> {
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('heading', { name: 'Edit concept', exact: true })).toBeVisible();
-}
-
-function placementRow(page: Page, title: string, mastery = 'Unseen') {
-  return page.getByRole('button', { name: `${title} — ${mastery}`, exact: true });
-}
-
-async function selectPlacementConcept(
-  page: Page,
-  title: string,
-  mastery = 'Unseen',
-): Promise<void> {
-  const row = placementRow(page, title, mastery);
-  await expect(row).toBeVisible();
-  await row.click();
-  const heading = page.getByRole('heading', { name: title, exact: true });
-  await expect(heading).toBeVisible();
-  await expect(heading).toBeFocused();
-}
-
-function placementExplanationField(page: Page) {
-  return page.getByRole('textbox', { name: 'Your explanation (optional)', exact: true });
-}
-
-function savePlacementButton(page: Page) {
-  return page.getByRole('button', { name: 'Save placement', exact: true });
-}
-
-function placementSavedHeading(page: Page) {
-  return page.getByRole('heading', { name: 'Placement saved', exact: true });
 }
 
 function alertWith(page: Page, text: string) {
@@ -169,6 +137,10 @@ async function readRemovedConceptIds(dataDir: string): Promise<string[]> {
   return ids;
 }
 
+async function switchToSession(page: Page): Promise<void> {
+  await openDestination(page, 'Session workspace');
+}
+
 test('graph connects on request, creates and edits concepts, and keeps stable identity', async ({
   page,
   daemon,
@@ -184,7 +156,7 @@ test('graph connects on request, creates and edits concepts, and keeps stable id
 
   // Opening Graph never connects on its own.
   observation.expectSilent();
-  await connectDaemon(page, daemon.endpoint, daemon.token);
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   expect(wire.connections).toHaveLength(1);
 
   const emptyHeading = page.getByRole('heading', {
@@ -295,7 +267,7 @@ test('graph rejects prerequisite cycles with the draft kept, refuses removal wit
   await page.setViewportSize({ width: 1280, height: 800 });
   await openGraph(page);
   const baseOrigin = new URL(page.url()).origin;
-  await connectDaemon(page, daemon.endpoint, daemon.token);
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   await createGraphConcept(page, first);
   await createGraphConcept(page, second);
 
@@ -399,7 +371,7 @@ test('graph rejects prerequisite cycles with the draft kept, refuses removal wit
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
 });
 
-test('shared connection keeps confirmed data across Graph, Placement and Practice and disconnects everywhere', async ({
+test('shared connection keeps confirmed data across Graph and in-chat study and disconnects everywhere', async ({
   page,
   daemon,
 }) => {
@@ -415,61 +387,77 @@ test('shared connection keeps confirmed data across Graph, Placement and Practic
   await openGraph(page);
   const baseOrigin = new URL(page.url()).origin;
   observation.expectSilent();
-  await connectDaemon(page, daemon.endpoint, daemon.token);
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   expect(wire.connections).toHaveLength(1);
   await createGraphConcept(page, concept);
 
-  await switchDestination(page, 'Placement');
-  await expect(
-    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
-  ).toBeVisible();
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await switchToSession(page);
+  expect(wire.connections).toHaveLength(1);
+  await openPlacementPicker(page);
   await expect(page.getByRole('button', { name: 'Connect', exact: true })).toHaveCount(0);
   await expect(placementRow(page, concept.title)).toBeVisible();
-  expect(wire.connections).toHaveLength(1);
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
 
-  await selectPlacementConcept(page, concept.title);
+  const heading = await selectPlacementConcept(page, concept.title);
+  await expect(heading).toBeFocused();
+  await expect(
+    page.getByRole('radiogroup', { name: 'Self-assessment', exact: true }),
+  ).toBeVisible();
   await chooseAssessment(page, 'Partial');
-  await savePlacementButton(page).click();
-  await expect(placementSavedHeading(page)).toBeVisible();
-  await expect(page.getByText('Updated progress', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Back to concepts', exact: true }).click();
-  await expect(placementRow(page, concept.title, 'Learning')).toBeVisible();
+  await confirmOutcomeButton(page).click();
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
+  await expect(latestStudyCard(page).getByText('Partial', { exact: true }).first()).toBeVisible();
+  await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(1);
+  const attempt = (await readAttempts(daemon.dataDir))[0];
+  expect(attempt).toMatchObject({
+    conceptId: expect.any(String),
+    mode: 'diagnostic',
+    outcome: 'partial',
+  });
   expect(wire.connections).toHaveLength(1);
 
-  await switchDestination(page, 'Practice');
-  const row = planRow(page, 1, concept.title);
-  await expect(row).toBeVisible();
-  await expect(row).toContainText('Relearn');
-  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
-  expect(wire.connections).toHaveLength(1);
+  await openPlacementPicker(page);
+  await expect(placementRow(page, concept.title, 'Learning')).toBeVisible();
+  await closePlacementPicker(page);
+  await chooseStudyAction(page, 'Next');
+  const relearnCard = latestStudyCard(page);
+  await expect(
+    relearnCard.getByRole('heading', { name: concept.title, exact: true }),
+  ).toBeVisible();
+  await expect(relearnCard.getByText('Relearn', { exact: true })).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
+
+  await openDestination(page, 'Graph');
+  await expect(
+    page.getByRole('main').getByRole('button', { name: concept.title, exact: true }),
+  ).toBeVisible();
+  expect(wire.connections).toHaveLength(1);
 
   // Disconnecting in one destination clears the connection and confirmed data for all of them.
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Connect to your daemon', exact: true }),
+  ).toBeVisible();
   const requestsAfterDisconnect = observation.serviceRequests.length;
   const socketsAfterDisconnect = observation.sockets.length;
 
-  await switchDestination(page, 'Graph');
+  await openDestination(page, 'Session workspace');
+  const disconnectedNotice = page
+    .getByRole('alert')
+    .filter({ hasText: 'Disconnected' })
+    .or(page.getByRole('button', { name: /^Connect( to daemon)?$/ }));
+  await expect(disconnectedNotice.first()).toBeVisible();
   await expect(
-    page.getByRole('heading', { name: 'Connect to your daemon', exact: true }),
-  ).toBeVisible();
-  await expect(page.getByText('Disconnected', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: concept.title, exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
-  await expect(page.getByLabel('Access token', { exact: true })).toHaveValue('');
-
-  await switchDestination(page, 'Placement');
-  await expect(
-    page.getByRole('heading', { name: 'Connect to your daemon', exact: true }),
-  ).toBeVisible();
-  await expect(placementRow(page, concept.title)).toHaveCount(0);
-  await expect(
-    page.getByRole('heading', { name: 'No concepts to place yet', exact: true }),
+    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
   ).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Answer', exact: true })).toHaveCount(0);
+
+  await openDestination(page, 'Graph');
+  await expect(page.getByText('Disconnected', { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole('main').getByRole('button', { name: concept.title, exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByLabel('Access token', { exact: true })).toHaveValue('');
 
   expect(wire.connections).toHaveLength(1);
   expect(observation.serviceRequests).toHaveLength(requestsAfterDisconnect);
@@ -495,133 +483,135 @@ test('placement validates assessment, reveals references and records mastery out
   };
   const incorrect = {
     title: 'Incorrect placement concept',
-    description: 'Incorrect reference',
     topic: 'logic',
   };
+  const explanation = 'Posterior equals likelihood times prior over evidence.';
 
   await page.setViewportSize({ width: 1280, height: 800 });
-  await openPlacement(page);
+  await openGraph(page);
   const baseOrigin = new URL(page.url()).origin;
   observation.expectSilent();
-  await connectDaemon(page, daemon.endpoint, daemon.token);
-  const emptyHeading = page.getByRole('heading', {
-    name: 'No concepts to place yet',
-    exact: true,
-  });
-  await expect(emptyHeading).toBeVisible();
-  await expect(emptyHeading).toBeFocused();
-
-  await switchDestination(page, 'Graph');
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   await createGraphConcept(page, known);
   await createGraphConcept(page, partial);
   await createGraphConcept(page, incorrect);
   const conceptIds = await readConceptIds(daemon.dataDir);
   expect(conceptIds).toHaveLength(3);
 
-  await switchDestination(page, 'Placement');
-  await expect(
-    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
-  ).toBeVisible();
+  await switchToSession(page);
+  await openPlacementPicker(page);
   await expect(page.getByText('algebra', { exact: true })).toBeVisible();
   await expect(page.getByText('geometry', { exact: true })).toBeVisible();
   await expect(page.getByText('logic', { exact: true })).toBeVisible();
-  await expect(page.getByText('Mastery: Unseen · Topic: algebra', { exact: true })).toBeVisible();
+  await expect(placementRow(page, known.title)).toBeVisible();
+  await expect(placementRow(page, partial.title)).toBeVisible();
+  await expect(placementRow(page, incorrect.title)).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
 
-  // Selecting and leaving records nothing.
+  // Selecting and leaving records nothing; finishing keeps the unfinished step resumable.
   await selectPlacementConcept(page, known.title);
-  await page.getByRole('button', { name: 'Back to concepts', exact: true }).click();
   await expect(
-    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
+    page.getByRole('radiogroup', { name: 'Self-assessment', exact: true }),
   ).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
-
-  await selectPlacementConcept(page, known.title);
-  await expect(page.getByText(known.description, { exact: true })).toHaveCount(0);
-  const explanationField = placementExplanationField(page);
-  await explanationField.fill('Posterior equals likelihood times prior over evidence.');
-  await page.getByRole('button', { name: 'Reveal reference', exact: true }).click();
-  await expect(page.getByText(known.description, { exact: true })).toBeVisible();
-  await expect(explanationField).toHaveValue(
-    'Posterior equals likelihood times prior over evidence.',
-  );
+  await latestStudyCard(page).getByRole('button', { name: 'Finish', exact: true }).click();
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
+  const continueButton = studyActionButton(page, 'Continue');
+  await expect(continueButton).toBeVisible();
+  await continueButton.click();
+  const resumedCard = latestStudyCard(page);
+  const knownHeading = resumedCard.getByRole('heading', { name: known.title, exact: true });
+  await expect(knownHeading).toBeVisible();
+  await expect(knownHeading).toBeFocused();
+  await expect(page.getByText(known.description, { exact: true })).toHaveCount(0);
+  await chooseIntent(page, 'Answer');
+  const answerInput = answerField(page);
+  await expect(answerInput).toBeVisible();
+  await answerInput.fill(explanation);
+  await revealReference(page);
+  await expect(page.getByText(known.description, { exact: true })).toBeVisible();
+  await expect(answerField(page)).toHaveValue(explanation);
+  expect(await readAttempts(daemon.dataDir)).toEqual([]);
+  await sendAnswerButton(page).click();
+  await expect(confirmOutcomeButton(page)).toBeVisible();
+  await expect(latestStudyCard(page).getByText(explanation, { exact: true })).toBeVisible();
 
-  // Missing assessment blocks saving without losing the explanation.
-  await savePlacementButton(page).click();
-  await expect(alertWith(page, 'Choose a self-assessment before saving.')).toContainText(
-    'Choose correct, partial or incorrect before saving.',
-  );
-  await expect(explanationField).toHaveValue(
-    'Posterior equals likelihood times prior over evidence.',
-  );
+  // Missing assessment blocks confirmation without losing the explanation.
+  await confirmOutcomeButton(page).click();
+  await expect(
+    page.getByText('Choose an assessment before confirming.', { exact: true }),
+  ).toBeVisible();
+  await expect(latestStudyCard(page).getByText(explanation, { exact: true })).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
 
   await chooseAssessment(page, 'Correct');
-  await savePlacementButton(page).click();
-  const savedKnown = placementSavedHeading(page);
-  await expect(savedKnown).toBeVisible();
-  await expect(savedKnown).toBeFocused();
-  await expect(page.getByText('Saved', { exact: true })).toBeVisible();
-  await expect(page.getByText('Correct', { exact: true }).first()).toBeVisible();
-  await expect(
-    page.getByText('Mastery: Mastered (by diagnostic) · Topic: algebra', { exact: true }),
-  ).toBeVisible();
+  await confirmOutcomeButton(page).click();
+  const completedKnown = latestStudyCard(page);
+  await expect(completedKnown.getByText('Correct', { exact: true }).first()).toBeVisible();
+  await expect(completedKnown.getByRole('button', { name: 'Continue', exact: true })).toBeVisible();
+  await expect(completedKnown.getByRole('button', { name: 'Finish', exact: true })).toBeVisible();
   await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(1);
   const firstAttempt = (await readAttempts(daemon.dataDir))[0];
   expect(firstAttempt).toMatchObject({
     conceptId: conceptIds[0],
     mode: 'diagnostic',
     outcome: 'correct',
-    selfExplanation: 'Posterior equals likelihood times prior over evidence.',
+    selfExplanation: explanation,
+    stepId: expect.any(String),
+    conceptVersion: expect.any(String),
   });
   expect(firstAttempt?.attemptId).toBeTruthy();
   expect(firstAttempt?.sessionId).toBeTruthy();
 
-  await page.getByRole('button', { name: 'Diagnose another', exact: true }).click();
-  await expect(
-    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
-  ).toBeVisible();
+  await openPlacementPicker(page);
   await expect(placementRow(page, known.title, 'Mastered')).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
 
+  // Optional diagnostic explanation: confirmation works without entering text.
   await selectPlacementConcept(page, partial.title);
   await chooseAssessment(page, 'Partial');
-  await savePlacementButton(page).click();
-  await expect(placementSavedHeading(page)).toBeVisible();
-  await expect(
-    page.getByText('Mastery: Learning · Re-explanation required · Topic: geometry', {
-      exact: true,
-    }),
-  ).toBeVisible();
+  await confirmOutcomeButton(page).click();
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
+  await expect(latestStudyCard(page).getByText('Partial', { exact: true }).first()).toBeVisible();
   await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(2);
   expect((await readAttempts(daemon.dataDir))[1]).toMatchObject({
     conceptId: conceptIds[1],
     mode: 'diagnostic',
     outcome: 'partial',
   });
-  await page.getByRole('button', { name: 'Back to concepts', exact: true }).click();
+  expect((await readAttempts(daemon.dataDir))[1]?.selfExplanation).toBeUndefined();
+
+  await openPlacementPicker(page);
   await expect(placementRow(page, partial.title, 'Learning')).toBeVisible();
-  await expect(
-    page.getByText('Mastery: Learning · Topic: geometry', { exact: true }),
-  ).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toHaveLength(2);
 
+  // Missing references stay explicit and revealing records no attempt.
   await selectPlacementConcept(page, incorrect.title);
-  await chooseAssessment(page, 'Incorrect');
-  await savePlacementButton(page).click();
-  await expect(placementSavedHeading(page)).toBeVisible();
+  await expect(page.getByText('No reference provided for this concept.')).toHaveCount(0);
+  await revealReference(page);
   await expect(
-    page.getByText('Mastery: Learning · Re-explanation required · Topic: logic', { exact: true }),
+    page.getByText('No reference provided for this concept.', { exact: true }),
   ).toBeVisible();
+  await chooseAssessment(page, 'Incorrect');
+  await confirmOutcomeButton(page).click();
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
+  await expect(latestStudyCard(page).getByText('Incorrect', { exact: true }).first()).toBeVisible();
   await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(3);
   expect((await readAttempts(daemon.dataDir))[2]).toMatchObject({
     conceptId: conceptIds[2],
     mode: 'diagnostic',
     outcome: 'incorrect',
   });
-  await page.getByRole('button', { name: 'Diagnose another', exact: true }).click();
+  await openPlacementPicker(page);
   await expect(placementRow(page, incorrect.title, 'Learning')).toBeVisible();
+  expect(await readAttempts(daemon.dataDir)).toHaveLength(3);
+  await closePlacementPicker(page);
+
+  // Partial or incorrect diagnostics schedule relearning without premature credit.
+  await chooseStudyAction(page, 'Next');
+  const relearnCard = latestStudyCard(page);
+  await expect(relearnCard.getByText('Relearn', { exact: true })).toBeVisible();
+  await expect(relearnCard.getByRole('button', { name: 'Begin', exact: true })).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toHaveLength(3);
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
 });
@@ -641,35 +631,32 @@ test('placement disables duplicate submissions while the diagnostic attempt is p
   await page.setViewportSize({ width: 1280, height: 800 });
   await openGraph(page);
   const baseOrigin = new URL(page.url()).origin;
-  await connectDaemon(page, daemon.endpoint, daemon.token);
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   await createGraphConcept(page, concept);
-  await switchDestination(page, 'Placement');
+  await switchToSession(page);
+  await openPlacementPicker(page);
   await selectPlacementConcept(page, concept.title);
-  await placementExplanationField(page).fill('Duplicate draft');
   await chooseAssessment(page, 'Correct');
 
-  wire.armResponseHold();
-  await savePlacementButton(page).click();
-  await wire.waitForAttemptRequest(1);
+  wire.armResponseHold('confirm');
+  await confirmOutcomeButton(page).click();
+  await wire.waitForStudyAction('confirm', 1);
   await wire.waitForHold();
 
+  await expect(latestStudyCard(page).getByText('Saving', { exact: true })).toBeVisible();
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
   await expect(
-    page.getByText('Saving your placement. Duplicate submissions are disabled.', { exact: true }),
-  ).toBeVisible();
-  const pendingSave = savePlacementButton(page);
-  await expect(pendingSave).toBeVisible();
-  await expect(pendingSave).toBeDisabled();
-  await expect(pendingSave).toHaveAttribute('aria-busy', 'true');
-  await expect(placementExplanationField(page)).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Back to concepts', exact: true })).toHaveCount(0);
-  expect(wire.attemptRequests).toHaveLength(1);
+    latestStudyCard(page).getByRole('button', { name: 'Continue', exact: true }),
+  ).toBeDisabled();
+  expect(wire.studyRequests.filter((entry) => entry.kind === 'confirm')).toHaveLength(1);
   await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(1);
 
   wire.releaseHeldResponse();
-  await expect(placementSavedHeading(page)).toBeVisible();
-  await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+  await expect(latestStudyCard(page).getByText('Saving', { exact: true })).toHaveCount(0);
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
+  await expect(latestStudyCard(page).getByText('Correct', { exact: true }).first()).toBeVisible();
   await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(1);
-  expect(wire.attemptRequests).toHaveLength(1);
+  expect(wire.studyRequests.filter((entry) => entry.kind === 'confirm')).toHaveLength(1);
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
 });
 
@@ -689,50 +676,42 @@ test('placement reconciles a lost acknowledgement without a second diagnostic at
   await page.setViewportSize({ width: 1280, height: 800 });
   await openGraph(page);
   const baseOrigin = new URL(page.url()).origin;
-  await connectDaemon(page, daemon.endpoint, daemon.token);
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   await createGraphConcept(page, concept);
   const conceptId = (await readConceptIds(daemon.dataDir))[0];
-  await switchDestination(page, 'Placement');
+  expect(conceptId).toBeTruthy();
+  await switchToSession(page);
+  await openPlacementPicker(page);
   await selectPlacementConcept(page, concept.title);
-  await placementExplanationField(page).fill(explanation);
+  await chooseIntent(page, 'Answer');
+  await answerField(page).fill(explanation);
+  await sendAnswerButton(page).click();
+  await expect(confirmOutcomeButton(page)).toBeVisible();
   await chooseAssessment(page, 'Incorrect');
 
-  wire.armResponseHold();
-  await savePlacementButton(page).click();
-  await wire.waitForAttemptRequest(1);
+  wire.armResponseHold('confirm');
+  await confirmOutcomeButton(page).click();
+  await wire.waitForStudyAction('confirm', 1);
   await wire.waitForHold();
-  await expect(page.getByText('Saving', { exact: true })).toBeVisible();
+  await expect(latestStudyCard(page).getByText('Saving', { exact: true })).toBeVisible();
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
   await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(1);
-  expect(wire.attemptResponses).toHaveLength(1);
-  expect(wire.attemptResponses[0]?.payload?.status).toBe('accepted');
+  const confirmRequest = wire.studyRequests.find((entry) => entry.kind === 'confirm');
+  expect(
+    wire.studyResponses.some((entry) => entry.payload?.requestId === confirmRequest?.requestId),
+  ).toBe(true);
 
   wire.dropHeldResponseAndClose();
-  expect(wire.droppedResponse).toBe(wire.attemptResponses[0]);
+  await wire.waitForConnections(2);
 
-  // The client reconnects and replays the same transaction identity; the daemon dedupes it.
-  await wire.waitForAttemptRequest(2);
-  const [firstRequest, replayRequest] = wire.attemptRequests;
-  expect(firstRequest).toBeDefined();
-  expect(replayRequest).toEqual(firstRequest);
-  expect(firstRequest).toMatchObject({
-    conceptId,
-    mode: 'diagnostic',
-    outcome: 'incorrect',
-    selfExplanation: explanation,
-  });
-  expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
-
-  const saved = placementSavedHeading(page);
-  await expect(saved).toBeVisible();
-  await expect(saved).toBeFocused();
-  await expect(page.getByText('Saved', { exact: true })).toBeVisible();
-  await expect(
-    page.getByText('Mastery: Learning · Re-explanation required · Topic: networks', {
-      exact: true,
-    }),
-  ).toBeVisible();
-  await expect.poll(() => wire.attemptResponses.length).toBe(2);
-  expect(wire.attemptResponses[1]?.payload?.status).toBe('accepted');
+  const completed = latestStudyCard(page);
+  await expect(completed.getByText('Incorrect', { exact: true }).first()).toBeVisible();
+  await expect(completed.getByRole('button', { name: 'Confirm outcome', exact: true })).toHaveCount(
+    0,
+  );
+  await expect(completed.getByText(explanation, { exact: true })).toBeVisible();
+  await expect.poll(async () => (await readAttempts(daemon.dataDir)).length).toBe(1);
+  expect(wire.studyRequests.filter((entry) => entry.kind === 'confirm')).toHaveLength(1);
   const attempts = await readAttempts(daemon.dataDir);
   expect(attempts).toHaveLength(1);
   expect(attempts[0]).toMatchObject({
@@ -742,9 +721,8 @@ test('placement reconciles a lost acknowledgement without a second diagnostic at
     selfExplanation: explanation,
   });
 
-  await page.getByRole('button', { name: 'Diagnose another', exact: true }).click();
+  await openPlacementPicker(page);
   await expect(placementRow(page, concept.title, 'Learning')).toBeVisible();
-  expect(wire.attemptRequests).toHaveLength(2);
   expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
 });
@@ -764,33 +742,30 @@ test('placement keeps the draft and offers a return when the selected concept is
   await page.setViewportSize({ width: 1280, height: 800 });
   await openGraph(page);
   const baseOrigin = new URL(page.url()).origin;
-  await connectDaemon(page, daemon.endpoint, daemon.token);
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   await createGraphConcept(page, concept);
   const conceptId = (await readConceptIds(daemon.dataDir))[0];
   expect(conceptId).toBeTruthy();
-
-  await switchDestination(page, 'Placement');
+  await switchToSession(page);
+  await openPlacementPicker(page);
   await selectPlacementConcept(page, concept.title);
-  await placementExplanationField(page).fill(draft);
-  await page.getByRole('button', { name: 'Reveal reference', exact: true }).click();
+  await chooseIntent(page, 'Answer');
+  await answerField(page).fill(draft);
+  await revealReference(page);
   await expect(page.getByText(concept.description, { exact: true })).toBeVisible();
 
   await removeConceptFromDaemon(daemon.endpoint, daemon.token, conceptId ?? '');
-  const unavailable = page.getByRole('heading', {
-    name: 'Concept no longer available',
-    exact: true,
-  });
-  await expect(unavailable).toBeVisible();
-  await expect(unavailable).toBeFocused();
-  await expect(alertWith(page, 'This concept is no longer available')).toBeVisible();
-  await expect(page.getByText(draft, { exact: true })).toBeVisible();
-  await expect(savePlacementButton(page)).toHaveCount(0);
+  await sendAnswerButton(page).click();
+  const unavailableAlert = page
+    .getByRole('alert')
+    .filter({ hasText: /Step changed|Answer not saved|no longer (available|in your plan)/i });
+  await expect(unavailableAlert).toBeVisible();
+  await expect(answerField(page)).toHaveValue(draft);
+  await expect(page.getByText(concept.description, { exact: true })).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
 
-  await page.getByRole('button', { name: 'Return to concepts', exact: true }).click();
-  await expect(
-    page.getByRole('heading', { name: 'No concepts to place yet', exact: true }),
-  ).toBeVisible();
+  await latestStudyCard(page).getByRole('button', { name: 'Finish', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Continue learning', exact: true })).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
 });
@@ -821,7 +796,7 @@ test('wide pointer layout keeps compact sizing, preserves drafts and updates app
     await controlHeight(page.getByLabel('Access token', { exact: true })),
   ).toBeGreaterThanOrEqual(28);
 
-  await connectDaemon(page, daemon.endpoint, daemon.token);
+  await connectGraphDaemon(page, daemon.endpoint, daemon.token);
   await expect(
     page.getByRole('heading', { name: 'No concepts in your graph', exact: true }),
   ).toBeVisible();
@@ -893,43 +868,40 @@ test('wide pointer layout keeps compact sizing, preserves drafts and updates app
   await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await waitForDialogClosed(page);
 
-  await switchDestination(page, 'Placement');
-  await expect(
-    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
-  ).toBeVisible();
-  expect(await controlHeight(page.getByRole('button', { name: 'Disconnect', exact: true }))).toBe(
-    28,
-  );
+  await switchToSession(page);
+  await openPlacementPicker(page);
   expect(await controlHeight(page.getByRole('button', { name: 'Refresh', exact: true }))).toBe(28);
   expect(await controlHeight(placementRow(page, concept.title))).toBeGreaterThanOrEqual(32);
 
-  await selectPlacementConcept(page, concept.title);
+  const placementHeading = await selectPlacementConcept(page, concept.title);
+  await expect(placementHeading).toBeFocused();
+  const placementActions = await openStudyActions(page);
   expect(
-    await controlHeight(page.getByRole('button', { name: 'Reveal reference', exact: true })),
-  ).toBe(32);
+    await controlHeight(
+      placementActions.getByRole('button', { name: 'Reveal reference', exact: true }),
+    ),
+  ).toBeGreaterThanOrEqual(32);
+  await closeStudyActions(page);
   expect(await controlHeight(page.getByRole('radio', { name: 'Partial', exact: true }))).toBe(32);
-  expect(await controlHeight(savePlacementButton(page))).toBe(32);
-  expect(
-    await controlHeight(page.getByRole('button', { name: 'Back to concepts', exact: true })),
-  ).toBe(32);
+  expect(await controlHeight(confirmOutcomeButton(page))).toBe(32);
+  expect(await controlHeight(page.getByRole('button', { name: 'Finish', exact: true }))).toBe(32);
 
-  const placementDraft = placementExplanationField(page);
-  await placementDraft.fill('Placement draft survives appearance change.');
+  await chooseIntent(page, 'Answer');
+  const placementDraft = answerField(page);
+  const placementDraftText = 'Placement draft survives appearance change.';
+  await placementDraft.fill(placementDraftText);
   await chooseAssessment(page, 'Partial');
   await page.emulateMedia({ colorScheme: 'dark' });
   await expectSurfaceBackground(page, DARK_SURFACE);
-  await expect(placementDraft).toHaveValue('Placement draft survives appearance change.');
+  await expect(placementDraft).toHaveValue(placementDraftText);
   await expect(page.getByRole('radio', { name: 'Partial', exact: true })).toHaveAttribute(
     'aria-checked',
     'true',
   );
   await page.emulateMedia({ colorScheme: 'light' });
   await expectSurfaceBackground(page, LIGHT_SURFACE);
-  await expect(placementDraft).toHaveValue('Placement draft survives appearance change.');
-  await page.getByRole('button', { name: 'Back to concepts', exact: true }).click();
-  await expect(
-    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
-  ).toBeVisible();
+  await expect(placementDraft).toHaveValue(placementDraftText);
+  await latestStudyCard(page).getByRole('button', { name: 'Finish', exact: true }).click();
   await expectNoHorizontalScroll(page);
   expect(await readAttempts(daemon.dataDir)).toEqual([]);
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
@@ -965,7 +937,7 @@ test.describe('compact touch', () => {
     ).toBeGreaterThanOrEqual(40);
     await expectNoHorizontalScroll(page);
 
-    await connectDaemon(page, daemon.endpoint, daemon.token);
+    await connectGraphDaemon(page, daemon.endpoint, daemon.token);
     await expect(
       page.getByRole('heading', { name: 'No concepts in your graph', exact: true }),
     ).toBeVisible();
@@ -1030,14 +1002,9 @@ test.describe('compact touch', () => {
     await waitForDialogClosed(page);
     await expectNoHorizontalScroll(page);
 
-    await switchDestination(page, 'Placement');
-    await expect(
-      page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
-    ).toBeVisible();
+    await switchToSession(page);
+    await openPlacementPicker(page);
     await expectNoHorizontalScroll(page);
-    expect(await controlHeight(page.getByRole('button', { name: 'Disconnect', exact: true }))).toBe(
-      44,
-    );
     expect(await controlHeight(page.getByRole('button', { name: 'Refresh', exact: true }))).toBe(
       44,
     );
@@ -1045,27 +1012,38 @@ test.describe('compact touch', () => {
 
     await selectPlacementConcept(page, title);
     await expectNoHorizontalScroll(page);
-    const explanationField = placementExplanationField(page);
-    expect(await controlHeight(explanationField)).toBeGreaterThanOrEqual(44);
-    const reveal = page.getByRole('button', { name: 'Reveal reference', exact: true });
-    expect(await controlHeight(reveal)).toBe(44);
+    await chooseIntent(page, 'Answer');
+    const explanationField = answerField(page);
+    expect(await controlHeight(explanationField)).toBeGreaterThanOrEqual(40);
+    const placementActions = await openStudyActions(page);
+    const reveal = placementActions.getByRole('button', {
+      name: 'Reveal reference',
+      exact: true,
+    });
+    expect(await controlHeight(reveal)).toBeGreaterThanOrEqual(44);
     await reveal.click();
+    await expect(studyActionsDialog(page)).toHaveCount(0);
     await expect(page.getByText(reference, { exact: true })).toBeVisible();
     await expectNoHorizontalScroll(page);
     const partial = page.getByRole('radio', { name: 'Partial', exact: true });
     expect(await controlHeight(partial)).toBe(44);
     expect(await controlWidth(partial)).toBeGreaterThanOrEqual(44);
     await chooseAssessment(page, 'Partial');
-    const save = savePlacementButton(page);
-    expect(await controlHeight(save)).toBe(44);
+    const confirm = confirmOutcomeButton(page);
+    expect(await controlHeight(confirm)).toBe(44);
     await expectNoHorizontalScroll(page);
-    await save.click();
-    await expect(placementSavedHeading(page)).toBeVisible();
+    await confirm.click();
+    await expect(confirmOutcomeButton(page)).toHaveCount(0);
+    await expect(latestStudyCard(page).getByText('Partial', { exact: true }).first()).toBeVisible();
     expect(
-      await controlHeight(page.getByRole('button', { name: 'Diagnose another', exact: true })),
+      await controlHeight(
+        latestStudyCard(page).getByRole('button', { name: 'Continue', exact: true }),
+      ),
     ).toBe(44);
     expect(
-      await controlHeight(page.getByRole('button', { name: 'Back to concepts', exact: true })),
+      await controlHeight(
+        latestStudyCard(page).getByRole('button', { name: 'Finish', exact: true }),
+      ),
     ).toBe(44);
     await expectNoHorizontalScroll(page);
 
@@ -1079,7 +1057,7 @@ test.describe('compact touch', () => {
   });
 });
 
-test('keyboard-only navigation completes Graph and Placement flows and restores focus', async ({
+test('keyboard-only navigation completes Graph and placement flows and restores focus', async ({
   page,
   daemon,
 }) => {
@@ -1089,7 +1067,6 @@ test('keyboard-only navigation completes Graph and Placement flows and restores 
     description: 'Keyboard reference',
     topic: 'geometry',
   };
-  const explanation = 'Conditioning restricts the sample space to the given event.';
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await openGraph(page);
@@ -1152,13 +1129,22 @@ test('keyboard-only navigation completes Graph and Placement flows and restores 
   await waitForDialogClosed(page);
   await expect(row).toBeFocused();
 
-  // Open the sidebar and switch destinations with the keyboard only.
+  // Open the sidebar and switch to the session workspace with the keyboard only.
   const showSidebar = page.getByRole('button', { name: 'Show sidebar', exact: true });
   await tabTo(page, showSidebar, 120);
   await page.keyboard.press('Enter');
-  const placementDestination = page.getByRole('button', { name: 'Placement', exact: true });
-  await expect(placementDestination).toBeVisible();
-  await tabTo(page, placementDestination, 160);
+  const sessionDestination = page.getByRole('button', { name: 'Session workspace', exact: true });
+  await expect(sessionDestination).toBeVisible();
+  await tabTo(page, sessionDestination, 160);
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Session workspace', exact: true })).toBeVisible();
+
+  await tabTo(page, page.getByRole('button', { name: 'Study actions', exact: true }), 140);
+  await page.keyboard.press('Enter');
+  const homeActions = studyActionsDialog(page);
+  await expect(homeActions).toBeVisible();
+  const checkLevel = homeActions.getByRole('button', { name: 'Check my level', exact: true });
+  await tabTo(page, checkLevel, 60);
   await page.keyboard.press('Enter');
   const chooseHeading = page.getByRole('heading', {
     name: 'Choose a concept to diagnose',
@@ -1170,17 +1156,21 @@ test('keyboard-only navigation completes Graph and Placement flows and restores 
   const placementRowButton = placementRow(page, concept.title);
   await tabTo(page, placementRowButton, 80);
   await page.keyboard.press('Enter');
-  const conceptHeading = page.getByRole('heading', { name: concept.title, exact: true });
+  const conceptHeading = latestStudyCard(page).getByRole('heading', {
+    name: concept.title,
+    exact: true,
+  });
   await expect(conceptHeading).toBeVisible();
   await expect(conceptHeading).toBeFocused();
 
-  const explanationField = placementExplanationField(page);
-  await tabTo(page, explanationField);
-  await page.keyboard.type(explanation);
-  await page.keyboard.press('Tab');
-  const reveal = page.getByRole('button', { name: 'Reveal reference', exact: true });
-  await expect(reveal).toBeFocused();
+  await tabTo(page, page.getByRole('button', { name: 'Study actions', exact: true }), 140);
   await page.keyboard.press('Enter');
+  const activeActions = studyActionsDialog(page);
+  await expect(activeActions).toBeVisible();
+  const reveal = activeActions.getByRole('button', { name: 'Reveal reference', exact: true });
+  await tabTo(page, reveal, 60);
+  await page.keyboard.press('Enter');
+  await expect(activeActions).toHaveCount(0);
   await expect(page.getByText(concept.description, { exact: true })).toBeVisible();
 
   const correctRadio = page.getByRole('radio', { name: 'Correct', exact: true });
@@ -1190,22 +1180,23 @@ test('keyboard-only navigation completes Graph and Placement flows and restores 
   await expect(partialRadio).toBeFocused();
   await expect(partialRadio).toHaveAttribute('aria-checked', 'true');
   await expect(correctRadio).toHaveAttribute('aria-checked', 'false');
-  await page.keyboard.press('Tab');
 
-  const savePlacement = savePlacementButton(page);
-  await expect(savePlacement).toBeFocused();
+  const confirm = confirmOutcomeButton(page);
+  await tabTo(page, confirm, 120);
   await page.keyboard.press('Enter');
-  const saved = placementSavedHeading(page);
-  await expect(saved).toBeVisible();
-  await expect(saved).toBeFocused();
-  await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+  const completed = latestStudyCard(page);
+  await expect(completed.getByText('Partial', { exact: true }).first()).toBeVisible();
+  const finish = completed.getByRole('button', { name: 'Finish', exact: true });
+  await tabTo(page, finish, 80);
+  await page.keyboard.press('Enter');
 
-  const diagnoseAnother = page.getByRole('button', { name: 'Diagnose another', exact: true });
-  await page.keyboard.press('Tab');
-  await expect(diagnoseAnother).toBeFocused();
+  await tabTo(page, page.getByRole('button', { name: 'Study actions', exact: true }), 140);
+  await page.keyboard.press('Enter');
+  const levelActions = studyActionsDialog(page);
+  await expect(levelActions).toBeVisible();
+  await tabTo(page, levelActions.getByRole('button', { name: 'Check my level', exact: true }), 60);
   await page.keyboard.press('Enter');
   await expect(chooseHeading).toBeVisible();
-  await expect(chooseHeading).toBeFocused();
   await expect(placementRow(page, concept.title, 'Learning')).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);

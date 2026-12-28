@@ -1,5 +1,6 @@
 import {
   PLUGIN_CAPABILITIES,
+  PluginManifestSchema,
   PluginError,
   copyPluginErrorInfo,
   toPluginErrorInfo,
@@ -14,6 +15,7 @@ import type {
   PluginHostSnapshot,
   PluginStatus,
 } from '@ophinion/protocol/plugin';
+import type { PluginServerModule } from '@ophinion/plugin-sdk/server';
 import { resolve } from 'node:path';
 import { loadPluginEntry, type PluginEntryLoader } from './entry-loader.js';
 import { readPluginDirectory } from './manifest-loader.js';
@@ -30,7 +32,7 @@ export interface PluginHostOptions {
 }
 
 interface InstalledPlugin {
-  directory: string;
+  source: { directory: string } | { builtin: PluginServerModule };
   manifest: PluginManifest;
   grants: Set<PluginCapability>;
   desiredEnabled: boolean;
@@ -84,6 +86,30 @@ export class PluginHost {
     return () => this.listeners.delete(listener);
   }
 
+  /** Bundled entries follow the same activation, grant and teardown path as directory entries. */
+  installBuiltin(input: PluginManifest, entry: PluginServerModule): Promise<PluginDescriptor> {
+    const manifest = PluginManifestSchema.parse(input);
+    return this.serialize(manifest.id, () => {
+      if (this.plugins.has(manifest.id)) {
+        throw new PluginError('duplicate_contribution', 'Plugin already installed.');
+      }
+      return this.install(manifest, { builtin: entry });
+    });
+  }
+
+  private install(manifest: PluginManifest, source: InstalledPlugin['source']): PluginDescriptor {
+    const plugin: InstalledPlugin = {
+      source,
+      manifest,
+      grants: new Set(),
+      desiredEnabled: false,
+      status: 'disabled',
+      error: null,
+    };
+    this.plugins.set(manifest.id, plugin);
+    return this.publish(plugin);
+  }
+
   async installDirectory(source: string): Promise<PluginDescriptor> {
     this.assertOpen();
     const directory = resolve(source);
@@ -94,21 +120,13 @@ export class PluginHost {
       // A queued candidate can change while waiting. Validate before touching the old activation.
       const { manifest, entryPath } = queued ? await this.readCurrent(directory, id) : candidate;
       const existing = this.plugins.get(id);
-      if (existing) {
-        await this.stop(existing);
-        existing.directory = directory;
-        return this.applyManifest(existing, manifest, entryPath);
+      if (!existing) return this.install(manifest, { directory });
+      if ('builtin' in existing.source) {
+        throw new PluginError('duplicate_contribution', 'Cannot replace a bundled plugin.');
       }
-      const plugin: InstalledPlugin = {
-        directory,
-        manifest,
-        grants: new Set(),
-        desiredEnabled: false,
-        status: 'disabled',
-        error: null,
-      };
-      this.plugins.set(manifest.id, plugin);
-      return this.publish(plugin);
+      await this.stop(existing);
+      existing.source = { directory };
+      return this.applyManifest(existing, manifest, entryPath);
     });
   }
 
@@ -203,7 +221,7 @@ export class PluginHost {
     });
   }
 
-  private async serialize<T>(id: string, operation: () => Promise<T>): Promise<T> {
+  private async serialize<T>(id: string, operation: () => Promise<T> | T): Promise<T> {
     this.assertOpen();
     const previous = this.pending.get(id) ?? Promise.resolve();
     const { promise, resolve: release } = Promise.withResolvers<void>();
@@ -228,7 +246,13 @@ export class PluginHost {
   // Check disk again before executing: an edited manifest can add a required capability.
   private async refresh(plugin: InstalledPlugin): Promise<PluginDescriptor> {
     try {
-      const { manifest, entryPath } = await this.readCurrent(plugin.directory, plugin.manifest.id);
+      if ('builtin' in plugin.source) {
+        return this.applyManifest(plugin, plugin.manifest, plugin.source.builtin);
+      }
+      const { manifest, entryPath } = await this.readCurrent(
+        plugin.source.directory,
+        plugin.manifest.id,
+      );
       return this.applyManifest(plugin, manifest, entryPath);
     } catch (error) {
       return this.failed(plugin, error);
@@ -242,7 +266,7 @@ export class PluginHost {
   private async applyManifest(
     plugin: InstalledPlugin,
     manifest: PluginManifest,
-    entryPath: string,
+    entry: string | PluginServerModule,
   ): Promise<PluginDescriptor> {
     plugin.manifest = manifest;
     for (const cap of plugin.grants) {
@@ -254,7 +278,7 @@ export class PluginHost {
     plugin.error = null;
     this.notify(manifest.id);
     try {
-      await this.runtime.start(manifest.id, entryPath, plugin.grants);
+      await this.runtime.start(manifest.id, entry, plugin.grants);
     } catch (error) {
       return this.failed(plugin, error);
     }

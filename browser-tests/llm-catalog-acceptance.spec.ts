@@ -15,6 +15,7 @@ import {
 } from './llm-fixtures';
 import {
   openDestination,
+  catalogModelLabel,
   openProviderRow,
   providerModelRowAction,
   selectProviderType,
@@ -75,15 +76,15 @@ test('omp provider form comes from daemon metadata, discovers harness models, va
     await expect(row).toContainText('Oh My Pi');
     await expect(row).toContainText('Ready');
     await expect(page.getByRole('heading', { name: 'OMP Local', exact: true })).toBeVisible();
-    await expect(page.getByText('Fake Model One', { exact: true })).toHaveCount(1);
-    await expect(page.getByText('Fake Model Two', { exact: true })).toHaveCount(1);
+    await expect(catalogModelLabel(page, 'Fake Model One')).toHaveCount(1);
+    await expect(catalogModelLabel(page, 'Fake Model Two')).toHaveCount(1);
 
     // Test and refresh keep the discovered catalog ready.
     await page.getByRole('button', { name: 'Test', exact: true }).click();
     await expect(row).toContainText('Ready');
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(row).toContainText('2 models');
-    await expect(page.getByText('Fake Model Two', { exact: true })).toBeVisible();
+    await expect(catalogModelLabel(page, 'Fake Model Two')).toBeVisible();
 
     // Invalid edit shows field feedback and keeps the previous valid configuration.
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
@@ -169,8 +170,8 @@ test('omp provider form comes from daemon metadata, discovers harness models, va
     await restoreDialog.getByRole('button', { name: 'Save provider', exact: true }).click();
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(page.getByTestId('provider-row-omp-local')).toContainText('Ready');
-    await expect(page.getByText('Fake Model One', { exact: true })).toBeVisible();
-    await expect(page.getByText('Fake Model Two', { exact: true })).toBeVisible();
+    await expect(catalogModelLabel(page, 'Fake Model One')).toBeVisible();
+    await expect(catalogModelLabel(page, 'Fake Model Two')).toBeVisible();
 
     // Manual model validation keeps input on failure and adds a valid model.
     await page.getByRole('button', { name: 'Add model', exact: true }).click();
@@ -192,20 +193,20 @@ test('omp provider form comes from daemon metadata, discovers harness models, va
     // Search provider models.
     const search = page.getByRole('textbox', { name: 'Search provider models' });
     await search.fill('model two');
-    await expect(page.getByText('Fake Model Two', { exact: true })).toBeVisible();
-    await expect(page.getByText('Fake Model One', { exact: true })).toHaveCount(0);
+    await expect(catalogModelLabel(page, 'Fake Model Two')).toBeVisible();
+    await expect(catalogModelLabel(page, 'Fake Model One')).toHaveCount(0);
     await search.fill('');
-    await expect(page.getByText('Fake Model One', { exact: true })).toBeVisible();
+    await expect(catalogModelLabel(page, 'Fake Model One')).toBeVisible();
 
     // Hiding a model removes it from the effective catalog; hiding the default is rejected.
     await providerModelRowAction(page, 'Fake Model Two', 'Hide').click();
-    await expect(page.getByText('Fake Model Two', { exact: true })).toHaveCount(0);
+    await expect(catalogModelLabel(page, 'Fake Model Two')).toHaveCount(0);
     await expect(page.getByText('Hidden models', { exact: true })).toBeVisible();
     await providerModelRowAction(page, 'Fake Model One', 'Hide').click();
     await expect(
       page.getByRole('alert').filter({ hasText: 'The default model cannot be hidden.' }),
     ).toBeVisible();
-    await expect(page.getByText('Fake Model One', { exact: true })).toBeVisible();
+    await expect(catalogModelLabel(page, 'Fake Model One')).toBeVisible();
 
     // The model picker shows grouped selectable models and excludes hidden ones.
     await openDestination(page, 'Session workspace');
@@ -225,7 +226,7 @@ test('omp provider form comes from daemon metadata, discovers harness models, va
     await openDestination(page, 'Models');
     await openProviderRow(page, 'omp-local', 'OMP Local Edited');
     await providerModelRowAction(page, 'fake/model-two', 'Show').click();
-    await expect(page.getByText('Fake Model Two', { exact: true })).toBeVisible();
+    await expect(catalogModelLabel(page, 'Fake Model Two')).toBeVisible();
     await expect(page.getByText('Hidden from model selection', { exact: true })).toHaveCount(0);
 
     await observation.expectNoExternal([baseOrigin], daemon.endpoint);
@@ -262,7 +263,7 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   const row = page.getByTestId('provider-row-http-main');
   await expect(row).toContainText('Ready');
   await expect(row).toContainText('2 models');
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
 
   const requestsBeforeRestart = provider.modelsRequests.length;
   provider.holdModels = true;
@@ -278,8 +279,8 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   // While the automatic stale refresh is held, the restored catalog stays visible (no empty state).
   await expect(row).toContainText('Stale');
   await expect(row).toContainText('2 models');
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
-  await expect(page.getByText('Beta Model', { exact: true })).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
+  await expect(catalogModelLabel(page, 'Beta Model')).toBeVisible();
   await expect(page.getByRole('progressbar', { name: 'Loading providers' })).toHaveCount(0);
   await expect(page.getByText('No providers configured', { exact: true })).toHaveCount(0);
 
@@ -287,13 +288,13 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   provider.releaseModels();
   await expect(row).toContainText('Unreachable');
   await expect(row).toContainText('Stale');
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
-  await expect(page.getByText('Beta Model', { exact: true })).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
+  await expect(catalogModelLabel(page, 'Beta Model')).toBeVisible();
   await openProviderRow(page, 'http-main', 'Fake Main');
   await expect(
     page.getByRole('alert').filter({ hasText: 'OpenAI-compatible returned HTTP 500' }),
   ).toBeVisible();
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
   await expect(page.locator('body')).not.toContainText('raw-provider-body-marker');
 
   // The chat picker keeps the stale rows with safe unavailable reasons.
@@ -316,11 +317,7 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(row).toContainText('Ready');
   await expect(row).not.toContainText('Stale');
-  await expect(
-    page
-      .getByRole('dialog', { name: 'Settings / Models' })
-      .getByText('Alpha Model', { exact: true }),
-  ).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
 
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
   await observation.expectNoCredentialLeak(daemon.token);
@@ -505,8 +502,8 @@ test('cold start with an unreachable daemon shows the persistent cached catalog 
 
     await httpRow.click();
     await expect(coldPage.getByRole('heading', { name: 'Fake Main', exact: true })).toBeVisible();
-    await expect(coldPage.getByText('Alpha Model', { exact: true })).toBeVisible();
-    await expect(coldPage.getByText('Beta Model', { exact: true })).toBeVisible();
+    await expect(catalogModelLabel(coldPage, 'Alpha Model')).toBeVisible();
+    await expect(catalogModelLabel(coldPage, 'Beta Model')).toBeVisible();
     for (const name of ['Test', 'Edit', 'Refresh', 'Remove provider']) {
       await expect(coldPage.getByRole('button', { name, exact: true })).toBeDisabled();
     }

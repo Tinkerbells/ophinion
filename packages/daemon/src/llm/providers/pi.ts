@@ -18,6 +18,7 @@ import {
   firstNumber,
   firstString,
   handleHarnessPermission,
+  harnessTaskSecrets,
   isRecord,
   mapHarnessErrorText,
   parseHarnessToolIdentity,
@@ -232,7 +233,7 @@ export function createPiAdapter(config: PiAdapterConfig = {}): HarnessAdapter {
       });
     };
 
-    const secrets = task.mcpEndpoint ? [task.mcpEndpoint.token] : [];
+    const secrets = harnessTaskSecrets(task);
     const pushTextDelta = (text: string): void => {
       if (text.length === 0) return;
       const delta = boundOutputDelta(text);

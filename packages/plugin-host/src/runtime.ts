@@ -2,7 +2,15 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PluginCapability } from '@ophinion/protocol/plugin';
 import {
+  EXERCISE_MODE_POINT_NAME,
+  exerciseModeContributionId,
+  LEARNING_WIDGET_POINT_NAME,
+  learningWidgetReference,
   PluginError,
+  validateExerciseModeContribution,
+  validateLearningWidgetContribution,
+  type ExerciseModeContribution,
+  type LearningWidgetContribution,
   type PluginContribution,
   type PluginExtensionPoint,
 } from '@ophinion/plugin-sdk';
@@ -22,6 +30,13 @@ export interface RuntimeOptions {
   cleanupTimeoutMs: number;
   onError: (error: unknown, pluginId: string) => void;
 }
+
+const learningWidgetPointRef: PluginExtensionPoint<LearningWidgetContribution> = {
+  name: LEARNING_WIDGET_POINT_NAME,
+};
+const exerciseModePointRef: PluginExtensionPoint<ExerciseModeContribution> = {
+  name: EXERCISE_MODE_POINT_NAME,
+};
 
 interface Activation {
   readonly id: string;
@@ -55,7 +70,11 @@ export class PluginRuntime {
     return result;
   }
 
-  async start(id: string, entryPath: string, grants: ReadonlySet<PluginCapability>): Promise<void> {
+  async start(
+    id: string,
+    entry: string | PluginServerModule,
+    grants: ReadonlySet<PluginCapability>,
+  ): Promise<void> {
     const activation: Activation = {
       id,
       phase: 'starting',
@@ -64,7 +83,7 @@ export class PluginRuntime {
     };
     const context = this.context(activation, new Set(grants));
     const timeout = new PluginError('activation_timeout', 'Plugin activation timed out.');
-    const work = this.activate(entryPath, activation, context);
+    const work = this.activate(entry, activation, context);
     try {
       const cleanup = await bounded(work, this.options.activationTimeoutMs, timeout);
       if (typeof cleanup === 'function') activation.cleanup = cleanup;
@@ -107,7 +126,7 @@ export class PluginRuntime {
   }
 
   private async activate(
-    entryPath: string,
+    source: string | PluginServerModule,
     activation: Activation,
     context: PluginServerContext,
   ): Promise<void | PluginCleanup> {
@@ -121,7 +140,7 @@ export class PluginRuntime {
     if (activation.phase !== 'starting') return;
     let entry: PluginServerModule;
     try {
-      entry = await this.options.loadEntry(entryPath);
+      entry = typeof source === 'string' ? await this.options.loadEntry(source) : source;
     } catch (cause) {
       if (cause instanceof PluginError && cause.code === 'invalid_entry') {
         throw new PluginError('invalid_entry', 'Invalid plugin entry.', { cause });
@@ -175,9 +194,82 @@ export class PluginRuntime {
       contribute: (point, id, value) => {
         if (activation.phase !== 'starting')
           throw new PluginError('inactive_context', 'Registration requires an activating plugin.');
+        if (point.name === LEARNING_WIDGET_POINT_NAME) {
+          return this.addLearningWidget(activation, point, id, value);
+        }
+        if (point.name === EXERCISE_MODE_POINT_NAME) {
+          return this.addExerciseMode(activation, point, id, value);
+        }
         return activation.contributions.add(point, id, value);
       },
     };
+  }
+
+  private addLearningWidget<T>(
+    activation: Activation,
+    point: PluginExtensionPoint<T>,
+    id: string,
+    value: T,
+  ): PluginCleanup {
+    const normalized = validateLearningWidgetContribution(value, {
+      expectedOwner: activation.id,
+      contributionId: id,
+    });
+    if (this.hasLearningWidgetReference(activation, learningWidgetReference(normalized))) {
+      throw new PluginError(
+        'duplicate_contribution',
+        'Learning widget identity is already registered.',
+      );
+    }
+    return activation.contributions.add(
+      point as PluginExtensionPoint<LearningWidgetContribution>,
+      id,
+      normalized,
+    );
+  }
+
+  private addExerciseMode<T>(
+    activation: Activation,
+    point: PluginExtensionPoint<T>,
+    id: string,
+    value: T,
+  ): PluginCleanup {
+    const normalized = validateExerciseModeContribution(value, {
+      expectedOwner: activation.id,
+      contributionId: id,
+    });
+    if (this.hasExerciseMode(activation, normalized.mode)) {
+      throw new PluginError('duplicate_contribution', 'Exercise mode is already registered.');
+    }
+    return activation.contributions.add(
+      point as PluginExtensionPoint<ExerciseModeContribution>,
+      exerciseModeContributionId(normalized.mode),
+      normalized,
+    );
+  }
+
+  private hasLearningWidgetReference(activation: Activation, reference: string): boolean {
+    const check = (registry: ExtensionRegistry): boolean => {
+      const contributions: PluginContribution<LearningWidgetContribution>[] = [];
+      registry.collect(learningWidgetPointRef, contributions);
+      return contributions.some((entry) => learningWidgetReference(entry.value) === reference);
+    };
+    for (const active of this.active.values()) {
+      if (check(active.contributions)) return true;
+    }
+    return check(activation.contributions);
+  }
+
+  private hasExerciseMode(activation: Activation, mode: ExerciseModeContribution['mode']): boolean {
+    const check = (registry: ExtensionRegistry): boolean => {
+      const contributions: PluginContribution<ExerciseModeContribution>[] = [];
+      registry.collect(exerciseModePointRef, contributions);
+      return contributions.some((entry) => entry.value.mode === mode);
+    };
+    for (const active of this.active.values()) {
+      if (check(active.contributions)) return true;
+    }
+    return check(activation.contributions);
   }
 
   private async cleanup(id: string, cleanup: PluginCleanup): Promise<void> {

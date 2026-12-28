@@ -101,7 +101,7 @@ never authorizes a stale write.
 Add a `program.applied` learning journal event carrying:
 
 - `program`: the document program identifier;
-- `digest`: SHA-256 hex of the raw document bytes;
+- `digest`: SHA-256 hex of the canonical compact serialization of the validated document;
 - `concepts`: normalized concepts with resolved prerequisites and defaulted topic.
 
 The journal record's `recordedAt` supplies application time; secrets and source paths are not

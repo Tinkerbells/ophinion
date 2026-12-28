@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { DESKTOP_PROTOCOL_VERSION } from '../bridge-protocol.js';
 import {
   buildDaemonLaunchInvocation,
   createDaemonLogCapture,
@@ -219,7 +220,7 @@ describe('bundled daemon process readiness', () => {
     });
     expect(daemon.handle.record).toMatchObject({
       desktopManaged: true,
-      protocolVersion: 2,
+      protocolVersion: DESKTOP_PROTOCOL_VERSION,
       endpoint: daemon.endpoint,
     });
     expect(daemon.handle.endpoint).toEqual(daemon.endpoint);
@@ -296,7 +297,7 @@ describe('bundled daemon process readiness', () => {
         pidFile,
       )}, String(process.pid));\nwriteFileSync(join(runtimeDir, 'token'), 'readiness-token-value-0123456789abcdef', { mode: 0o600 });\nwriteFileSync(join(runtimeDir, 'instance.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), endpoint: { kind: 'unix', path: ${JSON.stringify(
         endpoint.path,
-      )} }, protocolVersion: 2, serverVersion: '0.0.0', desktopManaged: true }), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`,
+      )} }, protocolVersion: ${DESKTOP_PROTOCOL_VERSION}, serverVersion: '0.0.0', desktopManaged: true }), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`,
       'utf8',
     );
     const invocation = buildDaemonLaunchInvocation({
@@ -326,6 +327,59 @@ describe('bundled daemon process readiness', () => {
     expect(() => process.kill(pid, 0)).toThrow();
   }, 10_000);
 
+  it.skipIf(process.platform === 'win32')(
+    'refuses a readiness welcome that reports the retired v2 protocol',
+    async () => {
+      const dataDir = await createTempDataDir();
+      dirs.push(dataDir);
+      const endpoint = await resolveDesktopDaemonEndpoint(dataDir);
+      const pidFile = join(dataDir, 'child.pid');
+      const entry = join(dataDir, 'legacy-welcome.mjs');
+      const wsWrapper = new URL('../../node_modules/ws/wrapper.mjs', import.meta.url).href;
+      await writeFile(
+        entry,
+        `import { mkdirSync, writeFileSync } from 'node:fs';\nimport { createServer } from 'node:http';\nimport { join } from 'node:path';\nimport { WebSocketServer } from ${JSON.stringify(
+          wsWrapper,
+        )};\nconst dataDir = ${JSON.stringify(
+          dataDir,
+        )};\nconst runtimeDir = join(dataDir, 'runtime');\nmkdirSync(runtimeDir, { recursive: true, mode: 0o700 });\nwriteFileSync(${JSON.stringify(
+          pidFile,
+        )}, String(process.pid));\nwriteFileSync(join(runtimeDir, 'token'), 'readiness-token-value-0123456789abcdef', { mode: 0o600 });\nwriteFileSync(join(runtimeDir, 'instance.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), endpoint: { kind: 'unix', path: ${JSON.stringify(
+          endpoint.path,
+        )} }, protocolVersion: ${DESKTOP_PROTOCOL_VERSION}, serverVersion: '0.0.0', desktopManaged: true }), { mode: 0o600 });\nconst server = createServer();\nconst wss = new WebSocketServer({ noServer: true });\nserver.on('upgrade', (request, socket, head) => wss.handleUpgrade(request, socket, head, (ws) => {\n  ws.on('message', (data) => {\n    let parsed;\n    try { parsed = JSON.parse(String(data)); } catch { return; }\n    if (!parsed || parsed.type !== 'runtime.hello' || typeof parsed.requestId !== 'string') return;\n    ws.send(JSON.stringify({ type: 'runtime.welcome', payload: { requestId: parsed.requestId, protocolVersion: ${DESKTOP_PROTOCOL_VERSION - 1}, serverVersion: '0.0.0', connectionId: 'legacy-ready' } }));\n  });\n}));\nserver.listen(${JSON.stringify(
+          endpoint.path,
+        )});\nsetInterval(() => {}, 1000);\n`,
+        'utf8',
+      );
+      const invocation = buildDaemonLaunchInvocation({
+        execPath: process.execPath,
+        isPackaged: false,
+        runnerPath: null,
+        entryPath: entry,
+        dataDir,
+        endpointPath: endpoint.path,
+        baseEnv: {},
+      });
+
+      const error = await startBundledDaemon({
+        dataDir,
+        endpointPath: endpoint.path,
+        invocation,
+        logPath: daemonLogPath(dataDir),
+        tokenPath: join(dataDir, 'runtime', 'token'),
+        readinessTimeoutMs: 2_000,
+        pollIntervalMs: 10,
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(DaemonLaunchError);
+      expect((error as DaemonLaunchError).code).toBe('not_ready');
+      expect((error as DaemonLaunchError).safeReason).toContain('authenticated connections');
+      const pid = Number(await readFile(pidFile, 'utf8'));
+      expect(() => process.kill(pid, 0)).toThrow();
+    },
+    10_000,
+  );
+
   it('ignores a stale instance record with an old startedAt and reaps on timeout', async () => {
     const dataDir = await createTempDataDir();
     dirs.push(dataDir);
@@ -340,7 +394,7 @@ describe('bundled daemon process readiness', () => {
         pidFile,
       )}, String(process.pid));\nwriteFileSync(join(runtimeDir, 'token'), 'stale-record-token-0123456789abcdef', { mode: 0o600 });\nwriteFileSync(join(runtimeDir, 'instance.json'), JSON.stringify({ pid: process.pid, startedAt: '2000-01-01T00:00:00.000Z', endpoint: { kind: 'unix', path: ${JSON.stringify(
         endpoint.path,
-      )} }, protocolVersion: 2, serverVersion: '0.0.0', desktopManaged: true }), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`,
+      )} }, protocolVersion: ${DESKTOP_PROTOCOL_VERSION}, serverVersion: '0.0.0', desktopManaged: true }), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`,
       'utf8',
     );
     const invocation = buildDaemonLaunchInvocation({

@@ -12,11 +12,25 @@ import {
 } from '@ophinion/protocol/llm';
 import { openDaemonDatabase, type DaemonDatabase } from '../database/index.js';
 import { ChatSessionCoordinator } from '../llm/chat-coordinator.js';
+import { ExerciseBank, exerciseBankModule } from '../llm/exercise-bank.js';
+import { ExerciseGenerationService, exerciseGenerationModule } from '../llm/exercise-generation.js';
+import { ExerciseService } from '../llm/exercise-service.js';
 import { chatSessionsModule, ChatSessionStore } from '../llm/chat-store.js';
 import { createChatSync } from '../llm/chat-sync.js';
+import { ProgramGenerationService } from '../llm/program-generation.js';
+import { StudyService } from '../llm/study-service.js';
+import { TutorAccessController, tutorAccessModule } from '../llm/tutor-access.js';
+import { TutorProgramService } from '../llm/tutor-program.js';
+import { TutorService } from '../llm/tutor-service.js';
+import { programGenerationsModule } from '../llm/program-generation-schema.js';
 import { redactSecrets } from '../llm/errors.js';
 import type { SyncPageRequest } from '@ophinion/protocol/sync/descriptor';
-import { PluginHost } from '@ophinion/plugin-host';
+import {
+  exerciseModes,
+  learningWidgets,
+  PluginHost,
+  registerFirstPartyExerciseModes,
+} from '@ophinion/plugin-host';
 import {
   BuiltinWebTools,
   ConfigStore,
@@ -32,10 +46,15 @@ import {
   ProviderSnapshotCache,
   SecretStore,
   TaskContentService,
+  TaskMcpEndpoint,
+  TaskMcpTokenRegistry,
   TaskStore,
   ToolRegistry,
   PluginToolRegistrar,
   WorkspaceManager,
+  registerProgramAuthoringTools,
+  type McpHttpRequest,
+  type McpHttpResponse,
   WEB_SEARCH_SECRET_KEY,
   mcpSecretKey,
   providerSecretKey,
@@ -142,12 +161,23 @@ export interface DaemonLlmServices {
   readonly taskContent: TaskContentService;
   readonly projections: LlmSyncProjections;
   readonly settingsRouter: LlmSettingsRouter;
+  readonly programGeneration: ProgramGenerationService;
+  readonly taskMcpEndpoint: TaskMcpEndpoint;
+  readonly taskMcpTokens: TaskMcpTokenRegistry;
   getRoutingConfig(): RoutingConfig | undefined;
 }
 
 export type DaemonLearningService = Pick<
   LearningCore,
-  'conceptViews' | 'conceptView' | 'plan' | 'journalSeq'
+  | 'conceptViews'
+  | 'conceptView'
+  | 'plan'
+  | 'journalSeq'
+  | 'studyConceptVersion'
+  | 'studyEligible'
+  | 'studyPlan'
+  | 'confirmStudyStep'
+  | 'studyReceipt'
 >;
 
 export interface DaemonRuntime {
@@ -170,6 +200,10 @@ export interface DaemonRuntime {
 
 function contextWithTask(base: string, taskId: string | undefined): string {
   return taskId === undefined ? base : `${base}:${taskId}`;
+}
+
+function mcpEndpointUrlFromAddress(address: RuntimeAddress | undefined): string | undefined {
+  return address?.mcpUrl;
 }
 
 function isLocalAdmin(identity: RuntimeConnectionIdentity): boolean {
@@ -266,6 +300,10 @@ function buildServerOptions(
     shutdownTimeoutMs: number;
     report: (error: unknown, context: string) => void;
     delivery: InMemorySyncDelivery;
+    mcpHandler?: (
+      request: McpHttpRequest,
+      options?: { expectedTaskId?: string },
+    ) => Promise<McpHttpResponse>;
   },
 ): RuntimeServerOptions {
   return {
@@ -291,6 +329,7 @@ function buildServerOptions(
     ...(options.maxPayloadBytes !== undefined ? { maxPayloadBytes: options.maxPayloadBytes } : {}),
     ...(options.maxConnections !== undefined ? { maxConnections: options.maxConnections } : {}),
     ...(options.closeGraceMs !== undefined ? { closeGraceMs: options.closeGraceMs } : {}),
+    ...(base.mcpHandler !== undefined ? { mcpHandler: base.mcpHandler } : {}),
   };
 }
 
@@ -301,6 +340,8 @@ function createStopController(deps: {
   learning: LearningCore;
   gateway: LlmGateway;
   projections: LlmSyncProjections;
+  taskMcpEndpoint: TaskMcpEndpoint;
+  taskMcpTokens: TaskMcpTokenRegistry;
   database: DaemonDatabase;
   detachChat: () => void;
   providerRegistry: ProviderRegistry;
@@ -356,6 +397,15 @@ function createStopController(deps: {
         deps.shutdownTimeoutMs,
         deps.report,
       );
+      await boundedStep(
+        'taskMcp',
+        () => {
+          deps.taskMcpEndpoint.endAll();
+          deps.taskMcpTokens.revokeAll();
+        },
+        deps.shutdownTimeoutMs,
+        deps.report,
+      );
       await boundedStep('chat', deps.detachChat, deps.shutdownTimeoutMs, deps.report);
       await boundedStep(
         'projections',
@@ -408,7 +458,13 @@ export async function createDaemonRuntime(options: DaemonRuntimeOptions): Promis
     const endpoint = await resolveRuntimeEndpoint(dataDir, options.endpoint);
     database = await openDaemonDatabase({
       path: join(dataDir, 'daemon.db'),
-      modules: [chatSessionsModule],
+      modules: [
+        chatSessionsModule,
+        programGenerationsModule,
+        tutorAccessModule,
+        exerciseBankModule,
+        exerciseGenerationModule,
+      ],
       now: () => new Date(now()),
       onCheckpointError: (error) => report(error, 'database:checkpoint'),
       onWarning: (message, error) => report(error, `database:${message}`),
@@ -554,6 +610,7 @@ async function createDaemonRuntimeInstance(
   );
   const toolRegistry = new ToolRegistry();
   const pluginTools = new PluginToolRegistrar(toolRegistry);
+  registerProgramAuthoringTools(toolRegistry, { learning });
   const mcp = new McpManager({
     reportError: (error, context) => report(error, `mcp:${context}`),
   });
@@ -593,9 +650,65 @@ async function createDaemonRuntimeInstance(
     },
     onError: (error, taskId) => report(error, contextWithTask('task-content', taskId)),
   });
-  const chat = new ChatSessionCoordinator(new ChatSessionStore(database), taskStore, taskContent);
+  const tutor = new TutorAccessController({
+    database,
+    providers: providerRegistry,
+    grants,
+    getRoutingConfig: () => routingConfig,
+    gateway: () => gatewayRef.current,
+  });
+  const redactText = (text: string) => taskContent.redactText(text);
+  const bank = new ExerciseBank({ database, learning, redactText });
+  const chatStore: ChatSessionStore = new ChatSessionStore(
+    database,
+    (modelId) => tutor.consentId(modelId),
+    (pin) => bank.isWithdrawn(pin),
+    (pin) => exercise.protected(pin),
+  );
+  const chat = new ChatSessionCoordinator(chatStore, taskStore, taskContent);
+  const study = new StudyService({
+    store: chatStore,
+    learning,
+    chat,
+    redactText: (text) => chat.taskContent.redactText(text),
+    reviewAllowed: (modelId) => tutor.consentId(modelId) !== undefined,
+    widgetsAllowed: (modelId, document) => tutor.widgetsAllowed(modelId, document),
+    reportError: (error, context) => report(error, context),
+  });
+  study.reconcileUnresolved();
+  const pluginHost = new PluginHost({
+    hostVersion: options.hostVersion ?? serverVersion,
+    dataRoot: join(dataDir, 'plugins'),
+    ...(options.pluginServices !== undefined ? { services: options.pluginServices } : {}),
+    onError: (error: unknown, pluginId: string) => report(error, `plugin:${pluginId}`),
+  });
+  await registerFirstPartyExerciseModes(pluginHost);
+  await tutor.register(
+    pluginHost,
+    () =>
+      new TutorService({
+        store: chatStore,
+        study,
+        learning,
+        redactText: (text) => chat.taskContent.redactText(text),
+        authorized: (record) => tutor.authorized(record),
+        widgets: () => learningWidgets(pluginHost),
+      }),
+  );
+  chat.setTutorCommitResolver((record) => tutor.commit(record));
+  const taskMcpTokens = new TaskMcpTokenRegistry();
+  const taskMcpEndpoint = new TaskMcpEndpoint({
+    tokenRegistry: taskMcpTokens,
+    onError: (reportError) =>
+      report(
+        reportError.error,
+        contextWithTask(`task-mcp:${reportError.operation}`, reportError.taskId),
+      ),
+  });
+  const serverRef: { current?: RuntimeServer } = {};
   const gateway = new LlmGateway({
     chat,
+    tutor,
     redactionSecrets: [runtimeToken],
     clock: now,
     providers: providerRegistry,
@@ -611,15 +724,83 @@ async function createDaemonRuntimeInstance(
     projections,
     taskContent,
     logSink,
+    tokenRegistry: taskMcpTokens,
+    mcpEndpoint: taskMcpEndpoint,
+    getMcpEndpointUrl: () => mcpEndpointUrlFromAddress(serverRef.current?.address()),
     ...(options.storageRecovery !== undefined ? { storageRecovery: options.storageRecovery } : {}),
     getWebConfig: () => webTools.getConfigSnapshot(),
     onError: (error, context) =>
       report(error, contextWithTask(`gateway:${context.operation}`, context.taskId)),
   });
   gatewayRef.current = gateway;
+  const modes = () => exerciseModes(pluginHost);
+  const exerciseGeneration = new ExerciseGenerationService({
+    database,
+    gateway,
+    bank,
+    learning,
+    consentId: (modelId) => tutor.consentId(modelId),
+    redactText,
+    criteria: (mode) => modes().find((entry) => entry.mode === mode)?.criteria,
+  });
+  const exercise = new ExerciseService({
+    store: chatStore,
+    chat,
+    bank,
+    learning,
+    generation: exerciseGeneration,
+    redactText,
+    modes,
+  });
+  exercise.recover();
+  const detachExercises = chat.subscribe((event) => {
+    if (event.kind === 'remove') exercise.forget(event.sessionId);
+  });
+  chat.setStudyReconciler(() => {
+    study.reconcileSafe();
+    exercise.reconcilePending();
+  });
+  chat.setStudyPendingCheck(
+    (sessionId) => study.hasPendingProjection(sessionId) || exercise.pending(sessionId),
+  );
+  const programGeneration = new ProgramGenerationService({
+    database,
+    gateway,
+    chat,
+    learning,
+    now,
+    reportError: (error, context) => report(error, `program-generation:${context}`),
+  });
 
+  const tutorProgram = new TutorProgramService({
+    database,
+    gateway,
+    generation: programGeneration,
+    store: chatStore,
+    chat,
+    learning,
+    now,
+    reportError: (error, context) => report(error, `tutor-program:${context}`),
+  });
+  chat.setProgramReader((sessionId) => tutorProgram.current(sessionId));
   const settingsRouter = createLlmSettingsRouter({
     chat,
+    study: {
+      studyAction: (args) => study.studyAction(args),
+      getActiveStudyStep: async (args) => {
+        exercise.reconcilePending();
+        const result = await study.getActiveStudyStep(args);
+        if (result.step?.exercise) result.step = exercise.project(result.step);
+        return result;
+      },
+    },
+    exercise,
+    tutor: {
+      get: (modelId) => tutor.get(modelId),
+      set: (modelId, enabled, discoverWidgets) => tutor.set(modelId, enabled, discoverWidgets),
+      removeProvider: (configId) => tutor.removeProvider(configId),
+      action: (callerId, args) => tutorProgram.action(callerId, args),
+    },
     configStore,
     secrets,
     registry: providerRegistry,
@@ -630,6 +811,7 @@ async function createDaemonRuntimeInstance(
     taskStore,
     taskQueue: gateway.queue,
     submitTask: (callerId, request) => gateway.submitTask(callerId, request),
+    programGeneration,
     listToolDefinitions: () => [...webTools.listTools(), ...toolRegistry.list()],
     webTools: { updateConfig: (config) => webTools.updateConfig(config) },
     logger: runtimeLogger,
@@ -743,17 +925,19 @@ async function createDaemonRuntimeInstance(
       shutdownTimeoutMs,
       report,
       delivery,
+      mcpHandler: (request, mcpOptions) => taskMcpEndpoint.handleRequest(request, mcpOptions),
     }),
   );
-
-  const pluginHost = new PluginHost({
-    hostVersion: options.hostVersion ?? serverVersion,
-    dataRoot: join(dataDir, 'plugins'),
-    ...(options.pluginServices !== undefined ? { services: options.pluginServices } : {}),
-    onError: (error: unknown, pluginId: string) => report(error, `plugin:${pluginId}`),
-  });
+  serverRef.current = server;
 
   await gateway.recover();
+  await exerciseGeneration.initialize();
+  try {
+    await programGeneration.initialize();
+    await tutorProgram.initialize();
+  } catch (error) {
+    report(error, 'program-generation:initialize');
+  }
 
   const learningService: DaemonLearningService = {
     get journalSeq() {
@@ -762,6 +946,11 @@ async function createDaemonRuntimeInstance(
     conceptViews: () => learning.conceptViews(),
     conceptView: (conceptId) => learning.conceptView(conceptId),
     plan: () => learning.plan(),
+    studyConceptVersion: (conceptId) => learning.studyConceptVersion(conceptId),
+    studyEligible: (conceptId) => learning.studyEligible(conceptId),
+    studyPlan: (options) => learning.studyPlan(options),
+    confirmStudyStep: (input) => learning.confirmStudyStep(input),
+    studyReceipt: (stepId) => learning.studyReceipt(stepId),
   };
 
   const llm: DaemonLlmServices = {
@@ -781,18 +970,28 @@ async function createDaemonRuntimeInstance(
     taskContent,
     projections,
     settingsRouter,
+    programGeneration,
+    taskMcpEndpoint,
+    taskMcpTokens,
     getRoutingConfig: () => routingConfig,
   };
 
   const stopController = createStopController({
     database,
-    detachChat: chatSync.detach,
+    detachChat: () => {
+      exerciseGeneration.close();
+      detachExercises();
+      tutorProgram.close();
+      chatSync.detach();
+    },
     server,
     dispatcher,
     settingsRouter,
     learning,
     gateway,
     projections,
+    taskMcpEndpoint,
+    taskMcpTokens,
     providerRegistry,
     pluginHost,
     delivery,

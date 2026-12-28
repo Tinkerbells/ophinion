@@ -10,6 +10,8 @@ import type {
   ChatSessionFork,
   ChatSessionSummary,
   ChatSessionUpdate,
+  ExerciseAction,
+  ExerciseResult,
   LlmErrorEnvelope,
   LlmRecoveryStatus,
   LlmSyncArgs,
@@ -24,6 +26,8 @@ import type {
   ProviderModelCuration,
   ProviderTypesResult,
   RoutingConfig,
+  StudyAction,
+  StudyResult,
   TaskRecord,
   TaskStatus,
   TaskSubmitRequest,
@@ -36,7 +40,24 @@ import type {
   ToolSourceSnapshot,
   WebConfigSnapshot,
   WebConfigUpdate,
+  GetTutorAccessArgs,
+  SetTutorAccessArgs,
+  TutorAccess,
+  TutorProgramAction,
+  TutorProgramReview,
 } from '@ophinion/protocol/llm';
+import type {
+  ProgramGenerationListResult,
+  ProgramGenerationRecord,
+  ProgramGenerationRequest,
+} from '@ophinion/protocol/program';
+import {
+  ProgramGenerationIdArgsSchema,
+  ProgramGenerationListArgsSchema,
+  ProgramGenerationListResultSchema,
+  ProgramGenerationRecordSchema,
+  ProgramGenerationRequestSchema,
+} from '@ophinion/protocol/program';
 import {
   LLM_ERROR_DETAILS_MAX_ENTRIES,
   LLM_ERROR_DETAILS_MAX_KEY_LENGTH,
@@ -56,10 +77,20 @@ import {
   parseChatSessionFork,
   parseChatSessionSummary,
   parseChatSessionUpdate,
+  parseExerciseAction,
+  parseExerciseResult,
+  parseGetActiveStudyStepArgs,
+  parseGetTutorAccessArgs,
   parseProviderModelCuration,
   parseProviderSnapshotResult,
   parseProviderTypesResult,
+  parseSetTutorAccessArgs,
+  parseStudyAction,
+  parseStudyResult,
   parseTaskCancelRequest,
+  parseTutorAccess,
+  parseTutorProgramAction,
+  parseTutorProgramReview,
   parseTaskCancelResult,
   parseTaskQueryResult,
   parseTaskSubmitRequest,
@@ -120,6 +151,18 @@ export const LLM_SETTINGS_ACTIONS = [
   'updateChatSession',
   'forkChatSession',
   'deleteChatSession',
+  'studyAction',
+  'exerciseAction',
+  'getActiveStudyStep',
+  'submitProgramGeneration',
+  'getProgramGeneration',
+  'listProgramGenerations',
+  'cancelProgramGeneration',
+  'applyProgramGeneration',
+  'rejectProgramGeneration',
+  'tutorProgramAction',
+  'getTutorAccess',
+  'setTutorAccess',
 ] as const;
 export type LlmSettingsAction = (typeof LLM_SETTINGS_ACTIONS)[number];
 
@@ -173,6 +216,18 @@ export interface LlmSettingsResults {
   updateChatSession: ChatSessionSummary;
   forkChatSession: ChatSessionSummary;
   deleteChatSession: ChatSessionDeleteResult;
+  studyAction: StudyResult;
+  exerciseAction: ExerciseResult;
+  getActiveStudyStep: StudyResult;
+  submitProgramGeneration: ProgramGenerationRecord;
+  getProgramGeneration: ProgramGenerationRecord;
+  listProgramGenerations: ProgramGenerationListResult;
+  cancelProgramGeneration: ProgramGenerationRecord;
+  applyProgramGeneration: ProgramGenerationRecord;
+  rejectProgramGeneration: ProgramGenerationRecord;
+  tutorProgramAction: TutorProgramReview;
+  getTutorAccess: TutorAccess;
+  setTutorAccess: TutorAccess;
 }
 
 export interface LlmSettingsClientOptions {
@@ -593,40 +648,131 @@ export class LlmSettingsClient {
       validateCommandInput(() => parseChatSessionDelete(deletion)),
     );
   }
+
+  async studyAction(action: StudyAction): Promise<LlmSettingsResults['studyAction']> {
+    return this.request(
+      'studyAction',
+      validateCommandInput(() => parseStudyAction(action)),
+    );
+  }
+
+  async exerciseAction(args: ExerciseAction): Promise<LlmSettingsResults['exerciseAction']> {
+    return this.request(
+      'exerciseAction',
+      validateCommandInput(() => parseExerciseAction(args)),
+    );
+  }
+
+  async getActiveStudyStep(
+    args: { sessionId?: string } = {},
+  ): Promise<LlmSettingsResults['getActiveStudyStep']> {
+    return this.request(
+      'getActiveStudyStep',
+      validateCommandInput(() => parseGetActiveStudyStepArgs(args)),
+    );
+  }
+
+  async submitProgramGeneration(
+    request: ProgramGenerationRequest,
+  ): Promise<ProgramGenerationRecord> {
+    return this.request(
+      'submitProgramGeneration',
+      validateCommandInput(() => ProgramGenerationRequestSchema.parse(request)),
+    );
+  }
+
+  async getProgramGeneration(generationId: string): Promise<ProgramGenerationRecord> {
+    return this.request(
+      'getProgramGeneration',
+      validateCommandInput(() => ProgramGenerationIdArgsSchema.parse({ generationId })),
+    );
+  }
+
+  async listProgramGenerations(limit?: number): Promise<ProgramGenerationListResult> {
+    return this.request(
+      'listProgramGenerations',
+      validateCommandInput(() =>
+        ProgramGenerationListArgsSchema.parse(limit === undefined ? {} : { limit }),
+      ),
+    );
+  }
+
+  async cancelProgramGeneration(generationId: string): Promise<ProgramGenerationRecord> {
+    return this.request(
+      'cancelProgramGeneration',
+      validateCommandInput(() => ProgramGenerationIdArgsSchema.parse({ generationId })),
+    );
+  }
+
+  async applyProgramGeneration(generationId: string): Promise<ProgramGenerationRecord> {
+    return this.request(
+      'applyProgramGeneration',
+      validateCommandInput(() => ProgramGenerationIdArgsSchema.parse({ generationId })),
+    );
+  }
+
+  async rejectProgramGeneration(generationId: string): Promise<ProgramGenerationRecord> {
+    return this.request(
+      'rejectProgramGeneration',
+      validateCommandInput(() => ProgramGenerationIdArgsSchema.parse({ generationId })),
+    );
+  }
+
+  async tutorProgramAction(args: TutorProgramAction): Promise<TutorProgramReview> {
+    return this.request(
+      'tutorProgramAction',
+      validateCommandInput(() => parseTutorProgramAction(args)),
+    );
+  }
+
+  async getTutorAccess(args: GetTutorAccessArgs): Promise<TutorAccess> {
+    return this.request(
+      'getTutorAccess',
+      validateCommandInput(() => parseGetTutorAccessArgs(args)),
+    );
+  }
+
+  async setTutorAccess(args: SetTutorAccessArgs): Promise<TutorAccess> {
+    return this.request(
+      'setTutorAccess',
+      validateCommandInput(() => parseSetTutorAccessArgs(args)),
+    );
+  }
 }
+
+const SETTINGS_RESULT_PARSERS: Partial<Record<LlmSettingsAction, (result: unknown) => unknown>> = {
+  getProviderTypes: parseProviderTypesResult,
+  submitTask: parseTaskSubmitResult,
+  getTask: parseTaskQueryResult,
+  cancelTask: parseTaskCancelResult,
+  updateChatSession: parseChatSessionSummary,
+  forkChatSession: parseChatSessionSummary,
+  deleteChatSession: parseChatSessionDeleteResult,
+  studyAction: parseStudyResult,
+  getActiveStudyStep: parseStudyResult,
+  exerciseAction: parseExerciseResult,
+  setProviderConfig: parseProviderSnapshotResult,
+  setProviderModels: parseProviderSnapshotResult,
+  testProvider: parseProviderSnapshotResult,
+  refreshCatalog: parseProviderSnapshotResult,
+  listProgramGenerations: (result) => ProgramGenerationListResultSchema.parse(result),
+  submitProgramGeneration: (result) => ProgramGenerationRecordSchema.parse(result),
+  getProgramGeneration: (result) => ProgramGenerationRecordSchema.parse(result),
+  cancelProgramGeneration: (result) => ProgramGenerationRecordSchema.parse(result),
+  applyProgramGeneration: (result) => ProgramGenerationRecordSchema.parse(result),
+  rejectProgramGeneration: (result) => ProgramGenerationRecordSchema.parse(result),
+  tutorProgramAction: parseTutorProgramReview,
+  getTutorAccess: parseTutorAccess,
+  setTutorAccess: parseTutorAccess,
+};
 
 function validateResultForAction<A extends LlmSettingsAction>(
   action: A,
   result: unknown,
 ): LlmSettingsResults[A] {
   try {
-    if (action === 'getProviderTypes') {
-      return parseProviderTypesResult(result) as LlmSettingsResults[A];
-    }
-    if (action === 'submitTask') {
-      return parseTaskSubmitResult(result) as LlmSettingsResults[A];
-    }
-    if (action === 'getTask') {
-      return parseTaskQueryResult(result) as LlmSettingsResults[A];
-    }
-    if (action === 'cancelTask') {
-      return parseTaskCancelResult(result) as LlmSettingsResults[A];
-    }
-    if (action === 'updateChatSession' || action === 'forkChatSession') {
-      return parseChatSessionSummary(result) as LlmSettingsResults[A];
-    }
-    if (action === 'deleteChatSession') {
-      return parseChatSessionDeleteResult(result) as LlmSettingsResults[A];
-    }
-    if (
-      action === 'setProviderConfig' ||
-      action === 'setProviderModels' ||
-      action === 'testProvider' ||
-      action === 'refreshCatalog'
-    ) {
-      return parseProviderSnapshotResult(result) as LlmSettingsResults[A];
-    }
-    return result as LlmSettingsResults[A];
+    const parse = SETTINGS_RESULT_PARSERS[action];
+    return (parse === undefined ? result : parse(result)) as LlmSettingsResults[A];
   } catch (error) {
     throw new LlmSettingsError({
       code: 'internal',
@@ -689,6 +835,18 @@ export {
   type LlmTaskWaitOptions,
 } from './tasks.js';
 export {
+  DEFAULT_PROGRAM_GENERATION_POLL_FACTOR,
+  DEFAULT_PROGRAM_GENERATION_POLL_INITIAL_MS,
+  DEFAULT_PROGRAM_GENERATION_POLL_MAX_MS,
+  PROGRAM_GENERATION_RUN_MAX_WALL_MS,
+  ProgramGenerationTimeoutError,
+  isTerminalProgramGenerationStatus,
+  runProgramGeneration,
+  type ProgramGenerationClient,
+  type ProgramGenerationPollBackoff,
+  type ProgramGenerationRunOptions,
+} from './program-generation.js';
+export {
   chatSessionsReducer,
   chatTranscriptReducer,
   createChatSessionsReducer,
@@ -718,6 +876,8 @@ export type { AsyncKeyValueStorage, ManagedSyncPersistence } from '../sync/index
 export type {
   CallerGrants,
   CatalogModel,
+  ChatAssistantMessage,
+  ChatLearnerMessage,
   ChatMessage,
   ChatSessionDelete,
   ChatSessionDeleteResult,
@@ -726,9 +886,35 @@ export type {
   ChatSessionUpdate,
   ChatSessionsEvent,
   ChatSessionsSnapshot,
+  ChatStudyMessage,
+  ChatTextMessage,
   ChatTranscriptEvent,
   ChatTranscriptSnapshot,
   ChatTurn,
+  ChatTurnTutor,
+  ExerciseAction,
+  ExerciseActivity,
+  ExerciseActivityKind,
+  ExerciseAssistance,
+  ExerciseDraft,
+  ExerciseFeedback,
+  ExerciseFormat,
+  ExerciseItem,
+  ExerciseJob,
+  ExerciseJobStatus,
+  ExerciseMode,
+  ExerciseMove,
+  ExerciseOrigin,
+  ExercisePin,
+  ExercisePreview,
+  ExerciseRating,
+  ExerciseResult,
+  ExerciseStage,
+  ExerciseStatus,
+  ExerciseSummary,
+  ExerciseVerdict,
+  GetActiveStudyStepArgs,
+  GetTutorAccessArgs,
   PermissionRequest,
   PermissionResponse,
   PermissionResolution,
@@ -747,6 +933,22 @@ export type {
   ProviderTypesResult,
   Route,
   RoutingConfig,
+  StudyAction,
+  StudyAnswerRequest,
+  StudyBeginRequest,
+  StudyConfirmRequest,
+  StudyEmptyReason,
+  StudyMode,
+  StudyOutcome,
+  StudyPhase,
+  StudyReason,
+  StudyResult,
+  StudyRevealRequest,
+  StudySkipRequest,
+  StudyStartAction,
+  StudyStartRequest,
+  StudyStep,
+  SetTutorAccessArgs,
   TaskContentDelta,
   TaskContentKind,
   TaskContentSnapshot,
@@ -761,4 +963,23 @@ export type {
   ToolPolicy,
   ToolSourceSnapshot,
   WebConfigSnapshot,
+  TutorAccess,
+  TutorAssessmentEffect,
+  TutorEffect,
+  TutorEffectMode,
+  TutorIntent,
+  TutorPresentEffect,
+  TutorProgram,
+  TutorProgramAction,
+  TutorProgramEffect,
+  TutorProgramReview,
 } from '@ophinion/protocol/llm';
+export type {
+  ProgramGenerationError,
+  ProgramGenerationListResult,
+  ProgramGenerationRecord,
+  ProgramGenerationRequest,
+  ProgramGenerationSource,
+  ProgramGenerationSourceSummary,
+  ProgramGenerationStatus,
+} from '@ophinion/protocol/program';

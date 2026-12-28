@@ -2,6 +2,15 @@
 // computation. No filesystem, clock or sync side effects live here.
 
 import {
+  PROGRAM_DIAGNOSTIC_CODES,
+  programDocumentDigest,
+  sha256Hex,
+  validateProgramDocument,
+  type ProgramConcept,
+  type ProgramDiagnostic,
+  type ProgramDocument,
+} from '@ophinion/program';
+import {
   ATTEMPT_OUTCOMES,
   ATTEMPT_RECORDED_EVENT_TYPE,
   CONCEPT_PREREQUISITES_SET_EVENT_TYPE,
@@ -11,6 +20,7 @@ import {
   LEARNING_CONCEPT_ID_MAX_LENGTH,
   LEARNING_CONCEPT_TITLE_MAX_LENGTH,
   LEARNING_CONCEPT_TOPIC_MAX_LENGTH,
+  LEARNING_CONCEPT_VERSION_MAX_LENGTH,
   LEARNING_CONCEPTS_MAX_COUNT,
   LEARNING_DAY_MS,
   LEARNING_DEFAULT_TOPIC,
@@ -22,12 +32,14 @@ import {
   LEARNING_PREREQUISITES_MAX_COUNT,
   LEARNING_TIMESTAMP_MAX_LENGTH,
   MASTERY_SOURCES,
+  PROGRAM_APPLIED_EVENT_TYPE,
   type AttemptInput,
   type AttemptOutcome,
   type AttemptRecordedEvent,
   type AttemptRecordedPayload,
   type ConceptUpsertedEvent,
   type ConceptUpsertedPayload,
+  type ExerciseEvidence,
   type LearningConcept,
   type LearningConceptView,
   type LearningGraphIntent,
@@ -37,9 +49,12 @@ import {
   type LearningPlanMeta,
   type MasterySource,
   type MasteryState,
+  type ProgramAppliedEvent,
+  type ProgramAppliedPayload,
 } from '@ophinion/protocol/learning/descriptor';
 import {
   AttemptIdSchema,
+  ExerciseEvidenceSchema,
   LearningAttemptsIntentSchema,
   LearningGraphIntentSchema,
 } from '@ophinion/protocol/learning/schemas';
@@ -52,6 +67,12 @@ export const LEARNING_DOMAIN_CODES = {
   prerequisiteCycle: 'learning.prerequisite_cycle',
   hasDependents: 'learning.has_dependents',
   conceptsLimit: 'learning.concepts_limit',
+  invalidProgram: 'learning.invalid_program',
+  programDrift: 'learning.program_drift',
+  studyStepConflict: 'learning.study_step_conflict',
+  conceptVersionMismatch: 'learning.concept_version_mismatch',
+  conceptLocked: 'learning.concept_locked',
+  conceptNotEligible: 'learning.concept_not_eligible',
 } as const;
 
 export interface ConceptEvidence {
@@ -74,6 +95,8 @@ export interface LearningConceptState {
   prerequisites: string[];
   createdAt: string;
   updatedAt: string;
+  /** Opaque incarnation/content version used to pin learning steps. */
+  version?: string;
 }
 
 export interface LearningState {
@@ -96,6 +119,25 @@ export interface LearningPlanResult {
 
 export function createInitialState(): LearningState {
   return { concepts: new Map(), evidence: new Map() };
+}
+
+/** Deterministic version for a concept restored from a snapshot that predates concept versions. */
+export function legacyConceptVersion(createdAt: string): string {
+  const ms = Date.parse(createdAt);
+  return Number.isFinite(ms) ? `legacy:${ms}` : 'legacy:invalid';
+}
+
+export function conceptVersionOf(concept: LearningConceptState): string {
+  return concept.version ?? legacyConceptVersion(concept.createdAt);
+}
+
+export function conceptVersionFor(state: LearningState, conceptId: string): string | undefined {
+  const concept = state.concepts.get(conceptId);
+  return concept === undefined ? undefined : conceptVersionOf(concept);
+}
+
+function nextConceptVersion(seq: number): string {
+  return `v1:${seq}`;
 }
 
 export function initialEvidence(): ConceptEvidence {
@@ -172,28 +214,36 @@ function upsertConceptState(
   state: LearningState,
   concept: LearningConcept,
   recordedAt: string,
+  seq: number,
 ): void {
   const existing = state.concepts.get(concept.id);
-  const next: LearningConceptState = existing
-    ? {
-        id: concept.id,
-        title: concept.title,
-        ...(concept.description !== undefined ? { description: concept.description } : {}),
-        topic: concept.topic,
-        prerequisites: existing.prerequisites,
-        createdAt: existing.createdAt,
-        updatedAt: recordedAt,
-      }
-    : {
-        id: concept.id,
-        title: concept.title,
-        ...(concept.description !== undefined ? { description: concept.description } : {}),
-        topic: concept.topic,
-        prerequisites: [],
-        createdAt: recordedAt,
-        updatedAt: recordedAt,
-      };
-  state.concepts.set(concept.id, next);
+  if (existing) {
+    const sameFields =
+      existing.title === concept.title &&
+      existing.description === concept.description &&
+      existing.topic === concept.topic;
+    state.concepts.set(concept.id, {
+      id: concept.id,
+      title: concept.title,
+      ...(concept.description !== undefined ? { description: concept.description } : {}),
+      topic: concept.topic,
+      prerequisites: existing.prerequisites,
+      createdAt: existing.createdAt,
+      updatedAt: recordedAt,
+      version: sameFields ? conceptVersionOf(existing) : nextConceptVersion(seq),
+    });
+  } else {
+    state.concepts.set(concept.id, {
+      id: concept.id,
+      title: concept.title,
+      ...(concept.description !== undefined ? { description: concept.description } : {}),
+      topic: concept.topic,
+      prerequisites: [],
+      createdAt: recordedAt,
+      updatedAt: recordedAt,
+      version: nextConceptVersion(seq),
+    });
+  }
   if (!state.evidence.has(concept.id)) state.evidence.set(concept.id, initialEvidence());
 }
 
@@ -302,10 +352,83 @@ function attemptRecordedState(
   state.evidence.set(payload.conceptId, nextAttemptEvidence(current, payload, recordedAt, seq));
 }
 
+function samePrerequisiteSet(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const leftSet = new Set(left);
+  return right.every((prerequisite) => leftSet.has(prerequisite));
+}
+
+function applyProgramConceptState(
+  state: LearningState,
+  concept: ProgramConcept,
+  recordedAt: string,
+  seq: number,
+): void {
+  const existing = state.concepts.get(concept.id);
+  if (existing) {
+    const sameContent =
+      existing.title === concept.title &&
+      existing.description === concept.description &&
+      existing.topic === concept.topic;
+    const sameFields =
+      sameContent && samePrerequisiteSet(existing.prerequisites, concept.prerequisites);
+    if (!sameFields) {
+      state.concepts.set(concept.id, {
+        id: concept.id,
+        title: concept.title,
+        ...(concept.description !== undefined ? { description: concept.description } : {}),
+        topic: concept.topic,
+        prerequisites: [...concept.prerequisites],
+        createdAt: existing.createdAt,
+        updatedAt: recordedAt,
+        version: sameContent ? conceptVersionOf(existing) : nextConceptVersion(seq),
+      });
+    }
+    if (!state.evidence.has(concept.id)) state.evidence.set(concept.id, initialEvidence());
+    return;
+  }
+  state.concepts.set(concept.id, {
+    id: concept.id,
+    title: concept.title,
+    ...(concept.description !== undefined ? { description: concept.description } : {}),
+    topic: concept.topic,
+    prerequisites: [...concept.prerequisites],
+    createdAt: recordedAt,
+    updatedAt: recordedAt,
+    version: nextConceptVersion(seq),
+  });
+  state.evidence.set(concept.id, initialEvidence());
+}
+
+function programAppliedState(
+  state: LearningState,
+  payload: ProgramAppliedPayload,
+  recordedAt: string,
+  seq: number,
+): void {
+  const validation = validateProgramDocument({
+    schemaVersion: 1,
+    program: payload.program,
+    concepts: payload.concepts,
+  });
+  if (!validation.ok) {
+    throw new Error(`Learning journal record ${seq} (${PROGRAM_APPLIED_EVENT_TYPE}) is invalid`);
+  }
+  const document = validation.document;
+  if (programDocumentDigest(document) !== payload.digest) {
+    throw new Error(
+      `Learning journal record ${seq} (${PROGRAM_APPLIED_EVENT_TYPE}) has a mismatched digest`,
+    );
+  }
+  for (const concept of document.concepts) {
+    applyProgramConceptState(state, concept, recordedAt, seq);
+  }
+}
+
 function applyRecordMutable(state: LearningState, record: LearningJournalRecord): void {
   switch (record.type) {
     case CONCEPT_UPSERTED_EVENT_TYPE:
-      upsertConceptState(state, record.payload.concept, record.recordedAt);
+      upsertConceptState(state, record.payload.concept, record.recordedAt, record.seq);
       return;
     case CONCEPT_PREREQUISITES_SET_EVENT_TYPE:
       prerequisiteSetState(
@@ -321,6 +444,9 @@ function applyRecordMutable(state: LearningState, record: LearningJournalRecord)
       return;
     case ATTEMPT_RECORDED_EVENT_TYPE:
       attemptRecordedState(state, record.payload, record.recordedAt, record.seq);
+      return;
+    case PROGRAM_APPLIED_EVENT_TYPE:
+      programAppliedState(state, record.payload, record.recordedAt, record.seq);
       return;
   }
 }
@@ -474,6 +600,13 @@ export function validateGraphIntent(state: LearningState, intent: unknown): Lear
 }
 
 export function validateAttemptIntent(state: LearningState, intent: unknown): AttemptInput {
+  if (
+    isPlainRecord(intent) &&
+    isPlainRecord(intent.attempt) &&
+    Object.prototype.hasOwnProperty.call(intent.attempt, 'exercise')
+  ) {
+    throw invalidInput('Exercise evidence requires a study step confirmation');
+  }
   const parsed = LearningAttemptsIntentSchema.safeParse(intent);
   if (!parsed.success) throw invalidInput('Invalid learning attempt intent');
   const attempt = parsed.data.attempt;
@@ -481,12 +614,147 @@ export function validateAttemptIntent(state: LearningState, intent: unknown): At
   return attempt;
 }
 
+function programDiagnosticError(diagnostic: ProgramDiagnostic): SyncDomainError {
+  const details = {
+    diagnostic: diagnostic.code,
+    path: diagnostic.path,
+    ...(diagnostic.conceptId !== undefined ? { conceptId: diagnostic.conceptId } : {}),
+  };
+  switch (diagnostic.code) {
+    case PROGRAM_DIAGNOSTIC_CODES.prerequisiteCycle:
+    case PROGRAM_DIAGNOSTIC_CODES.selfPrerequisite:
+      return new SyncDomainError({
+        code: 'conflict',
+        message: diagnostic.message,
+        domainCode: LEARNING_DOMAIN_CODES.prerequisiteCycle,
+        details,
+      });
+    case PROGRAM_DIAGNOSTIC_CODES.unresolvedPrerequisite:
+      return new SyncDomainError({
+        code: 'not_found',
+        message: diagnostic.message,
+        domainCode: LEARNING_DOMAIN_CODES.prerequisiteMissing,
+        details,
+      });
+    case PROGRAM_DIAGNOSTIC_CODES.tooManyConcepts:
+      return new SyncDomainError({
+        code: 'rejected',
+        message: diagnostic.message,
+        domainCode: LEARNING_DOMAIN_CODES.conceptsLimit,
+        details,
+      });
+    default:
+      return new SyncDomainError({
+        code: 'invalid_request',
+        message: diagnostic.message,
+        domainCode: LEARNING_DOMAIN_CODES.invalidProgram,
+        details,
+      });
+  }
+}
+
+export function buildProgramAppliedEvent(document: {
+  program: string;
+  concepts: readonly ProgramConcept[];
+}): ProgramAppliedEvent {
+  const concepts = document.concepts.map((concept) => ({
+    id: concept.id,
+    title: concept.title,
+    ...(concept.description !== undefined ? { description: concept.description } : {}),
+    topic: concept.topic,
+    prerequisites: [...concept.prerequisites],
+  }));
+  const payload: ProgramAppliedPayload = {
+    program: document.program,
+    digest: programDocumentDigest({
+      schemaVersion: 1,
+      program: document.program,
+      concepts,
+    }),
+    concepts,
+  };
+  return { type: PROGRAM_APPLIED_EVENT_TYPE, payload };
+}
+
+/**
+ * Fingerprint of the graph state a reviewed program apply depends on: the normalized document,
+ * whether applying it still fits the graph limit, and the current state of every listed concept.
+ * Unlisted edits and count changes do not drift the review unless they cross the graph limit.
+ */
+export function programReviewFingerprintForState(
+  state: LearningState,
+  document: ProgramDocument,
+): string {
+  const ids = document.concepts.map((concept) => concept.id).sort(compareStrings);
+  const existing = ids.map((id) => {
+    const concept = state.concepts.get(id);
+    if (concept === undefined) return null;
+    return {
+      id,
+      title: concept.title,
+      description: concept.description ?? null,
+      topic: concept.topic,
+      prerequisites: [...new Set(concept.prerequisites)].sort(compareStrings),
+    };
+  });
+  let newConcepts = 0;
+  for (const id of ids) {
+    if (!state.concepts.has(id)) newConcepts += 1;
+  }
+  const overLimit = state.concepts.size + newConcepts > LEARNING_CONCEPTS_MAX_COUNT;
+  return sha256Hex(
+    JSON.stringify({
+      document: programDocumentDigest(document),
+      overLimit,
+      existing,
+    }),
+  );
+}
+
+export function validateProgramIntent(state: LearningState, intent: unknown): LearningJournalEvent {
+  if (!isPlainRecord(intent) || intent.kind !== 'applyProgram' || !('document' in intent)) {
+    throw invalidInput('Invalid learning program intent');
+  }
+  const result = validateProgramDocument(intent.document);
+  if (!result.ok) {
+    const first = result.errors[0];
+    if (!first) throw invalidInput('Invalid learning program intent');
+    throw programDiagnosticError(first);
+  }
+  const document = result.document;
+  let newConcepts = 0;
+  for (const concept of document.concepts) {
+    if (!state.concepts.has(concept.id)) newConcepts += 1;
+  }
+  if (state.concepts.size + newConcepts > LEARNING_CONCEPTS_MAX_COUNT) {
+    throw new SyncDomainError({
+      code: 'rejected',
+      message: 'Concept limit reached',
+      domainCode: LEARNING_DOMAIN_CODES.conceptsLimit,
+    });
+  }
+  return buildProgramAppliedEvent(document);
+}
+
+export interface StudyAttemptBinding {
+  stepId: string;
+  stepRevision: number;
+  conceptVersion: string;
+}
+
 export function buildAttemptRecordedPayload(
-  attempt: AttemptInput,
+  attempt: AttemptInput & { exercise?: ExerciseEvidence },
   attemptId: string,
+  step?: StudyAttemptBinding,
 ): AttemptRecordedPayload {
   if (!AttemptIdSchema.safeParse(attemptId).success) {
     throw new Error('Generated attempt identifier is invalid');
+  }
+  if (
+    attempt.exercise !== undefined &&
+    !ExerciseEvidenceSchema.safeParse(attempt.exercise).success
+  ) {
+    throw new Error('Generated exercise evidence is invalid');
   }
   return {
     attemptId,
@@ -496,16 +764,34 @@ export function buildAttemptRecordedPayload(
     ...(attempt.sessionId !== undefined ? { sessionId: attempt.sessionId } : {}),
     ...(attempt.selfExplanation !== undefined ? { selfExplanation: attempt.selfExplanation } : {}),
     ...(attempt.answeredAt !== undefined ? { answeredAt: attempt.answeredAt } : {}),
+    ...(step !== undefined
+      ? {
+          stepId: step.stepId,
+          stepRevision: step.stepRevision,
+          conceptVersion: step.conceptVersion,
+        }
+      : {}),
+    ...(attempt.exercise !== undefined
+      ? {
+          exercise: {
+            questionId: attempt.exercise.questionId,
+            questionRevision: attempt.exercise.questionRevision,
+            format: attempt.exercise.format,
+            assistance: attempt.exercise.assistance,
+          },
+        }
+      : {}),
   };
 }
 
 export function buildAttemptRecordedEvent(
-  attempt: AttemptInput,
+  attempt: AttemptInput & { exercise?: ExerciseEvidence },
   attemptId: string,
+  step?: StudyAttemptBinding,
 ): AttemptRecordedEvent {
   return {
     type: ATTEMPT_RECORDED_EVENT_TYPE,
-    payload: buildAttemptRecordedPayload(attempt, attemptId),
+    payload: buildAttemptRecordedPayload(attempt, attemptId, step),
   };
 }
 
@@ -621,78 +907,115 @@ function interleaveTopics(entries: readonly PlannedEntry[]): PlannedEntry[] {
   return result;
 }
 
-export function computePlan(
+function planEntryForConcept(
   state: LearningState,
+  concept: LearningConceptState,
   now: number,
-  limit: number = LEARNING_PLAN_DEFAULT_LIMIT,
-): LearningPlanResult {
-  if (!Number.isFinite(now)) throw new RangeError('Plan clock must be a finite timestamp');
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > LEARNING_PLAN_MAX_LIMIT) {
-    throw new RangeError(`Plan limit must be an integer between 1 and ${LEARNING_PLAN_MAX_LIMIT}`);
+): PlannedEntry | null {
+  const evidence = state.evidence.get(concept.id) ?? initialEvidence();
+  const view = deriveConceptViewFrom(state, concept);
+  const dueAtMs =
+    evidence.dueAt === null
+      ? null
+      : timestampMs(evidence.dueAt, `Concept ${concept.id} due timestamp`);
+  if (evidence.needsReexplanation && dueAtMs !== null && dueAtMs <= now) {
+    return {
+      conceptId: concept.id,
+      title: concept.title,
+      topic: concept.topic,
+      reason: 'relearn',
+      mastery: view.mastery,
+      dueAt: evidence.dueAt,
+      dueAtMs,
+      unmetPrerequisites: view.unmetPrerequisites,
+    };
   }
+  if (
+    evidence.attemptCount > 0 &&
+    !evidence.needsReexplanation &&
+    dueAtMs !== null &&
+    dueAtMs <= now &&
+    view.mastery !== 'unseen'
+  ) {
+    return {
+      conceptId: concept.id,
+      title: concept.title,
+      topic: concept.topic,
+      reason: 'review',
+      mastery: view.mastery,
+      dueAt: evidence.dueAt,
+      dueAtMs,
+      unmetPrerequisites: [],
+    };
+  }
+  if (
+    evidence.attemptCount === 0 &&
+    view.unlocked &&
+    view.mastery === 'unseen' &&
+    dueAtMs === null
+  ) {
+    return {
+      conceptId: concept.id,
+      title: concept.title,
+      topic: concept.topic,
+      reason: 'new',
+      mastery: view.mastery,
+      dueAt: evidence.dueAt,
+      dueAtMs,
+      unmetPrerequisites: [],
+    };
+  }
+  return null;
+}
+
+/** Unbounded single-concept scheduler eligibility; independent of plan bounds and exclusions. */
+export function isConceptEligible(state: LearningState, conceptId: string, now: number): boolean {
+  if (!Number.isFinite(now)) throw new RangeError('Eligibility clock must be a finite timestamp');
+  const concept = state.concepts.get(conceptId);
+  return concept !== undefined && planEntryForConcept(state, concept, now) !== null;
+}
+
+function collectPlanEntries(state: LearningState, now: number): PlannedEntry[] {
   const relearn: PlannedEntry[] = [];
   const review: PlannedEntry[] = [];
   const fresh: PlannedEntry[] = [];
 
   for (const concept of state.concepts.values()) {
-    const evidence = state.evidence.get(concept.id) ?? initialEvidence();
-    const view = deriveConceptViewFrom(state, concept);
-    const dueAtMs =
-      evidence.dueAt === null
-        ? null
-        : timestampMs(evidence.dueAt, `Concept ${concept.id} due timestamp`);
-    if (evidence.needsReexplanation && dueAtMs !== null && dueAtMs <= now) {
-      relearn.push({
-        conceptId: concept.id,
-        title: concept.title,
-        topic: concept.topic,
-        reason: 'relearn',
-        mastery: view.mastery,
-        dueAt: evidence.dueAt,
-        dueAtMs,
-        unmetPrerequisites: view.unmetPrerequisites,
-      });
-    } else if (
-      evidence.attemptCount > 0 &&
-      !evidence.needsReexplanation &&
-      dueAtMs !== null &&
-      dueAtMs <= now &&
-      view.mastery !== 'unseen'
-    ) {
-      review.push({
-        conceptId: concept.id,
-        title: concept.title,
-        topic: concept.topic,
-        reason: 'review',
-        mastery: view.mastery,
-        dueAt: evidence.dueAt,
-        dueAtMs,
-        unmetPrerequisites: [],
-      });
-    } else if (
-      evidence.attemptCount === 0 &&
-      view.unlocked &&
-      view.mastery === 'unseen' &&
-      dueAtMs === null
-    ) {
-      fresh.push({
-        conceptId: concept.id,
-        title: concept.title,
-        topic: concept.topic,
-        reason: 'new',
-        mastery: view.mastery,
-        dueAt: evidence.dueAt,
-        dueAtMs,
-        unmetPrerequisites: [],
-      });
-    }
+    const entry = planEntryForConcept(state, concept, now);
+    if (entry === null) continue;
+    if (entry.reason === 'relearn') relearn.push(entry);
+    else if (entry.reason === 'review') review.push(entry);
+    else fresh.push(entry);
   }
 
-  const ordered = [
-    ...interleaveTopics(relearn),
-    ...interleaveTopics(review),
-    ...interleaveTopics(fresh),
-  ];
+  return [...interleaveTopics(relearn), ...interleaveTopics(review), ...interleaveTopics(fresh)];
+}
+
+export interface StudyPlanFilter {
+  /** Keep only due reviews; relearn, new and other reasons are excluded. */
+  reviewOnly?: boolean;
+  /** Exact topics to exclude before the plan bound is applied. */
+  excludeTopics?: readonly string[];
+}
+
+export function computeStudyPlan(
+  state: LearningState,
+  now: number,
+  limit: number = LEARNING_PLAN_DEFAULT_LIMIT,
+  filter: StudyPlanFilter = {},
+): LearningPlanResult {
+  if (!Number.isFinite(now)) throw new RangeError('Plan clock must be a finite timestamp');
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > LEARNING_PLAN_MAX_LIMIT) {
+    throw new RangeError(`Plan limit must be an integer between 1 and ${LEARNING_PLAN_MAX_LIMIT}`);
+  }
+  let ordered = collectPlanEntries(state, now);
+  if (filter.reviewOnly === true) {
+    ordered = ordered.filter((entry) => entry.reason === 'review');
+  }
+  if (filter.excludeTopics !== undefined && filter.excludeTopics.length > 0) {
+    const excluded = new Set(filter.excludeTopics);
+    ordered = ordered.filter((entry) => !excluded.has(entry.topic));
+  }
   const totalEligible = ordered.length;
   const selected = ordered.slice(0, limit);
   const items: LearningPlanItem[] = selected.map((entry, index) => ({
@@ -714,6 +1037,14 @@ export function computePlan(
       remaining: Math.max(0, totalEligible - items.length),
     },
   };
+}
+
+export function computePlan(
+  state: LearningState,
+  now: number,
+  limit: number = LEARNING_PLAN_DEFAULT_LIMIT,
+): LearningPlanResult {
+  return computeStudyPlan(state, now, limit);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -851,7 +1182,8 @@ function parseSerializedConcept(
   seen: ReadonlySet<string>,
 ): SerializedConceptState | null {
   if (!isPlainRecord(entry)) return null;
-  const { id, title, description, topic, prerequisites, createdAt, updatedAt, evidence } = entry;
+  const { id, title, description, topic, prerequisites, createdAt, updatedAt, version, evidence } =
+    entry;
   if (!isIdentifier(id, LEARNING_CONCEPT_ID_MAX_LENGTH)) return null;
   if (seen.has(id)) return null;
   if (!isNonBlankBounded(title, LEARNING_CONCEPT_TITLE_MAX_LENGTH)) return null;
@@ -866,6 +1198,9 @@ function parseSerializedConcept(
   if (parsedPrerequisites === null) return null;
   if (!isTimestamp(createdAt)) return null;
   if (!isTimestamp(updatedAt)) return null;
+  if (version !== undefined && !isIdentifier(version, LEARNING_CONCEPT_VERSION_MAX_LENGTH)) {
+    return null;
+  }
   const parsedEvidence = parseEvidence(evidence);
   if (parsedEvidence === null) return null;
   return {
@@ -876,6 +1211,7 @@ function parseSerializedConcept(
     prerequisites: parsedPrerequisites,
     createdAt,
     updatedAt,
+    ...(version !== undefined ? { version } : {}),
     evidence: parsedEvidence,
   };
 }
@@ -921,6 +1257,7 @@ export function restoreState(serialized: SerializedLearningState): LearningState
       prerequisites: [...concept.prerequisites],
       createdAt: concept.createdAt,
       updatedAt: concept.updatedAt,
+      version: concept.version ?? legacyConceptVersion(concept.createdAt),
     });
     state.evidence.set(concept.id, { ...concept.evidence });
   }
@@ -938,6 +1275,7 @@ export function serializeState(state: LearningState): SerializedLearningState {
       prerequisites: [...concept.prerequisites],
       createdAt: concept.createdAt,
       updatedAt: concept.updatedAt,
+      version: conceptVersionOf(concept),
       evidence: { ...(state.evidence.get(concept.id) ?? initialEvidence()) },
     }));
   return { concepts };

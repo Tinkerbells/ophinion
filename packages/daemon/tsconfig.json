@@ -10,5 +10,15 @@
     "types": ["node"]
   },
   "include": ["src"],
-  "references": [{ "path": "../protocol" }, { "path": "../plugin-host" }]
+  "references": [
+    {
+      "path": "../plugin-host"
+    },
+    {
+      "path": "../program"
+    },
+    {
+      "path": "../protocol"
+    }
+  ]
 }

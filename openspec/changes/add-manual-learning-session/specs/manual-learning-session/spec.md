@@ -8,7 +8,7 @@ Give learners a way to practice from their own plan and record recall evidence w
 
 ### Requirement: Explicit practice connection
 
-Practice SHALL be reachable without creating a chat. It MUST connect only on explicit request, keep credentials in memory only, and never expose them in navigation, diagnostics or saved preferences.
+Manual practice SHALL be reachable in the conversation workspace without a prior message, model or plugin. Web and native clients MUST connect only on explicit request; desktop uses the shared bridge. Credentials MUST stay in memory and never appear in navigation, diagnostics or saved preferences.
 
 #### Scenario: Connect without a model
 

@@ -8,6 +8,7 @@ import { createDaemonRuntime, type DaemonRuntime } from './composition.js';
 import { instanceLockPath, instanceRecordPath } from './instance.js';
 
 const TEST_TOKEN = 'ipc-integration-token';
+const RETIRED_V2_PROTOCOL_VERSION = 2;
 
 type WireMessage = Record<string, unknown>;
 type RawFrameData = Buffer | ArrayBuffer | Buffer[];
@@ -345,13 +346,14 @@ describe('local IPC runtime server', () => {
       requestId: 'old-version',
       clientId: 'ipc-client',
       token: TEST_TOKEN,
-      protocolVersion: RUNTIME_PROTOCOL_VERSION - 1,
+      protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
     });
     const oldVersionError = await oldVersion.next((message) => message.type === 'runtime.error');
     expect(errorOf(oldVersionError)).toMatchObject({
       code: 'unsupported',
       domainCode: 'protocol_version',
     });
+    expect(payloadOf(oldVersionError).requestId).toBe('old-version');
     await oldVersion.waitClosed();
   });
 

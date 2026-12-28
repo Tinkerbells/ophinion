@@ -21,9 +21,29 @@ import { metrics, spacing, type Colors } from '../../../tokens';
 import { mixHexColors, relativeLuminance } from '../../../tokens/contrast';
 import { Button, PressHighlight } from '../controls/button';
 import { Text } from '../layout';
+import {
+  ANSWER_INPUT_LABEL,
+  feedbackDisclosure,
+  MESSAGE_INPUT_LABEL,
+  SEND_CHAT_LABEL,
+  SUBMIT_FEEDBACK_LABEL,
+  SUBMIT_MANUALLY_LABEL,
+} from '../study/copy';
+import type { StudyMode } from '../study/types';
 import { AttachmentButton, AttachmentList, type ComposerAttachment } from './composer-attachments';
 import { ComposerConfigurationContext } from './composer-config';
 import { COMPOSER_PLACEHOLDER, ComposerInput } from './composer-input';
+import type { ComposerPaletteKey } from './composer-input-keys';
+import { answerSubmitEnabled } from './composer-answer';
+import { ComposerSlashMenu } from './composer-slash-menu';
+import {
+  CORE_SLASH_COMMANDS,
+  filterSlashCommands,
+  insertSlashCommand,
+  moveSlashCommandSelection,
+  slashCommandQuery,
+  type SlashCommandDefinition,
+} from './slash-commands';
 import {
   COMPOSER_DISC_VISUAL_SIZE,
   COMPOSER_ROW_GAP,
@@ -37,10 +57,33 @@ import {
 
 export type ComposerRetryTarget = 'draft' | 'previous';
 
+export type ComposerIntent = 'answer' | 'ask';
+
+export interface ComposerAnswerIntent {
+  readonly stepId: string;
+  readonly title: string;
+  readonly mode: StudyMode;
+  /** Only a manual self-diagnosis can omit the explanation. */
+  readonly required: boolean;
+  /** Structured answers submit the message selection without composer text. */
+  readonly structured?: boolean;
+  /** Response-group label used as the answer input's accessible name. */
+  readonly label?: string;
+  readonly canSubmit: boolean;
+  readonly submitReason?: string | null;
+}
+
 const RETRY_ACTION_LABELS: Record<ComposerRetryTarget, string> = {
   draft: 'Send edited draft',
   previous: 'Try sending again',
 };
+
+const EMPTY_ATTACHMENTS: readonly ComposerAttachment[] = [];
+const NO_COMMANDS: readonly SlashCommandDefinition[] = [];
+const ANSWER_PLACEHOLDER_RECALL = 'Explain it in your own words…';
+const ANSWER_PLACEHOLDER_DIAGNOSTIC = 'Explain if you like, then rate below…';
+const ANSWER_COMPACT_PLACEHOLDER_RECALL = 'Write your answer…';
+const ANSWER_COMPACT_PLACEHOLDER_DIAGNOSTIC = 'Explain (optional)…';
 
 export interface ComposerProps {
   draft: string;
@@ -59,6 +102,14 @@ export interface ComposerProps {
   onAttachmentsChange?: (items: readonly ComposerAttachment[]) => void;
   autoFocus?: boolean;
   failureMessage?: string | null;
+  /** Active intent when an answerable step exists; defaults to asking. */
+  intent?: ComposerIntent;
+  /** Present only while the active step accepts an answer; enables the Answer intent. */
+  answerIntent?: ComposerAnswerIntent | null;
+  /** Answer submission in flight: disables send without turning the action into Stop. */
+  sending?: boolean;
+  /** Model that will review the submitted answer when feedback is requested. */
+  reviewModelId?: string | null;
 }
 
 function safeText(value: string | null | undefined): string | null {
@@ -236,6 +287,13 @@ interface ExpandedComposerProps {
   readonly onFocusChange: (focused: boolean) => void;
   readonly onExit: () => void;
   readonly action: ReactNode;
+  readonly slashMenu: ReactNode;
+  readonly inputLabel: string;
+  readonly reviewModelId?: string | null;
+  readonly placeholder: string;
+  readonly compactPlaceholder: string;
+  readonly slashPaletteOpen: boolean;
+  readonly onSlashCommandKey: (key: ComposerPaletteKey) => void;
 }
 
 function ExpandedComposer({
@@ -252,6 +310,13 @@ function ExpandedComposer({
   onFocusChange,
   onExit,
   action,
+  slashMenu,
+  inputLabel,
+  reviewModelId,
+  placeholder,
+  compactPlaceholder,
+  slashPaletteOpen,
+  onSlashCommandKey,
 }: ExpandedComposerProps) {
   const layout = useLayout();
   return (
@@ -267,19 +332,23 @@ function ExpandedComposer({
             gap: spacing[3],
           }}
         >
+          {slashMenu}
           <View className="min-h-0 flex-1">
             <ComposerInput
-              label="Message"
+              label={inputLabel}
               value={draft}
               onChangeText={onDraftChange}
               onSubmit={onSubmit}
               submitEnabled={submitEnabled}
               autoFocus
-              placeholder={COMPOSER_PLACEHOLDER}
+              placeholder={placeholder}
+              compactPlaceholder={compactPlaceholder}
               onFocusChange={onFocusChange}
               expanded
               onExitExpanded={onExit}
               focusRequest={focusRequest}
+              slashPaletteOpen={slashPaletteOpen}
+              onSlashCommandKey={onSlashCommandKey}
             />
           </View>
           {failure ? (
@@ -290,6 +359,11 @@ function ExpandedComposer({
               retryDisabledReason={retryDisabledReason}
               busy={busy}
             />
+          ) : null}
+          {reviewModelId ? (
+            <Text variant="caption" muted>
+              {feedbackDisclosure(reviewModelId)}
+            </Text>
           ) : null}
           <View className="flex-row items-center justify-end">{action}</View>
         </View>
@@ -307,14 +381,6 @@ function isComposerSendDisabled(canSend: boolean, busy: boolean, draft: string):
   return !canSend || busy || draft.trim().length === 0;
 }
 
-function shouldShowStandaloneConfiguration(
-  hasModelSelector: boolean,
-  reason: string | null,
-  onConfigure?: () => void,
-): boolean {
-  return !hasModelSelector && (reason !== null || onConfigure !== undefined);
-}
-
 function composerChrome(touch: boolean) {
   const sizing = touch ? 'touch' : 'pointer';
   return {
@@ -329,6 +395,8 @@ function composerChrome(touch: boolean) {
 interface ComposerPrimaryActionProps {
   readonly busy: boolean;
   readonly sendDisabled: boolean;
+  readonly sendLabel: string;
+  readonly sending: boolean;
   readonly colors: Colors;
   readonly onSend: () => void;
   readonly onStop: () => void;
@@ -337,6 +405,8 @@ interface ComposerPrimaryActionProps {
 function ComposerPrimaryAction({
   busy,
   sendDisabled,
+  sendLabel,
+  sending,
   colors,
   onSend,
   onStop,
@@ -353,9 +423,16 @@ function ComposerPrimaryAction({
       />
     );
   }
+  if (sendLabel !== SEND_CHAT_LABEL) {
+    return (
+      <Button variant="accent" size="sm" disabled={sendDisabled} busy={sending} onPress={onSend}>
+        {sendLabel}
+      </Button>
+    );
+  }
   return (
     <ComposerActionButton
-      label="Send"
+      label={sendLabel}
       tone="accent"
       disabled={sendDisabled}
       onPress={onSend}
@@ -364,7 +441,218 @@ function ComposerPrimaryAction({
   );
 }
 
-export function Composer({
+interface ComposerSurfaceProps {
+  readonly menu: ReactNode;
+  readonly className: string;
+  readonly style: {
+    gap: number;
+    paddingTop: number;
+    paddingBottom: number;
+    paddingHorizontal: number;
+    borderRadius: number;
+    borderColor: string;
+  };
+  readonly children: ReactNode;
+}
+
+function ComposerSurface({ menu, className, style, children }: ComposerSurfaceProps) {
+  const [height, setHeight] = useState(0);
+  return (
+    <View className="relative w-full min-w-0">
+      {menu !== null && height > 0 ? (
+        <View
+          className="absolute left-0 right-0"
+          style={{ bottom: height + spacing[2], zIndex: 20, elevation: 20 }}
+        >
+          {menu}
+        </View>
+      ) : null}
+      <View
+        className={className}
+        style={style}
+        onLayout={(event) => {
+          const next = event.nativeEvent.layout.height;
+          setHeight((current) => (current === next ? current : next));
+        }}
+      >
+        {children}
+      </View>
+    </View>
+  );
+}
+
+function resolveDraftChrome(
+  answer: ComposerAnswerIntent | null,
+  answering: boolean,
+  feedbackModelId: string | null,
+): Pick<
+  ComposerRuntimeState,
+  'inputLabel' | 'inputPlaceholder' | 'compactPlaceholder' | 'sendLabel'
+> {
+  if (!answering || answer === null) {
+    return {
+      inputLabel: MESSAGE_INPUT_LABEL,
+      inputPlaceholder: COMPOSER_PLACEHOLDER,
+      compactPlaceholder: 'Ask a question…',
+      sendLabel: SEND_CHAT_LABEL,
+    };
+  }
+  const diagnostic = answer.mode === 'diagnostic' && !answer.required;
+  return {
+    inputLabel: safeText(answer.label) ?? ANSWER_INPUT_LABEL,
+    inputPlaceholder: diagnostic ? ANSWER_PLACEHOLDER_DIAGNOSTIC : ANSWER_PLACEHOLDER_RECALL,
+    compactPlaceholder: diagnostic
+      ? ANSWER_COMPACT_PLACEHOLDER_DIAGNOSTIC
+      : ANSWER_COMPACT_PLACEHOLDER_RECALL,
+    sendLabel: feedbackModelId !== null ? SUBMIT_FEEDBACK_LABEL : SUBMIT_MANUALLY_LABEL,
+  };
+}
+
+function resolveAnswerCanSubmit(
+  answering: boolean,
+  answer: ComposerAnswerIntent | null,
+  sending: boolean,
+  busy: boolean,
+  draftBlank: boolean,
+): boolean {
+  if (!answering || answer === null) return false;
+  return answerSubmitEnabled({
+    structured: answer.structured === true,
+    canSubmit: answer.canSubmit,
+    required: answer.required,
+    sending,
+    busy,
+    draftBlank,
+  });
+}
+
+function resolveStandaloneConfiguration(
+  answering: boolean,
+  hasModelSelector: boolean,
+  reason: string | null,
+  onConfigure: (() => void) | undefined,
+): { readonly reason: string | null; readonly onConfigure?: () => void } {
+  if (answering || hasModelSelector) return { reason: null };
+  if (reason === null && onConfigure === undefined) return { reason: null };
+  return { reason, onConfigure };
+}
+
+interface ComposerChannels {
+  readonly attachments: readonly ComposerAttachment[];
+  readonly onAttachmentsChange?: (items: readonly ComposerAttachment[]) => void;
+  readonly modelSelector?: ReactNode;
+}
+
+function resolveComposerChannels(
+  answering: boolean,
+  attachments: readonly ComposerAttachment[],
+  onAttachmentsChange: ((items: readonly ComposerAttachment[]) => void) | undefined,
+  modelSelector: ReactNode,
+): ComposerChannels {
+  if (answering) return { attachments: EMPTY_ATTACHMENTS };
+  return { attachments, onAttachmentsChange, modelSelector };
+}
+
+interface ComposerRuntimeState {
+  readonly answering: boolean;
+  readonly failure: string | null;
+  readonly sendDisabled: boolean;
+  readonly sendingAnswer: boolean;
+  readonly channels: ComposerChannels;
+  readonly inputLabel: string;
+  readonly inputPlaceholder: string;
+  readonly compactPlaceholder: string;
+  readonly sendLabel: string;
+  readonly standaloneReason: string | null;
+  readonly standaloneConfigure?: () => void;
+}
+
+function resolveComposerState(input: {
+  readonly intent: ComposerIntent;
+  readonly answerIntent: ComposerAnswerIntent | null;
+  readonly sending: boolean;
+  readonly busy: boolean;
+  readonly draft: string;
+  readonly canSend: boolean;
+  readonly disabledReason: string | null | undefined;
+  readonly modelSelector: ReactNode;
+  readonly attachments: readonly ComposerAttachment[];
+  readonly onAttachmentsChange: ((items: readonly ComposerAttachment[]) => void) | undefined;
+  readonly onConfigure: (() => void) | undefined;
+  readonly failureMessage: string | null | undefined;
+  readonly reviewModelId: string | null;
+}): ComposerRuntimeState {
+  const answer = input.answerIntent;
+  const answering = answer !== null && input.intent === 'answer';
+  const feedbackModelId = answering ? safeText(input.reviewModelId) : null;
+  const draftBlank = input.draft.trim().length === 0;
+  const canSubmitAnswer = resolveAnswerCanSubmit(
+    answering,
+    answer,
+    input.sending,
+    input.busy,
+    draftBlank,
+  );
+  const sendDisabled = answering
+    ? !canSubmitAnswer
+    : isComposerSendDisabled(input.canSend, input.busy, input.draft);
+  const standardReason = answering ? null : safeText(input.disabledReason);
+  const standalone = resolveStandaloneConfiguration(
+    answering,
+    input.modelSelector !== undefined,
+    standardReason,
+    input.onConfigure,
+  );
+  const failure = safeText(input.failureMessage);
+  return {
+    answering,
+    failure,
+    sendDisabled,
+    sendingAnswer: answering && input.sending,
+    channels: resolveComposerChannels(
+      answering,
+      input.attachments,
+      input.onAttachmentsChange,
+      input.modelSelector,
+    ),
+    ...resolveDraftChrome(answer, answering, feedbackModelId),
+    standaloneReason: standalone.reason,
+    standaloneConfigure: standalone.onConfigure,
+  };
+}
+
+function ComposerConfigurationNotice({
+  reason,
+  onConfigure,
+}: {
+  readonly reason: string | null;
+  readonly onConfigure?: () => void;
+}) {
+  if (reason === null && onConfigure === undefined) return null;
+  return (
+    <View className="flex-row flex-wrap items-center gap-2">
+      {reason !== null ? (
+        <View className="min-w-0 flex-1">
+          <Text variant="label" muted>
+            {reason}
+          </Text>
+        </View>
+      ) : null}
+      {onConfigure !== undefined ? (
+        <Button variant="outline" size="sm" onPress={onConfigure}>
+          Configure
+        </Button>
+      ) : null}
+    </View>
+  );
+}
+
+export function Composer(props: ComposerProps) {
+  if (props.intent === 'answer' && props.answerIntent?.structured === true) return null;
+  return <ComposerView {...props} />;
+}
+
+function ComposerView({
   draft,
   onDraftChange,
   onSend,
@@ -381,6 +669,10 @@ export function Composer({
   onAttachmentsChange,
   autoFocus = false,
   failureMessage,
+  intent = 'ask',
+  answerIntent = null,
+  sending = false,
+  reviewModelId = null,
 }: ComposerProps) {
   const colors = useTheme();
   const layout = useLayout();
@@ -388,35 +680,65 @@ export function Composer({
   const [expanded, setExpanded] = useState(false);
   const [focusOnReturn, setFocusOnReturn] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
-  const reason = safeText(disabledReason);
-  const failure = safeText(failureMessage);
+  const [dismissedDraft, setDismissedDraft] = useState<string | null>(null);
+  const [slashSelection, setSlashSelection] = useState<{
+    readonly query: string;
+    readonly index: number;
+  } | null>(null);
+  const state = resolveComposerState({
+    intent,
+    answerIntent: answerIntent ?? null,
+    sending,
+    busy,
+    draft,
+    canSend,
+    disabledReason,
+    modelSelector,
+    attachments,
+    onAttachmentsChange,
+    onConfigure,
+    failureMessage,
+    reviewModelId,
+  });
   const retryDisabled = safeText(retryDisabledReason);
   const retryLabel = RETRY_ACTION_LABELS[retryTarget ?? 'previous'];
-  const sendDisabled = isComposerSendDisabled(canSend, busy, draft);
   const { sizing, padding, cornerRadius, toolbarGap, trailingDiscMargin } = composerChrome(
     layout.touch,
   );
   const configuration = useMemo(
-    () => (onConfigure === undefined ? null : { onConfigure }),
-    [onConfigure],
-  );
-  const showComposerConfiguration = shouldShowStandaloneConfiguration(
-    modelSelector !== undefined,
-    reason,
-    onConfigure,
+    () => (onConfigure === undefined || state.answering ? null : { onConfigure }),
+    [onConfigure, state.answering],
   );
   const restingBorder = composerRestingBorder(colors);
-  const hasAttachments = onAttachmentsChange !== undefined;
+  const hasAttachments = state.channels.onAttachmentsChange !== undefined;
   const leadingEdge = resolveComposerLeadingEdge({
     showsAttach: hasAttachments,
-    showsModelSelector: modelSelector !== undefined,
+    showsModelSelector: state.channels.modelSelector !== undefined,
   });
   const leadingOverhang = composerToolbarOverhang(leadingEdge, sizing);
   const trailingOverhang = composerToolbarOverhang('disc', sizing);
+  const slashQuery = slashCommandQuery(state.answering ? '' : draft);
+  const slashMatches = slashQuery.open
+    ? filterSlashCommands(CORE_SLASH_COMMANDS, slashQuery.query)
+    : NO_COMMANDS;
+  const slashPaletteOpen = slashMatches.length > 0 && dismissedDraft !== draft;
+  const selectedSlashIndex =
+    slashSelection !== null && slashSelection.query === slashQuery.query
+      ? moveSlashCommandSelection(slashSelection.index, 0, slashMatches.length)
+      : 0;
+  const slashMenu = slashPaletteOpen ? (
+    <ComposerSlashMenu
+      commands={slashMatches}
+      selectedIndex={selectedSlashIndex}
+      onSelect={selectSlashCommand}
+    />
+  ) : null;
   const action = (
     <ComposerPrimaryAction
       busy={busy}
-      sendDisabled={sendDisabled}
+      sendDisabled={state.sendDisabled}
+      sendLabel={state.sendLabel}
+      sending={state.sendingAnswer}
       colors={colors}
       onSend={handleSend}
       onStop={onStop}
@@ -424,7 +746,7 @@ export function Composer({
   );
 
   function handleSend() {
-    if (sendDisabled) return;
+    if (state.sendDisabled) return;
     onSend();
   }
 
@@ -442,6 +764,31 @@ export function Composer({
     requestInputFocus();
   }
 
+  function selectSlashCommand(command: SlashCommandDefinition): void {
+    onDraftChange(insertSlashCommand(draft, command));
+    setDismissedDraft(null);
+    setSlashSelection(null);
+    requestInputFocus();
+  }
+
+  function handleSlashCommandKey(key: ComposerPaletteKey): void {
+    if (!slashPaletteOpen) return;
+    if (key === 'dismiss') {
+      setDismissedDraft(draft);
+      return;
+    }
+    if (key === 'select') {
+      const command = slashMatches[selectedSlashIndex];
+      if (command !== undefined) selectSlashCommand(command);
+      return;
+    }
+    const delta = key === 'next' ? 1 : -1;
+    setSlashSelection({
+      query: slashQuery.query,
+      index: moveSlashCommandSelection(selectedSlashIndex, delta, slashMatches.length),
+    });
+  }
+
   function exitExpanded(): void {
     setExpanded(false);
     setFocusOnReturn(true);
@@ -454,8 +801,8 @@ export function Composer({
           draft={draft}
           onDraftChange={onDraftChange}
           onSubmit={handleSend}
-          submitEnabled={!sendDisabled}
-          failure={failure}
+          submitEnabled={!state.sendDisabled}
+          failure={state.failure}
           onRetrySend={handleRetry}
           retryLabel={retryLabel}
           retryDisabledReason={retryDisabled}
@@ -464,6 +811,13 @@ export function Composer({
           onFocusChange={handleFocusChange}
           onExit={exitExpanded}
           action={action}
+          slashMenu={slashMenu}
+          inputLabel={state.inputLabel}
+          reviewModelId={state.answering ? reviewModelId : null}
+          placeholder={state.inputPlaceholder}
+          compactPlaceholder={state.compactPlaceholder}
+          slashPaletteOpen={slashPaletteOpen}
+          onSlashCommandKey={handleSlashCommandKey}
         />
       </ComposerConfigurationContext.Provider>
     );
@@ -471,7 +825,8 @@ export function Composer({
 
   return (
     <ComposerConfigurationContext.Provider value={configuration}>
-      <View
+      <ComposerSurface
+        menu={slashMenu}
         className={[
           'border bg-composer',
           layout.compact ? 'shadow-sm' : '',
@@ -488,9 +843,9 @@ export function Composer({
           borderColor: focused ? colors.borderFocus : restingBorder,
         }}
       >
-        {failure ? (
+        {state.failure ? (
           <ComposerFailureNotice
-            message={failure}
+            message={state.failure}
             onRetry={handleRetry}
             retryLabel={retryLabel}
             retryDisabledReason={retryDisabled}
@@ -499,53 +854,48 @@ export function Composer({
         ) : null}
         {hasAttachments ? (
           <AttachmentList
-            items={attachments}
-            onChange={onAttachmentsChange}
+            items={state.channels.attachments}
+            onChange={state.channels.onAttachmentsChange}
             onFocusFallback={requestInputFocus}
           />
         ) : null}
         <ComposerInput
-          label="Message"
+          label={state.inputLabel}
           value={draft}
           onChangeText={onDraftChange}
           onSubmit={handleSend}
-          submitEnabled={!sendDisabled}
+          submitEnabled={!state.sendDisabled}
           autoFocus={autoFocus || focusOnReturn}
-          placeholder={COMPOSER_PLACEHOLDER}
+          placeholder={state.inputPlaceholder}
+          compactPlaceholder={state.compactPlaceholder}
           onFocusChange={handleFocusChange}
           onEnterExpanded={() => setExpanded(true)}
           focusRequest={focusRequest}
+          slashPaletteOpen={slashPaletteOpen}
+          onSlashCommandKey={handleSlashCommandKey}
         />
-        {showComposerConfiguration ? (
-          <View className="flex-row flex-wrap items-center gap-2">
-            {reason ? (
-              <View className="min-w-0 flex-1">
-                <Text variant="label" muted>
-                  {reason}
-                </Text>
-              </View>
-            ) : null}
-            {onConfigure ? (
-              <Button variant="outline" size="sm" onPress={onConfigure}>
-                Configure
-              </Button>
-            ) : null}
-          </View>
-        ) : null}
-        <ComposerToolbar
-          controlHeight={layout.controlHeight}
-          touch={layout.touch}
-          colors={colors}
-          attachments={attachments}
-          onAttachmentsChange={onAttachmentsChange}
-          modelSelector={modelSelector}
-          leadingOverhang={leadingOverhang}
-          trailingOverhang={trailingOverhang}
-          toolbarGap={toolbarGap}
-          trailingDiscMargin={trailingDiscMargin}
-          action={action}
+        <ComposerConfigurationNotice
+          reason={state.standaloneReason}
+          onConfigure={state.standaloneConfigure}
         />
-      </View>
+        {state.answering ? (
+          <View className="flex-row justify-end">{action}</View>
+        ) : (
+          <ComposerToolbar
+            controlHeight={layout.controlHeight}
+            touch={layout.touch}
+            colors={colors}
+            attachments={state.channels.attachments}
+            onAttachmentsChange={state.channels.onAttachmentsChange}
+            modelSelector={state.channels.modelSelector}
+            leadingOverhang={leadingOverhang}
+            trailingOverhang={trailingOverhang}
+            toolbarGap={toolbarGap}
+            trailingDiscMargin={trailingDiscMargin}
+            action={action}
+          />
+        )}
+      </ComposerSurface>
     </ComposerConfigurationContext.Provider>
   );
 }

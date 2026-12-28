@@ -8,7 +8,7 @@ export async function openSidebar(page: Page): Promise<void> {
 
 export async function openDestination(
   page: Page,
-  label: 'Session workspace' | 'Practice' | 'Reading' | 'Models',
+  label: 'Session workspace' | 'Graph' | 'Reading' | 'Models',
 ): Promise<void> {
   if (label === 'Session workspace' && page.url().includes('/settings/')) {
     const back = page.getByRole('button', { name: 'Back to settings' });
@@ -101,13 +101,17 @@ export async function chooseModel(page: Page, label: string): Promise<void> {
   await expect(page.getByRole('button', { name: `Model: ${label}`, exact: true })).toBeVisible();
 }
 
+/** The tutor selector can show the same label even while the catalog list is filtered. */
+export function catalogModelLabel(page: Page, label: string) {
+  return page.getByText(label, { exact: true }).and(page.locator(':not([role="button"] *)'));
+}
+
 export function providerModelRowAction(
   page: Page,
   label: string,
   action: 'Hide' | 'Show' | 'Remove',
 ) {
-  return page
-    .getByText(label, { exact: true })
+  return catalogModelLabel(page, label)
     .locator(`xpath=ancestor::div[.//*[@role="button" and normalize-space()="${action}"]][1]`)
     .getByRole('button', { name: action, exact: true });
 }

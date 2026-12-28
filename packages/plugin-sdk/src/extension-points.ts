@@ -1,5 +1,5 @@
 import type { PluginId } from '@ophinion/protocol/plugin';
-import { PluginError } from './errors.js';
+import { PluginError } from './plugin-error.js';
 
 export const EXTENSION_POINT_NAME_PATTERN = /^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/;
 export const CONTRIBUTION_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;

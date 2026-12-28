@@ -6,6 +6,8 @@ import type { TaskToolRequirements, ToolGrants, ToolGroupsSettings } from '@ophi
 import {
   createDefaultConsents,
   createDefaultToolGroups,
+  EXERCISE_GENERATION_CALLER_ID,
+  EXERCISE_GENERATION_PURPOSE,
   gateToolGrants,
   GrantStore,
   GrantStoreError,
@@ -13,7 +15,13 @@ import {
   isCoreToolAllowed,
   isMcpToolAllowed,
   isPluginToolAllowed,
+  isToolFreeRequest,
+  isTutorDiscoveryToolName,
+  isTutorToolName,
+  narrowTutorToolNames,
   resolveTaskGrants,
+  TUTOR_DISCOVERY_TOOL_NAMES,
+  TUTOR_TOOL_NAMES,
   type ConsentSettings,
   type GrantRevocation,
   type GrantStoreOptions,
@@ -61,6 +69,71 @@ function routeGrants(patch: Partial<ToolGrants> = {}): ToolGrants {
 }
 
 describe('grant defaults and gating', () => {
+  test('tutor discovery tools require both names in the explicit route grant limit', () => {
+    expect(isTutorToolName('ui.search')).toBe(true);
+    expect(isTutorToolName('ui.describe')).toBe(true);
+    expect(isTutorDiscoveryToolName('ui.search')).toBe(true);
+    expect(isTutorDiscoveryToolName('learning.present')).toBe(false);
+
+    const legacy = [...TUTOR_TOOL_NAMES];
+    const extended = [...TUTOR_TOOL_NAMES, ...TUTOR_DISCOVERY_TOOL_NAMES];
+    expect(narrowTutorToolNames([true, undefined])).toEqual(legacy);
+    expect(narrowTutorToolNames([true, true])).toEqual(legacy);
+    expect(narrowTutorToolNames([extended, true])).toEqual(legacy);
+    expect(narrowTutorToolNames([true, undefined, extended])).toEqual(legacy);
+    expect(narrowTutorToolNames([true, [...TUTOR_TOOL_NAMES, 'ui.search']])).toEqual(legacy);
+    expect(narrowTutorToolNames([true, [...TUTOR_TOOL_NAMES, 'ui.describe']])).toEqual(legacy);
+    expect(narrowTutorToolNames([true, extended])).toEqual(extended);
+  });
+
+  test('tutor discovery tools honor root policy, task caps, provider exclusions and wire aliases', () => {
+    const legacy = [...TUTOR_TOOL_NAMES];
+    const extended = [...TUTOR_TOOL_NAMES, ...TUTOR_DISCOVERY_TOOL_NAMES];
+    expect(
+      narrowTutorToolNames([
+        ['learning.get_plan', 'ui.search', 'ui.describe', 'program.apply'],
+        extended,
+      ]),
+    ).toEqual(['learning.get_plan', 'ui.search', 'ui.describe']);
+    expect(
+      narrowTutorToolNames([true, extended, ['learning.present', 'ui.search', 'program.apply']]),
+    ).toEqual(['learning.present']);
+    expect(narrowTutorToolNames([true, extended], ['ui.search'])).toEqual(legacy);
+    expect(narrowTutorToolNames([true, extended], ['core_ui_describe'])).toEqual(legacy);
+    expect(narrowTutorToolNames([true, extended], ['core_ui_search', 'ui.describe'])).toEqual(
+      legacy,
+    );
+    expect(narrowTutorToolNames([true, extended, false])).toEqual([]);
+  });
+
+  test('per-model discovery choice is tri-state and never bypasses filters', () => {
+    const legacy = [...TUTOR_TOOL_NAMES];
+    const extended = [...TUTOR_TOOL_NAMES, ...TUTOR_DISCOVERY_TOOL_NAMES];
+    expect(narrowTutorToolNames([true, true], [], true)).toEqual(extended);
+    expect(narrowTutorToolNames([true, true], [], false)).toEqual(legacy);
+    expect(narrowTutorToolNames([true, true], [], undefined)).toEqual(legacy);
+    expect(narrowTutorToolNames([true, true], ['ui.search'], true)).toEqual(legacy);
+    expect(narrowTutorToolNames([['learning.present', 'ui.search'], true], [], true)).toEqual([
+      'learning.present',
+    ]);
+    expect(narrowTutorToolNames([true, legacy], [], true)).toEqual(legacy);
+    expect(narrowTutorToolNames([true, extended], [], undefined)).toEqual(extended);
+    expect(narrowTutorToolNames([true, extended], [], true)).toEqual(extended);
+    expect(narrowTutorToolNames([true, extended], [], false)).toEqual(legacy);
+  });
+
+  test('explicit empty and disabled core grants keep tutoring off after a restart', async () => {
+    const dataDir = await makeTempDir();
+    const store = new GrantStore({ dataDir });
+    store.setRouteGrants('default', { coreTools: [] });
+    store.setTaskGrants('task-1', { coreTools: false });
+    await store.flush();
+    const restored = new GrantStore({ dataDir });
+    await restored.load();
+    expect(narrowTutorToolNames([restored.getRouteGrants('default').coreTools])).toEqual([]);
+    expect(narrowTutorToolNames([restored.getTaskGrants('task-1').coreTools])).toEqual([]);
+  });
+
   test('defaults deny everything: tools disabled, no groups, no consents, no grants', () => {
     const groups = createDefaultToolGroups();
     const defaultConsents = createDefaultConsents();
@@ -748,5 +821,13 @@ describe('GrantStore revocation and persistence', () => {
       callerGrants: ['llm.generate', 'llm.tools'],
     });
     expect(result).toMatchObject({ ok: false, reason: 'mcp_not_granted' });
+  });
+
+  test('exercise generation uses an isolated internal caller and stays tool-free', () => {
+    expect(EXERCISE_GENERATION_CALLER_ID).toBe('ophinion.exercise-generation');
+    expect(EXERCISE_GENERATION_PURPOSE).toBe('exercise-generation');
+    expect(isToolFreeRequest({ purpose: EXERCISE_GENERATION_PURPOSE })).toBe(true);
+    expect(isToolFreeRequest({ purpose: 'other' })).toBe(false);
+    expect(isToolFreeRequest({ chat: { modelId: 'cfg/model' } as never })).toBe(true);
   });
 });

@@ -2,6 +2,9 @@
 // startup, so it must never import zod or any other runtime module. Wire schemas live in
 // ./schemas.ts; error helpers live in ./errors.ts.
 
+import type { ProgramGenerationRecord, ProgramGenerationStatus } from '../program/descriptor.js';
+import type { ExerciseActivity } from './exercise.js';
+import type { LearningDocument } from './learning-document.js';
 import type {
   SyncCollectionDelta,
   SyncCollectionSnapshot,
@@ -60,6 +63,20 @@ export const CHAT_SESSIONS_PAGE_LIMIT_DEFAULT = 50;
 export const CHAT_SESSIONS_PAGE_LIMIT_MAX = 100;
 export const CHAT_TRANSCRIPT_PAGE_LIMIT_DEFAULT = 100;
 export const CHAT_TRANSCRIPT_PAGE_LIMIT_MAX = 200;
+export const STUDY_STEP_TITLE_MAX_LENGTH = 256;
+export const STUDY_STEP_TOPIC_MAX_LENGTH = 64;
+export const STUDY_STEP_PROMPT_MAX_LENGTH = LLM_MESSAGE_MAX_LENGTH;
+/** Mirrors LEARNING_SELF_EXPLANATION_MAX_LENGTH; oversized answers are rejected, not truncated. */
+export const STUDY_STEP_ANSWER_MAX_LENGTH = 4096;
+export const STUDY_STEP_REFERENCE_MAX_LENGTH = 4096;
+export const STUDY_STEP_CONCEPT_VERSION_MAX_LENGTH = LLM_ID_MAX_LENGTH;
+export const STUDY_OPERATION_ID_MAX_LENGTH = LLM_ID_MAX_LENGTH;
+export const TUTOR_EFFECT_TEXT_MAX_LENGTH = 4096;
+export const TUTOR_ASSESSMENT_RATIONALE_MAX_LENGTH = 1024;
+export const TUTOR_ASSESSMENT_MISCONCEPTION_MAX_LENGTH = 512;
+export const TUTOR_PROGRAM_GOAL_MAX_LENGTH = 8000;
+export const TUTOR_REVIEW_TOKEN_MAX_LENGTH = 2048;
+export const TUTOR_INSTRUCTION_MAX_LENGTH = 4000;
 export const LLM_ROUTE_ID_SEPARATOR = '/';
 /** `encodeURIComponent` expands one config-id code unit to at most 9 characters. */
 export const LLM_ROUTE_ID_MAX_LENGTH = LLM_ID_MAX_LENGTH * 9 + 1 + LLM_MODEL_ID_MAX_LENGTH;
@@ -111,6 +128,46 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 
 export const TASK_CONTENT_KINDS = ['text', 'reasoning'] as const;
 export type TaskContentKind = (typeof TASK_CONTENT_KINDS)[number];
+
+export const STUDY_MODES = ['recall', 'diagnostic'] as const;
+export type StudyMode = (typeof STUDY_MODES)[number];
+
+export const STUDY_REASONS = ['new', 'review', 'relearn', 'diagnostic'] as const;
+export type StudyReason = (typeof STUDY_REASONS)[number];
+
+export const STUDY_PHASES = [
+  'explaining',
+  'awaiting_answer',
+  'discussing',
+  'awaiting_assessment',
+  'completed',
+  'skipped',
+] as const;
+export type StudyPhase = (typeof STUDY_PHASES)[number];
+
+export const STUDY_OUTCOMES = ['correct', 'partial', 'incorrect'] as const;
+export type StudyOutcome = (typeof STUDY_OUTCOMES)[number];
+
+export const STUDY_EMPTY_REASONS = [
+  'no_concepts',
+  'nothing_due',
+  'no_reviews',
+  'exhausted',
+] as const;
+export type StudyEmptyReason = (typeof STUDY_EMPTY_REASONS)[number];
+
+export const STUDY_START_ACTIONS = ['learn', 'next', 'review', 'placement'] as const;
+export type StudyStartAction = (typeof STUDY_START_ACTIONS)[number];
+
+/** Wire intents for an authorized tutor turn. Legacy verb intents are rejected. */
+export const TUTOR_INTENTS = ['conversation', 'response'] as const;
+export type TutorIntent = (typeof TUTOR_INTENTS)[number];
+
+/** Fixed learner-message text carried by a response turn; private answers are never sent. */
+export const TUTOR_RESPONSE_TEXT = 'Answer submitted for feedback.';
+
+export const TUTOR_EFFECT_MODES = ['explain', 'question', 'hint', 'example', 'interview'] as const;
+export type TutorEffectMode = (typeof TUTOR_EFFECT_MODES)[number];
 
 export const MCP_TRANSPORTS = ['stdio', 'http'] as const;
 export type McpTransport = (typeof MCP_TRANSPORTS)[number];
@@ -219,6 +276,8 @@ export interface ProviderCapabilities {
   toolCalling: boolean;
   harnessTools: boolean;
   coreMcpTools: boolean;
+  /** True only after a provider probe verifies an isolated tutor MCP tool channel. */
+  isolatedMcpTools?: boolean;
   webTools?: boolean;
   toolCategories: ToolCategory[];
   permissionTiers: HarnessPermissionTier[];
@@ -468,7 +527,21 @@ export interface TaskRoute {
   reasoningLevel?: string;
 }
 
-/** Chat session metadata carried by a chat turn submission. Ids are assigned by the client. */
+/**
+ * Chat session metadata carried by a chat turn submission. Ids are assigned by the client.
+ * `conversation` may bind an active step with `stepId` and `revision` together; `response`
+ * continues a saved answer and requires `stepId`, that answer's `revision` and the matching
+ * `StudyAnswerRequest.operationId`.
+ */
+export interface ChatTurnTutor {
+  intent: TutorIntent;
+  stepId?: string;
+  revision?: number;
+  operationId?: string;
+  /** Specialist widget ids supported by this client; omitted means none. */
+  widgets?: string[];
+}
+
 export interface ChatTurn {
   sessionId: string;
   turnId: string;
@@ -479,6 +552,7 @@ export interface ChatTurn {
   /** True when the first committed turn creates the session record. */
   create: boolean;
   goal?: string;
+  tutor?: ChatTurnTutor;
 }
 
 export interface TaskRequest {
@@ -612,30 +686,220 @@ export type TaskContentSyncUpdate = SyncUpdatePayload<TaskContentDelta>;
 // Chat sessions, committed turns and synced history
 // ---------------------------------------------------------------------------
 
+/** Origin of a question presented by an authorized tutor turn. */
+export interface StudyTutorRequest {
+  messageId: string;
+  callId: string;
+  modelId: string;
+  /** Normalized learning document published with the tutor presentation. */
+  document?: LearningDocument;
+}
+
+/** One resumable manual or tutor-originated learning card pinned to one session. */
+export interface StudyStep {
+  id: string;
+  sessionId: string;
+  conceptId: string;
+  conceptVersion: string;
+  title: string;
+  topic: string;
+  prompt: string;
+  mode: StudyMode;
+  reason: StudyReason;
+  phase: StudyPhase;
+  revision: number;
+  answer?: string;
+  /** Ordered opaque option IDs for a structured response; daemon derives `answer`. */
+  selection?: string[];
+  revealed: boolean;
+  /** Present only after `revealed` is true; omitted identifies a missing reference. */
+  reference?: string;
+  outcome?: StudyOutcome;
+  syncId?: number;
+  readOnly?: boolean;
+  /** Present on a tutor-presented question across revisions and read-only fork copies. */
+  tutorRequest?: StudyTutorRequest;
+  /** Interactive exercise container; mutually exclusive with `tutorRequest`. */
+  exercise?: ExerciseActivity;
+}
+
+export interface StudyStartRequest {
+  sessionId: string;
+  operationId: string;
+  kind: 'start';
+  action: StudyStartAction;
+  conceptId?: string;
+  modelId?: string;
+  reasoningLevel?: string;
+}
+
+interface StudyStepActionBase {
+  sessionId: string;
+  operationId: string;
+  stepId: string;
+  revision: number;
+}
+
+export interface StudyAnswerRequest extends StudyStepActionBase {
+  kind: 'answer';
+  answer: string;
+  /** Ordered opaque option IDs; `answer` is empty when selection is present. */
+  selection?: string[];
+  /** Encoded route id explicitly selected for paid review; omitted never requests paid review. */
+  reviewModelId?: string;
+}
+
+export interface StudyRevealRequest extends StudyStepActionBase {
+  kind: 'reveal';
+}
+
+export interface StudySkipRequest extends StudyStepActionBase {
+  kind: 'skip';
+}
+
+export interface StudyConfirmRequest extends StudyStepActionBase {
+  kind: 'confirm';
+  outcome: StudyOutcome;
+}
+
+export interface StudyBeginRequest extends StudyStepActionBase {
+  kind: 'begin';
+}
+
+export type StudyAction =
+  | StudyStartRequest
+  | StudyAnswerRequest
+  | StudyRevealRequest
+  | StudySkipRequest
+  | StudyConfirmRequest
+  | StudyBeginRequest;
+
+export interface StudyResult {
+  step?: StudyStep;
+  session?: ChatSessionSummary;
+  empty?: StudyEmptyReason;
+}
+
+export interface GetActiveStudyStepArgs {
+  sessionId?: string;
+}
+
+export type TutorProgramAction =
+  | ({ sessionId: string; messageId: string } & { kind: 'generate' })
+  | ({
+      sessionId: string;
+      messageId: string;
+    } & { kind: 'review' | 'reject' | 'cancel'; generationId: string })
+  | ({
+      sessionId: string;
+      messageId: string;
+    } & { kind: 'apply'; generationId: string; reviewToken: string })
+  | ({
+      sessionId: string;
+      messageId: string;
+    } & { kind: 'revise'; generationId: string; instruction: string; operationId: string })
+  | ({
+      sessionId: string;
+      messageId: string;
+    } & { kind: 'retry'; generationId: string; operationId: string });
+
+export interface TutorProgramReview {
+  program: TutorProgram;
+  record: ProgramGenerationRecord;
+  reviewToken?: string;
+}
+
+export interface TutorAccess {
+  enabled: boolean;
+  available: boolean;
+  reason?: string;
+  /** Explicit per-model discovery grant for specialist widgets. */
+  discoverWidgets?: boolean;
+  /** Granted compatible server widget ids; omitted when none are available. */
+  widgets?: string[];
+}
+
+export interface GetTutorAccessArgs {
+  modelId: string;
+}
+
+export interface SetTutorAccessArgs {
+  modelId: string;
+  enabled: boolean;
+  discoverWidgets?: boolean;
+}
+
 export interface ChatSessionSummary {
   id: string;
   title: string;
   /** Encoded route id: `encodeURIComponent(configId) + '/' + model`. */
-  modelId: string;
+  modelId?: string;
   reasoningLevel?: string;
   goal?: string;
   contextUsedTokens?: number;
+  activeStepId?: string;
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
   busy: boolean;
 }
 
-export interface ChatMessage {
+interface ChatMessageBase {
   id: string;
   turnId: string;
   seq: number;
-  role: 'learner' | 'assistant';
   text: string;
-  status?: 'stopped';
   createdAt: string;
   truncated?: boolean;
 }
+
+export interface ChatLearnerMessage extends ChatMessageBase {
+  role: 'learner';
+  status?: never;
+}
+
+export interface TutorProgramEffect {
+  kind: 'program';
+  goal: string;
+}
+
+export interface TutorPresentEffect {
+  kind: 'present';
+  stepId: string;
+  revision: number;
+  mode: TutorEffectMode;
+  text: string;
+  example?: string;
+  question?: string;
+  assisted: boolean;
+}
+
+export interface TutorAssessmentEffect {
+  kind: 'assessment';
+  stepId: string;
+  revision: number;
+  outcome: StudyOutcome;
+  rationale: string;
+  misconception?: string;
+  assisted: boolean;
+}
+
+export type TutorEffect = TutorProgramEffect | TutorPresentEffect | TutorAssessmentEffect;
+
+export interface ChatAssistantMessage extends ChatMessageBase {
+  role: 'assistant';
+  status?: 'stopped';
+  tutor?: TutorEffect;
+}
+
+export interface ChatStudyMessage extends ChatMessageBase {
+  role: 'study';
+  step: StudyStep;
+  status?: never;
+}
+
+export type ChatMessage = ChatLearnerMessage | ChatAssistantMessage | ChatStudyMessage;
+export type ChatTextMessage = ChatLearnerMessage | ChatAssistantMessage;
 
 export interface ChatSessionsSnapshot {
   sessions: ChatSessionSummary[];
@@ -646,15 +910,27 @@ export interface ChatSessionsSnapshot {
 export interface ChatTranscriptSnapshot {
   session: ChatSessionSummary;
   messages: ChatMessage[];
+  activeStep?: StudyStep;
+  program?: TutorProgram;
   hasOlder: boolean;
   truncated?: boolean;
+}
+
+export interface TutorProgram {
+  sessionId: string;
+  messageId: string;
+  generationId: string;
+  status: ProgramGenerationStatus;
+  updatedAt: string;
 }
 
 export type ChatSessionsEvent =
   { kind: 'upsert'; session: ChatSessionSummary } | { kind: 'remove'; sessionId: string };
 
 export type ChatTranscriptEvent =
-  | { kind: 'append'; session: ChatSessionSummary; messages: ChatMessage[] }
+  | { kind: 'append'; session: ChatSessionSummary; messages: ChatTextMessage[] }
+  | { kind: 'study'; session: ChatSessionSummary; message: ChatStudyMessage }
+  | { kind: 'program'; session: ChatSessionSummary; program: TutorProgram }
   | { kind: 'remove'; sessionId: string };
 
 export type ChatSessionsSyncArgs = Record<string, never>;

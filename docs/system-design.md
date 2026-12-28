@@ -11,6 +11,8 @@
 
 - one learning loop: goal → concept graph with prerequisites → diagnostics → session → evidence → repetition → frontier;
 - material, goal description, and chat are entry points into the same loop;
+- with tutor consent, the agent leads the lesson through conversation and in-message interactions;
+  diagnosis, practice, tests and feedback never require another destination;
 - plugin-first: the core owns the loop, first- and third-party plugins share one contract;
 - clients: React Native + Expo (web, iOS, Android, desktop), state — MobX, transport — WebSocket;
 - with all plugins disabled, the app remains a working trainer.
@@ -34,19 +36,24 @@ Assumptions (verify in the pilot, don't treat as guarantees):
 
 - 30 sessions per day, up to 100 attempts per day at peak; an attempt record with metadata ~2 KB;
 - graph — up to 5,000 concepts, ~1 KB per concept;
-- 1–3 LLM calls per attempt, each 1–5 s; peak — a few concurrent calls;
+- target 1–3 LLM calls per guided attempt, each 1–5 s; peak — a few concurrent calls;
 - 1–3 clients connected to the daemon.
 
-| Item                         | Estimate                                                | Conclusion                              |
-| ---------------------------- | ------------------------------------------------------- | --------------------------------------- |
-| Attempt journal              | 100 × 2 KB = 200 KB/day → ~75 MB/year                   | one local store, no sharding            |
-| Concept graph                | 5,000 × 1 KB ≈ 5 MB                                     | fully in daemon memory                  |
-| LLM calls                    | up to 300/day → ~0.003 QPS average, peak a few parallel | bounded pool and budgets in the gateway |
-| Sync delta                   | ~1900 bytes/event × 100 events/day, to 1–3 clients      | WebSocket without compression or caches |
-| Materials (textbooks, files) | dominate by volume, user-owned                          | outside the core; supplied by plugins   |
+| Item                         | Estimate                                           | Conclusion                              |
+| ---------------------------- | -------------------------------------------------- | --------------------------------------- |
+| Attempt journal              | 100 × 2 KB = 200 KB/day → ~75 MB/year              | one local store, no sharding            |
+| Concept graph                | 5,000 × 1 KB ≈ 5 MB                                | fully in daemon memory                  |
+| Guided attempts              | 100 × 3 calls ≈ 300/day at target, excluding setup | bounded pool and budgets in the gateway |
+| Sync delta                   | ~1900 bytes/event × 100 events/day, to 1–3 clients | WebSocket without compression or caches |
+| Materials (textbooks, files) | dominate by volume, user-owned                     | outside the core; supplied by plugins   |
 
 The heavy unit of work is not a request but **LLM generation** (program, extraction, answer grading):
 seconds, external dependency, money. It is moved out of the synchronous measurement and session path.
+
+The controlled teaching and assessment path used four requests (two per turn), or 400/day if
+all 100 attempts followed that path. Measure continuations, retries and catalog discovery as well
+as initial calls; count program setup and side questions separately. Selecting an option, opening
+saved work, checking a fixed answer against a stored key and confirming a rating need no model.
 
 ## 3. Components and boundaries
 
@@ -60,6 +67,49 @@ seconds, external dependency, money. It is moved out of the synchronous measurem
 
 Boundary rule: **a plugin proposes, the core records**. Any state change goes through a core
 transaction; disabling a plugin never leaves the core inconsistent.
+
+### Learning widget contributions
+
+- Plugins register versioned widget metadata descriptors on the `learning.widget` extension
+  point. The descriptor owner must equal the contributing plugin identifier, the contribution
+  identifier is the lowercased widget name, built-in block and action names and core owners are
+  reserved, and a duplicate owner/name identity fails without replacing an existing descriptor.
+- A descriptor is bounded plain data: owner, name, version `1`, kind (`ordering`, `matching`,
+  `codeTrace`), description, example, declared events and readable fallback text. Unknown fields,
+  accessors and callbacks are rejected. Only the host-approved `selection.change` event exists;
+  ordering and matching declare it, while static code traces declare no events.
+- Host readers expose at most 32 currently active, owner-checked and compatible version `1`
+  contracts. Stopping, disabling, removing or closing a plugin removes its contributions, and a
+  stale disposal cannot remove a replacement registration.
+- Native clients register real typed renderer components keyed by `owner/Name@version`; duplicate
+  registration fails without replacement. A missing or incompatible renderer resolves to the
+  readable fallback and manual answer path instead of executing another version.
+
+### Adaptive exercises
+
+The daemon keeps immutable question revisions and private rubrics separate from chat. A chat card pins the question versions, option identities, submitted work and help level. Publishing a question records exposure in the same transaction. Source withdrawal removes access to the material, not to the evidence already recorded. Manual practice does not require a plugin. Active mode contributions provide bounded teaching criteria, never executable grading code or authority to write progress.
+
+Generation runs as a consented, budgeted, tool-free job. Its private output is not a client task stream. Batch candidates need inspection and approval. A one-off revision stays in its originating lesson unless separately reviewed and promoted. Neither path changes the learning plan. Tests withhold keys, hints and comparisons until final submission.
+
+Each confirmed item has its own journal receipt. If a shutdown separates journal commit from chat projection, recovery advances only that assessment. Replay and restore use the recorded question identity, format and assistance; they need no bank, plugin or provider. Older records retain their original meaning. Upgrades start with an empty bank and no invented exercise history.
+
+### Teaching through conversation
+
+The tutor plugin chooses how to teach from bounded plan, gap and progress views. It proposes
+new graph structure through the existing review path. The core validates eligibility and the
+reviewed revision before applying any change. A lesson can ask for help with a prerequisite;
+it cannot silently switch focus, grant itself access or substitute its own mastery estimates.
+
+The client renders a validated composition of installed widgets and formatted text. Only basic
+contracts travel with routine requests. Discovery of specialist widgets is scoped to the task,
+client support and current grants. The host owns focus, density, submission and confirmation.
+Model text, raw markup and partial output are never commands. Interrupted output has no active
+controls. Exercise criteria stay with the daemon until the relevant feedback boundary.
+
+Optional generated demonstrations are untrusted illustrations. They run only on explicit launch
+in a disposable, resource-limited environment with no ambient authority, external communication
+or route to privileged actions. A static explanation remains available without execution. This
+boundary does not change the trust model for installed plugins.
 
 ### Local runtime endpoint and instance identity
 
@@ -79,15 +129,30 @@ transaction; disabling a plugin never leaves the core inconsistent.
   (mode 0600, temp file + fsync + rename) with `pid`, `startedAt`, endpoint `{ kind, path }`,
   `protocolVersion`, `serverVersion` and `desktopManaged`. It never contains the runtime token.
   Clean shutdown removes the record and lock; a crash leaves them to be replaced at next start.
-- The runtime protocol version is 2: an authenticated `runtime.shutdown` request is acknowledged
+- The runtime protocol covers typed study entries, tutor effects and sessions without a model.
+  An authenticated `runtime.shutdown` request is acknowledged
   with `runtime.shutdown.response` before the existing graceful shutdown path runs.
   Unauthenticated or pre-handshake requests are rejected without stopping the daemon.
 
 ## 4. Data and state
 
-- **The journal is the source of truth.** Attempts, feedback, graph edits, and user answers are
-  append-only events. Everything else (mastery, queue, plan, statistics) is derived and recomputable
-  from the journal.
+- **The journal is the source of truth for learning.** Confirmed attempts and graph edits are
+  append-only events. Mastery, queue, plan and statistics are derived from the journal.
+- **Chat is the primary trainer.** A session has at most one active step. Its first committed step
+  or conversation turn saves the session. SQLite holds the ordered transcript, pinned prompt,
+  submitted answer revision, assistance and projected outcome. Previewing a plan is not a write.
+  The window holds unsent answers, selections and questions separately, scoped to the daemon,
+  session and relevant prompt. Only submitted work crosses clients.
+- **One pending interaction, not a second trainer.** A committed assistant message can request
+  input for the active step. Its identity, revision, visible content, origin and response survive
+  restart independently of any provider process. An assessment block has one active question
+  at a time; submitted items awaiting the final review are not parallel active steps. Daily effort
+  and mastery use confirmed evidence, never widget clicks or the number of questions displayed.
+- **Confirmation crosses two stores.** The learning writer validates the step, concept incarnation
+  and answer revision before appending evidence. A stable step receipt survives replay, compaction,
+  learning backup and chat deletion. A competing rating cannot create a second attempt. On startup
+  the daemon reconciles unfinished chat entries against receipts before serving subscriptions.
+  After a lost response the client recovers committed state rather than guessing or resubmitting.
 - **New daemon-owned state has one transactional database.** Daemon state other than the learning
   journal and existing LLM files (starting with persisted chat sessions) lives in a shared local
   SQLite database at `<dataDir>/daemon.db` with named schema modules, forward-only migrations,
@@ -110,6 +175,12 @@ transaction; disabling a plugin never leaves the core inconsistent.
 
 ## 5. Client–daemon synchronization
 
+Chat, diagnostics, Graph and Settings share one authenticated transport per window. Desktop uses
+its local bridge; web and native require explicit connection. The trainer needs a daemon, not a
+model, generation grant or plugin. Graph and Settings remain optional. The transcript subscription
+restores active work even outside the latest page. A fork freezes the selected prefix and has no
+claim on the original step. Ordinary model requests exclude study entries and private drafts.
+
 - A client subscribes to **slices** of state and receives a stream of changes; no polling.
 - Client changes are transactions with a monotonic local id; the daemon responds with
   an acknowledgement or a rejection with a reason.
@@ -124,7 +195,14 @@ transaction; disabling a plugin never leaves the core inconsistent.
 ## 6. Asynchronous work and degradation
 
 - The synchronous session path contains only the core and local data. Program generation, document
-  extraction, answer grading, and LLM calls are tasks in the gateway queue.
+  extraction, model-assisted grading and LLM calls are tasks in the gateway queue.
+- **Wait for the learner outside the gateway.** Commit a validated question with its successful
+  turn and release inference resources. A side question can run without resolving the pending
+  interaction. The daemon accepts a matching submission once, saves it before inference and
+  delivers it as the logical result of the original request. A continuation uses fresh authorization,
+  current revisions, the approved route and remaining budget. A lost acknowledgement, restart or
+  replay cannot authorize another charge. Uncertain dispatch requires reconciliation or explicit
+  retry. On refusal or failure, keep the submitted work available for manual resolution.
 - Model tool calls run in the gateway tool loop against granted tool sources: built-in web search
   and page reading, configured MCP servers, core and plugin tools served over a per-task internal
   MCP endpoint, and harness-native tools. Harnesses run their own tool loops under a declared
@@ -194,8 +272,8 @@ the loop is available without network and whether recorded attempts are lost.
   repaired and reloaded. Do not delete `llm/usage.log` to clear the error.
 
 - Daemon and clients upgrade independently; the protocol is versioned, incompatible pairs
-  are rejected at handshake with a clear message. Runtime protocol version 2 adds authenticated
-  graceful shutdown; a version-1 daemon is rejected at handshake. The desktop host ships with its
+  are rejected at handshake with a clear message before exchanging incompatible transcript entries.
+  Preserve authenticated graceful shutdown. The desktop host ships with its
   matching bundled daemon: it attaches to a compatible live daemon, leaves an incompatible
   non-managed daemon running, and replaces an incompatible desktop-managed daemon. Existing
   loopback TCP configuration stays supported.
@@ -237,8 +315,9 @@ the loop is available without network and whether recorded attempts are lost.
   don't create these bottlenecks.
 - No microservices or message broker: the task queue is part of the daemon.
 - No plugin sandbox: the model is trusted plugins with explicit consent.
-- No embedded IDE, terminal, console, or arbitrary shell UI inside the app; the app runs no user
-  or exercise code itself. Model tools come from granted web tools, configured MCP servers,
+- No embedded IDE, terminal, console, or arbitrary shell UI inside the app; the app runs no learner
+  submissions or exercise code. Isolated demonstrations cannot act as runners or tools.
+  Model tools come from granted web tools, configured MCP servers,
   core/plugin tools over the internal MCP endpoint and harness-native tooling under explicit
   permission policies. No built-in browser broker/host in v1; browser automation is deferred and
   available only through configured MCP or harness-native tools.
@@ -249,6 +328,10 @@ the loop is available without network and whether recorded attempts are lost.
 
 - Actual attempt record size and journal volume over a month of sessions.
 - Actual number and duration of LLM calls per session, behavior on timeouts and failures.
+- End-to-end study without mode selection, including an interruption, a corrected misconception,
+  a restart and a due review. Check short viewports with a keyboard and more than one client.
+- Transcript storage and sync volume including widgets, test blocks and demonstrations; verify
+  that waiting for an answer consumes no provider slot and replay runs no generated content.
 - Recovery after killing the process mid-transaction and mid-generation task.
 - Client recovery after missed deltas and after a long offline period (snapshot).
 - Plugin update with new capabilities: consent, refusal, disable.

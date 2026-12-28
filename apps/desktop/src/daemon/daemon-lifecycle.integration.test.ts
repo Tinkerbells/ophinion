@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { DesktopStatus } from '../bridge-protocol.js';
+import { DESKTOP_PROTOCOL_VERSION, type DesktopStatus } from '../bridge-protocol.js';
 import { createDesktopConnectionProvider, type InstanceRecord } from '../connection.js';
 import {
   requestDaemonShutdown,
@@ -147,7 +147,7 @@ describe('desktop daemon lifecycle with a real daemon', () => {
     const stored = JSON.parse(await readFile(recordPath, 'utf8')) as InstanceRecord;
     await writeFile(
       recordPath,
-      `${JSON.stringify({ ...stored, protocolVersion: 1, desktopManaged: true })}\n`,
+      `${JSON.stringify({ ...stored, protocolVersion: DESKTOP_PROTOCOL_VERSION - 1, desktopManaged: true })}\n`,
       'utf8',
     );
 
@@ -174,13 +174,39 @@ describe('desktop daemon lifecycle with a real daemon', () => {
     const currentRecord = await readDaemonInstanceRecord(dataDir);
     expect(currentRecord).toMatchObject({
       pid: newHandle.pid,
-      protocolVersion: 2,
+      protocolVersion: DESKTOP_PROTOCOL_VERSION,
       desktopManaged: true,
     });
 
     const result = await manager.stopOwned();
     expect(result).toEqual({ graceful: true, forced: false, exited: true });
     await waitForCondition(async () => !(await pathExists(recordPath)));
+  }, 20_000);
+
+  it('refuses a live non-managed daemon with an older protocol record and leaves it running', async () => {
+    const dataDir = await createTempDataDir();
+    dirs.push(dataDir);
+    const external = await startTestDaemon(dataDir);
+    handles.push(external.handle);
+    const recordPath = daemonInstanceRecordPath(dataDir);
+    const stored = JSON.parse(await readFile(recordPath, 'utf8')) as InstanceRecord;
+    await writeFile(
+      recordPath,
+      `${JSON.stringify({ ...stored, protocolVersion: DESKTOP_PROTOCOL_VERSION - 1, desktopManaged: false })}\n`,
+      'utf8',
+    );
+    const { manager } = createRealManager(dataDir, {
+      startBundled: async () => {
+        throw new Error('an incompatible external daemon must not be replaced');
+      },
+    });
+
+    await expect(manager.start()).rejects.toMatchObject({
+      name: 'IncompatibleDaemonError',
+      safeReason: 'The local daemon uses an incompatible protocol version.',
+    });
+    expect(external.handle.hasExited()).toBe(false);
+    await shutdownDaemon(external);
   }, 20_000);
 
   it('stops the owned daemon gracefully during quit and removes its instance record', async () => {

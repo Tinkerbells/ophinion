@@ -10,6 +10,8 @@ import { WebSocket } from 'ws';
 import {
   ChatSessionSummarySchema,
   ChatSessionsEventSchema,
+  ChatTranscriptSnapshotSchema,
+  StudyResultSchema,
   TaskSubmitResponseSchema,
   type TaskContentDelta,
   type TaskContentSnapshot,
@@ -2149,7 +2151,9 @@ describe('runtime routing and lifecycle', () => {
       runtimes.push(runtime);
       const address = await runtime.start();
       expect(fetchCalls).toBe(0);
-      expect(runtime.pluginHost.getSnapshot()).toEqual({ plugins: [] });
+      expect(runtime.pluginHost.getSnapshot().plugins).toContainEqual(
+        expect.objectContaining({ id: 'ai-tutor', status: 'ready', grantedCapabilities: [] }),
+      );
       expect(runtime.llm.projections.providers.listItems()).toEqual([]);
       expect(runtime.llm.projections.routing.listItems()).toEqual([]);
 
@@ -2412,6 +2416,216 @@ describe('runtime routing and lifecycle', () => {
     expect(restartedById.get('b')).toMatchObject({ mastery: 'learning', attemptCount: 1 });
     const restartedPlan = await readPlan('restart-plan');
     expect(restartedPlan.items[0]?.value).toMatchObject({ conceptId: 'b', reason: 'relearn' });
+  });
+
+  test('applies programs live, returns structured refusals and keeps retries and unchanged reapplies idempotent', async () => {
+    const dataDir = await makeDataDir();
+    const first = await startRuntime({ dataDir });
+    const client = await connectClient(first.url);
+    await authenticate(client);
+
+    const sendProgram = async (
+      requestId: string,
+      transactionId: number,
+      document: unknown,
+      target = client,
+    ) => {
+      target.send({
+        type: 'learning.program.transaction.request',
+        requestId,
+        clientId: 'program-client',
+        transactionId,
+        args: {},
+        intent: { kind: 'applyProgram', document },
+      });
+      return target.next(
+        (message) =>
+          message.type === 'learning.program.transaction.response' &&
+          payloadOf(message).requestId === requestId,
+      );
+    };
+    const readGraph = async (requestId: string, target = client) => {
+      target.send({ type: 'learning.graph.sync.request', requestId, args: {} });
+      const response = await target.next(
+        (message) =>
+          message.type === 'learning.graph.sync.response' &&
+          payloadOf(message).requestId === requestId,
+      );
+      return payloadOf(response).snapshot as {
+        items: Array<{ value: Record<string, unknown> }>;
+      };
+    };
+
+    client.send({
+      type: 'learning.graph.transaction.request',
+      requestId: 'seed',
+      clientId: 'program-client',
+      transactionId: 1,
+      args: {},
+      intent: {
+        kind: 'upsertConcept',
+        concept: { id: 'scope', title: 'Old scope', topic: 'javascript' },
+      },
+    });
+    const seeded = await client.next(
+      (message) =>
+        message.type === 'learning.graph.transaction.response' &&
+        payloadOf(message).requestId === 'seed',
+    );
+    expect(payloadOf(seeded)).toMatchObject({ status: 'accepted', error: null });
+    client.send({
+      type: 'learning.attempts.transaction.request',
+      requestId: 'attempt',
+      clientId: 'program-client',
+      transactionId: 2,
+      args: {},
+      intent: {
+        kind: 'recordAttempt',
+        attempt: { conceptId: 'scope', mode: 'diagnostic', outcome: 'correct' },
+      },
+    });
+    const attempt = await client.next(
+      (message) =>
+        message.type === 'learning.attempts.transaction.response' &&
+        payloadOf(message).requestId === 'attempt',
+    );
+    expect(payloadOf(attempt)).toMatchObject({ status: 'accepted', error: null });
+
+    client.send({
+      type: 'learning.graph.sync.request',
+      requestId: 'program-graph-sub',
+      args: {},
+      subscribe: {},
+    });
+    await client.next(
+      (message) =>
+        message.type === 'learning.graph.sync.response' &&
+        payloadOf(message).requestId === 'program-graph-sub',
+    );
+    client.send({
+      type: 'learning.plan.sync.request',
+      requestId: 'program-plan-sub',
+      args: {},
+      subscribe: {},
+    });
+    await client.next(
+      (message) =>
+        message.type === 'learning.plan.sync.response' &&
+        payloadOf(message).requestId === 'program-plan-sub',
+    );
+    client.inbox.length = 0;
+
+    const document = {
+      schemaVersion: 1,
+      program: 'frontend-interview',
+      concepts: [
+        { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+        { id: 'closures', title: 'Closures', prerequisites: ['scope'] },
+      ],
+    };
+    const applied = await sendProgram('program-apply', 10, document);
+    const appliedSyncId = payloadOf(applied).syncId;
+    if (payloadOf(applied).status !== 'accepted' || typeof appliedSyncId !== 'number') {
+      throw new Error('Expected accepted program transaction');
+    }
+    const applySyncId = appliedSyncId;
+    expect(payloadOf(applied)).toMatchObject({ status: 'accepted', error: null });
+    const graphUpdate = await client.next(
+      (message) =>
+        message.type === 'learning.graph.update' && payloadOf(message).syncId === applySyncId,
+    );
+    const planUpdate = await client.next(
+      (message) =>
+        message.type === 'learning.plan.update' && payloadOf(message).syncId === applySyncId,
+    );
+    expect(graphUpdate.type).toBe('learning.graph.update');
+    expect(planUpdate.type).toBe('learning.plan.update');
+
+    let graph = await readGraph('program-graph-1');
+    const byId = new Map(graph.items.map(({ value }) => [String(value.id), value]));
+    expect(byId.get('scope')).toMatchObject({
+      title: 'Lexical scope',
+      topic: 'javascript',
+      mastery: 'mastered',
+      attemptCount: 1,
+      prerequisites: [],
+    });
+    expect(byId.get('closures')).toMatchObject({
+      prerequisites: ['scope'],
+      unlocked: true,
+      unmetPrerequisites: [],
+      attemptCount: 0,
+    });
+
+    const journalPath = join(dataDir, 'learning', 'journal.jsonl');
+    const beforeDuplicate = (await readFile(journalPath, 'utf8')).split('\n').filter(Boolean);
+    const duplicate = await sendProgram('program-apply-retry', 10, document);
+    expect(payloadOf(duplicate)).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: applySyncId,
+    });
+    const afterDuplicate = (await readFile(journalPath, 'utf8')).split('\n').filter(Boolean);
+    expect(afterDuplicate).toHaveLength(beforeDuplicate.length);
+
+    const refused = await sendProgram('program-refused', 11, {
+      schemaVersion: 1,
+      program: 'cycle',
+      concepts: [
+        { id: 'a', title: 'A', prerequisites: ['b'] },
+        { id: 'b', title: 'B', prerequisites: ['a'] },
+      ],
+    });
+    expect(payloadOf(refused)).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'learning.prerequisite_cycle' },
+    });
+    graph = await readGraph('program-graph-2');
+    expect(graph.items.map(({ value }) => value.id)).toEqual(['closures', 'scope']);
+
+    const unchangedDocument = {
+      schemaVersion: 1,
+      program: 'frontend-interview',
+      concepts: [
+        { id: 'closures', title: 'Closures', topic: 'general', prerequisites: ['scope'] },
+        { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+      ],
+    };
+    const beforeReapply = (await readFile(journalPath, 'utf8')).split('\n').filter(Boolean);
+    const unchanged = await sendProgram('program-unchanged', 12, unchangedDocument);
+    if (payloadOf(unchanged).status !== 'accepted' || payloadOf(unchanged).syncId === null) {
+      throw new Error('Expected accepted unchanged program transaction');
+    }
+    expect(payloadOf(unchanged)).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: applySyncId + 1,
+    });
+    expect((await readFile(journalPath, 'utf8')).split('\n').filter(Boolean)).toHaveLength(
+      beforeReapply.length + 1,
+    );
+    const unchangedGraph = await readGraph('program-graph-3');
+    expect(unchangedGraph.items.map(({ value }) => value)).toEqual(
+      graph.items.map(({ value }) => value),
+    );
+
+    await first.runtime.stop();
+    const restarted = await startRuntime({ dataDir });
+    const restartedClient = await connectClient(restarted.url);
+    await authenticate(restartedClient, TEST_TOKEN, 'client-2');
+    const restartedGraph = await readGraph('program-graph-restart', restartedClient);
+    expect(restartedGraph.items.map(({ value }) => value)).toEqual(
+      graph.items.map(({ value }) => value),
+    );
+    const replay = await sendProgram('program-apply-after-restart', 10, document, restartedClient);
+    expect(payloadOf(replay)).toMatchObject({
+      status: 'accepted',
+      error: null,
+      syncId: applySyncId,
+    });
+    expect((await readFile(journalPath, 'utf8')).split('\n').filter(Boolean)).toHaveLength(
+      beforeReapply.length + 1,
+    );
   });
 
   test('process entry configuration starts and stops with the injected token', async () => {
@@ -2812,6 +3026,8 @@ describe('runtime chat sessions', () => {
       ['updateChatSession', { ...session, modelId: 'bad' }],
       ['forkChatSession', { ...session, messageId: '' }],
       ['deleteChatSession', { ...session, callerId: 'local' }],
+      ['studyAction', { ...session, operationId: 'bad', kind: 'confirm' }],
+      ['getActiveStudyStep', { ...session, callerId: 'local' }],
       ['submitTask', { callerId: 'local', chat: {} }],
     ] as const) {
       expect((await sendLlmSettings(other, action, action, args)).error).toMatchObject({
@@ -3074,6 +3290,43 @@ describe('runtime structured local logging', () => {
       });
       const sessions = await readChat(client, 'chatSessions', {});
       expect(JSON.stringify({ transcript, sessions })).not.toContain(runtimeToken);
+      sendGraphTransaction(client, 'redaction-seed', 'owner', 1, {
+        kind: 'upsertConcept',
+        concept: { id: 'axes', title: 'Coordinate axes' },
+      });
+      expect(payloadOf(await transactionResponseFor(client, 'redaction-seed')).status).toBe(
+        'accepted',
+      );
+      const sessionId = 'private';
+      const opened = await sendLlmSettings(client, 'start', 'studyAction', {
+        sessionId,
+        operationId: 'start',
+        kind: 'start',
+        action: 'placement',
+        conceptId: 'axes',
+      });
+      const { step } = StudyResultSchema.parse(opened.result);
+      const answered = await sendLlmSettings(client, 'answer', 'studyAction', {
+        sessionId,
+        operationId: 'answer',
+        kind: 'answer',
+        stepId: step!.id,
+        revision: step!.revision,
+        answer: `My explanation ${runtimeToken}`,
+      });
+      expect(answered.result).toMatchObject({ step: { answer: 'My explanation [redacted]' } });
+      const saved = await sendLlmSettings(client, 'rate', 'studyAction', {
+        sessionId,
+        operationId: 'rate',
+        kind: 'confirm',
+        stepId: step!.id,
+        revision: StudyResultSchema.parse(answered.result).step!.revision,
+        outcome: 'partial',
+      });
+      expect(saved.error).toBeNull();
+      expect(JSON.stringify(await readChat(client, 'chatTranscript', { sessionId }))).not.toContain(
+        runtimeToken,
+      );
       expect(JSON.stringify(runtime.llm.taskStore.get(taskId))).not.toContain(runtimeToken);
       expect(JSON.stringify(runtime.llm.taskStore.get(taskId)?.request.messages)).not.toContain(
         runtimeToken,
@@ -3634,6 +3887,76 @@ function upsertsOfUpdate(
 }
 
 describe('recovery integration across subprocess, transport and storage boundaries', () => {
+  test.each(['before', 'after'] as const)(
+    'recovers the exact study card after a crash %s journal append without replaying a write',
+    async (phase) => {
+      const dataDir = await makeDataDir();
+      const first = await startRecoveryChild(dataDir);
+      const writer = await connectClient(first.url);
+      await authenticate(writer);
+      sendGraphTransaction(writer, 'seed', 'study-client', 1, {
+        kind: 'upsertConcept',
+        concept: { id: 'axes', title: 'Coordinate axes' },
+      });
+      expect(payloadOf(await transactionResponseFor(writer, 'seed')).status).toBe('accepted');
+      const sessionId = 'crash-study';
+      const opened = await sendLlmSettings(writer, 'open', 'studyAction', {
+        kind: 'start',
+        action: 'placement',
+        conceptId: 'axes',
+        sessionId,
+        operationId: 'open',
+      });
+      expect(opened.error).toBeNull();
+      const { step } = StudyResultSchema.parse(opened.result);
+      const confirmation = {
+        sessionId,
+        kind: 'confirm',
+        stepId: step!.id,
+        revision: step!.revision,
+        outcome: 'correct',
+        operationId: 'confirm',
+      };
+      await first.armBarrier(phase);
+      writer.send({
+        type: 'llm.settings.request',
+        requestId: 'rate',
+        action: 'studyAction',
+        args: confirmation,
+      });
+      const barrier = await first.waitForBarrier(phase);
+      await first.kill(`study crash ${phase} journal append`);
+      await writer.waitClosed();
+
+      const restarted = await startRecoveryChild(dataDir);
+      const reader = await connectClient(restarted.url);
+      await authenticate(reader);
+      const response = await readChat(reader, 'chatTranscript', { sessionId }, { subscribe: {} });
+      const snapshot = ChatTranscriptSnapshotSchema.parse(response.snapshot);
+      if (phase === 'after') {
+        expect(snapshot.activeStep).toBeUndefined();
+        expect(snapshot.messages).toMatchObject([
+          {
+            role: 'study',
+            step: { id: step!.id, phase: 'completed', outcome: 'correct', syncId: barrier.syncId },
+          },
+        ]);
+      } else {
+        expect(snapshot.activeStep).toEqual(step);
+        expect(snapshot.messages).toMatchObject([{ role: 'study', step }]);
+      }
+      const graph = collectionSnapshotOf(await subscribeLearning(reader, 'graph', 'read-back'));
+      expect(graph.items[0]?.value.attemptCount).toBe(phase === 'after' ? 1 : 0);
+      expect(await readLearningJournalRecords(dataDir)).toHaveLength(phase === 'after' ? 2 : 1);
+      // An explicit retry either retrieves the existing receipt or records the still-open step.
+      const retried = await sendLlmSettings(reader, 'retry', 'studyAction', confirmation);
+      expect(retried.error).toBeNull();
+      expect(retried.result).toMatchObject({
+        step: { id: step!.id, phase: 'completed', outcome: 'correct' },
+      });
+      expect(await readLearningJournalRecords(dataDir)).toHaveLength(2);
+    },
+  );
   test('kills before durable append, restarts the same root and replays the same identity once', async () => {
     const dataDir = await makeDataDir();
     const first = await startRecoveryChild(dataDir);

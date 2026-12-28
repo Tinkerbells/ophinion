@@ -9,8 +9,13 @@ With no session selected the home workspace SHALL show learning guidance and an 
 #### Scenario: Draft before configuring a model
 
 - **WHEN** a learner opens home with no usable model, types a question and visits configuration
-- **THEN** sending is blocked with one explanation and one configuration action
+- **THEN** sending a model question is blocked with one explanation and one configuration action, but direct study remains available on connection
 - **AND** returning restores the unsent draft without a saved-history claim
+
+#### Scenario: Preview without a turn
+
+- **WHEN** a learner previews a recommendation or receives a local program command result
+- **THEN** no saved conversation appears until a learning step or conversation turn commits
 
 #### Scenario: Start from home
 

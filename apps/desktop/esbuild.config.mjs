@@ -7,10 +7,16 @@ import { build } from 'esbuild';
 const desktopRoot = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(desktopRoot, '../..');
 const daemonEntry = path.join(repoRoot, 'packages/daemon/dist/runtime/main.js');
+const cliEntry = path.join(repoRoot, 'packages/cli/dist/main.js');
 
 if (!existsSync(daemonEntry)) {
   throw new Error(
     'Daemon build is missing at packages/daemon/dist/runtime/main.js; run `pnpm --filter @ophinion/daemon run build` first.',
+  );
+}
+if (!existsSync(cliEntry)) {
+  throw new Error(
+    'CLI build is missing at packages/cli/dist/main.js; run `pnpm --filter @ophinion/cli run build` first.',
   );
 }
 
@@ -68,6 +74,15 @@ await Promise.all([
     outfile: path.join(desktopRoot, 'dist/daemon/main.mjs'),
     format: 'esm',
     plugins: [daemonDynamicRequirePlugin],
+    banner: {
+      js: "import { createRequire as __ophinionCreateRequire } from 'node:module'; const require = __ophinionCreateRequire(import.meta.url);",
+    },
+  }),
+  build({
+    ...common,
+    entryPoints: [cliEntry],
+    outfile: path.join(desktopRoot, 'dist/cli/main.mjs'),
+    format: 'esm',
     banner: {
       js: "import { createRequire as __ophinionCreateRequire } from 'node:module'; const require = __ophinionCreateRequire(import.meta.url);",
     },

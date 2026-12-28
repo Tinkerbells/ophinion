@@ -5,7 +5,7 @@ import type { WorkspaceReply } from './workspace-source';
 let sequence = 0;
 
 /** Route-safe, independent across windows, including runtimes without randomUUID. */
-export function chatId(prefix: 'session' | 'message' | 'turn'): string {
+export function chatId(prefix: 'session' | 'message' | 'turn' | 'concept' | 'operation'): string {
   const crypto = globalThis.crypto;
   if (crypto?.randomUUID) return `${prefix}-${crypto.randomUUID()}`;
   const words = new Uint32Array(4);
@@ -19,6 +19,7 @@ export function chatId(prefix: 'session' | 'message' | 'turn'): string {
 
 export function savedSelection(summary: ChatSessionSummary): ModelSelection {
   const { modelId, reasoningLevel } = summary;
+  if (modelId === undefined) return {};
   return reasoningLevel === undefined ? { modelId } : { modelId, reasoningLevel };
 }
 

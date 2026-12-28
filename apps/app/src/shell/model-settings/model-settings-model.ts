@@ -281,6 +281,7 @@ export interface ProviderFormDraft {
   readonly type: string;
   readonly label: string;
   readonly enabled: boolean;
+  readonly allowProviderTools: boolean;
   readonly settings: Readonly<Record<string, DraftSettingValue>>;
   readonly secrets: Readonly<Record<string, string>>;
 }
@@ -342,6 +343,7 @@ export function initialProviderFormDraft(
     type: metadata?.type ?? config?.type ?? '',
     label: config?.label ?? '',
     enabled: config?.enabled ?? true,
+    allowProviderTools: config?.tools.enabled ?? false,
     settings,
     secrets,
   };
@@ -505,9 +507,10 @@ export function buildProviderFormConfig(
     label,
     enabled: draft.enabled,
     settings,
-    tools: existing
-      ? { enabled: existing.tools.enabled, disabledTools: [...existing.tools.disabledTools] }
-      : { enabled: false, disabledTools: [] },
+    tools: {
+      enabled: draft.allowProviderTools,
+      disabledTools: existing ? [...existing.tools.disabledTools] : [],
+    },
     ...(existing?.models !== undefined
       ? {
           models: {

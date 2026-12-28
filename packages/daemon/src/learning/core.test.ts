@@ -3,12 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
+  programDocumentDigest,
+  validateProgramDocument,
+  type ProgramDocument,
+  type ProgramDocumentInput,
+} from '@ophinion/program';
+import {
   LEARNING_DAY_MS,
   LEARNING_PLAN_DEFAULT_LIMIT,
   learningAttemptsTransaction,
   learningGraph,
   learningGraphTransaction,
   learningPlan,
+  learningProgramTransaction,
   type AttemptInput,
   type LearningAttemptsIntent,
   type LearningConceptView,
@@ -17,6 +24,7 @@ import {
   type LearningJournalEvent,
   type LearningPlanItem,
   type LearningPlanMeta,
+  type LearningProgramIntent,
 } from '@ophinion/protocol/learning/descriptor';
 import type {
   SyncCollectionDelta,
@@ -137,11 +145,34 @@ function attemptRequest(
   };
 }
 
+function programRequest(
+  transactionId: number,
+  document: ProgramDocumentInput,
+): SyncTransactionRequest<Record<never, never>, LearningProgramIntent> {
+  return {
+    requestId: `req-${transactionId}`,
+    clientId: 'client',
+    transactionId,
+    args: {},
+    intent: { kind: 'applyProgram', document },
+  };
+}
+
+const programDocument: ProgramDocumentInput = {
+  schemaVersion: 1,
+  program: 'frontend-interview',
+  concepts: [
+    { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+    { id: 'closures', title: 'Closures', prerequisites: ['scope'] },
+  ],
+};
+
 interface CoreHarness {
   core: LearningCore;
   registrar: FakeRegistrar;
   graphTx: RegisterTransactionOptions<unknown, unknown>;
   attemptsTx: RegisterTransactionOptions<unknown, unknown>;
+  programTx: RegisterTransactionOptions<unknown, unknown>;
 }
 
 async function createCoreHarness(
@@ -175,8 +206,13 @@ async function createCoreHarness(
   const attemptsTx = registrar.transactions.find(
     (entry) => entry.transaction === learningAttemptsTransaction,
   );
-  if (!graphTx || !attemptsTx) throw new Error('Learning transactions were not registered');
-  return { core, registrar, graphTx, attemptsTx };
+  const programTx = registrar.transactions.find(
+    (entry) => entry.transaction === learningProgramTransaction,
+  );
+  if (!graphTx || !attemptsTx || !programTx) {
+    throw new Error('Learning transactions were not registered');
+  }
+  return { core, registrar, graphTx, attemptsTx, programTx };
 }
 
 function routeHandler<TIntent>(
@@ -204,7 +240,7 @@ function routeHandler<TIntent>(
 describe('learning core initialization and registration', () => {
   test('initializes empty projections and registers resources plus transactions', async () => {
     const dataDir = await tempDataDir();
-    const { core, registrar, graphTx, attemptsTx } = await createCoreHarness(dataDir, {
+    const { core, registrar, graphTx, attemptsTx, programTx } = await createCoreHarness(dataDir, {
       now: () => t0,
     });
     expect(core.initialized).toBe(true);
@@ -215,9 +251,11 @@ describe('learning core initialization and registration', () => {
     expect(registrar.transactions.map((entry) => entry.transaction)).toEqual([
       learningGraphTransaction,
       learningAttemptsTransaction,
+      learningProgramTransaction,
     ]);
     expect(graphTx.transaction).toBe(learningGraphTransaction);
     expect(attemptsTx.transaction).toBe(learningAttemptsTransaction);
+    expect(programTx.transaction).toBe(learningProgramTransaction);
 
     const registeredGraph = registrar.resources[0]?.backend as LearningGraphBackend;
     const registeredPlan = registrar.resources[1]?.backend as LearningPlanBackend;
@@ -1579,4 +1617,283 @@ describe('learning core durable receipts and recovery', () => {
     await core.close();
     await expect(core.exportBackup(destination)).rejects.toMatchObject({ code: 'unavailable' });
   });
+});
+
+describe('learning core program apply', () => {
+  test('applies atomically with live updates, provenance, duplicate retry and unchanged reapply', async () => {
+    const dataDir = await tempDataDir();
+    let nowMs = t0;
+    const { core, programTx } = await createCoreHarness(dataDir, { now: () => nowMs });
+    const graphFrames: Array<
+      SyncLiveFrame<SyncCollectionDelta<LearningConceptView, LearningGraphMeta>>
+    > = [];
+    const planFrames: Array<
+      SyncLiveFrame<SyncCollectionDelta<LearningPlanItem, LearningPlanMeta>>
+    > = [];
+    core.graphBackend.subscribe({}, (frame) => graphFrames.push(frame));
+    core.planBackend.subscribe({}, (frame) => planFrames.push(frame));
+    await Promise.all([core.graphBackend.read({}), core.planBackend.read({})]);
+    graphFrames.length = 0;
+    planFrames.length = 0;
+
+    acceptedSyncId(
+      await core.commitGraphTransaction(
+        graphRequest(1, {
+          kind: 'upsertConcept',
+          concept: { id: 'unlisted', title: 'Unlisted', topic: 'math' },
+        }),
+      ),
+    );
+    graphFrames.length = 0;
+    planFrames.length = 0;
+
+    const handler = routeHandler<LearningProgramIntent>(programTx);
+    const request = programRequest(2, programDocument);
+    const first = await handler.handle(request);
+    if (first.payload.status !== 'accepted' || first.payload.syncId === null) {
+      throw new Error('Expected accepted program transaction');
+    }
+    const syncId = first.payload.syncId;
+    expect(first.payload).toMatchObject({ status: 'accepted', error: null });
+    expect(graphFrames).toHaveLength(1);
+    expect(planFrames).toHaveLength(1);
+    expect(graphFrames[0]?.event.upserts.map((entry) => entry.value.id)).toEqual([
+      'closures',
+      'scope',
+    ]);
+    expect(graphFrames[0]?.event.upserts[0]?.value).toMatchObject({
+      id: 'closures',
+      prerequisites: ['scope'],
+      unlocked: false,
+    });
+
+    const duplicate = await handler.handle(request);
+    expect(duplicate.payload).toMatchObject({ status: 'accepted', syncId });
+    expect(graphFrames).toHaveLength(1);
+    expect(planFrames).toHaveLength(1);
+
+    let records = await journalRecords(core.journalPath);
+    expect(records).toHaveLength(2);
+    const payload = records[1]?.events as Array<Record<string, unknown>>;
+    expect(payload).toEqual([
+      {
+        type: 'program.applied',
+        payload: {
+          program: 'frontend-interview',
+          digest: programDocumentDigest({
+            schemaVersion: 1,
+            program: 'frontend-interview',
+            concepts: [
+              { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+              {
+                id: 'closures',
+                title: 'Closures',
+                topic: 'general',
+                prerequisites: ['scope'],
+              },
+            ],
+          }),
+          concepts: [
+            { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+            {
+              id: 'closures',
+              title: 'Closures',
+              topic: 'general',
+              prerequisites: ['scope'],
+            },
+          ],
+        },
+      },
+    ]);
+    const viewsBeforeReapply = core.conceptViews();
+    nowMs = t0 + 5000;
+    const unchanged = await core.commitProgramTransaction(programRequest(3, programDocument));
+    const unchangedSyncId = acceptedSyncId(unchanged);
+    expect(unchangedSyncId).toBe(syncId + 1);
+    expect(core.conceptViews()).toEqual(viewsBeforeReapply);
+    records = await journalRecords(core.journalPath);
+    expect(records).toHaveLength(3);
+    expect(records[2]).toMatchObject({
+      outcome: 'accepted',
+      events: [{ type: 'program.applied', payload: { program: 'frontend-interview' } }],
+    });
+
+    const invalid = await handler.handle(
+      programRequest(4, {
+        schemaVersion: 1,
+        program: 'cycle',
+        concepts: [
+          { id: 'a', title: 'A', prerequisites: ['b'] },
+          { id: 'b', title: 'B', prerequisites: ['a'] },
+        ],
+      }),
+    );
+    expect(invalid.payload).toMatchObject({
+      status: 'rejected',
+      error: { code: 'conflict', domainCode: 'learning.prerequisite_cycle' },
+    });
+    const viewsAfterRefusal = core.conceptViews();
+    expect(viewsAfterRefusal.map((view) => view.id)).toEqual(['closures', 'scope', 'unlisted']);
+    expect(core.conceptView('a')).toBeNull();
+    expect(core.conceptView('b')).toBeNull();
+    records = await journalRecords(core.journalPath);
+    expect(records).toHaveLength(4);
+    expect(records[3]).toMatchObject({
+      outcome: 'refused',
+      events: [],
+      error: { code: 'conflict', domainCode: 'learning.prerequisite_cycle' },
+    });
+
+    const evidence = await core.commitAttemptsIntent({
+      kind: 'recordAttempt',
+      attempt: { conceptId: 'scope', mode: 'diagnostic', outcome: 'correct' },
+    });
+    acceptedSyncId(evidence);
+    const updatedDocument: ProgramDocumentInput = {
+      ...programDocument,
+      concepts: [
+        { id: 'scope', title: 'Scope updated', topic: 'javascript', prerequisites: [] },
+        { id: 'closures', title: 'Closures', prerequisites: ['scope'] },
+      ],
+    };
+    acceptedSyncId(await core.commitProgramTransaction(programRequest(6, updatedDocument)));
+    expect(core.conceptView('scope')).toMatchObject({
+      title: 'Scope updated',
+      mastery: 'mastered',
+      attemptCount: 1,
+    });
+    expect(core.conceptView('unlisted')).toMatchObject({ title: 'Unlisted', topic: 'math' });
+    expect(core.conceptView('unlisted')?.attemptCount).toBe(0);
+    handler.close();
+    await core.close();
+  });
+
+  test('replays program provenance through snapshot tail restart and backup restore', async () => {
+    const dataDir = await tempDataDir();
+    const destination = join(await tempDataDir(), 'backup');
+    const restoreDir = await tempDataDir();
+    const first = await createCoreHarness(dataDir, { now: () => t0 });
+    await first.core.commitProgramTransaction(programRequest(1, programDocument));
+    await first.core.compact();
+    const changedDocument: ProgramDocumentInput = {
+      schemaVersion: 1,
+      program: 'frontend-interview',
+      concepts: [
+        { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+        { id: 'closures', title: 'Closures updated', prerequisites: ['scope'] },
+        { id: 'hoisting', title: 'Hoisting', prerequisites: ['scope'] },
+      ],
+    };
+    await first.core.commitProgramTransaction(programRequest(2, changedDocument));
+    const expectedViews = first.core.conceptViews();
+    const expectedPlan = first.core.plan().items;
+    await first.core.exportBackup(destination);
+    await first.core.close();
+
+    const snapshot = await new LearningJournal({ dataDir }).load();
+    expect(snapshot.snapshot?.journalSeq).toBe(1);
+    expect(
+      snapshot.entries.filter(
+        (entry) => entry.outcome === 'accepted' && entry.events[0]?.type === 'program.applied',
+      ),
+    ).toHaveLength(2);
+
+    const restarted = await createCoreHarness(dataDir, { now: () => t0 });
+    expect(restarted.core.conceptViews()).toEqual(expectedViews);
+    expect(restarted.core.plan().items).toEqual(expectedPlan);
+    await restarted.core.close();
+
+    const restored = await restoreLearningBackup({ source: destination, dataDir: restoreDir });
+    expect(restored).toMatchObject({ commitSeq: 2, snapshotSeq: 2, maxSyncId: 2 });
+    const restoredCore = await createCoreHarness(restoreDir, { now: () => t0 });
+    expect(restoredCore.core.conceptViews()).toEqual(expectedViews);
+    const restoredJournal = await new LearningJournal({ dataDir: restoreDir }).load();
+    const provenanceEvents = restoredJournal.events.filter(
+      (event) => event.type === 'program.applied',
+    );
+    expect(provenanceEvents).toHaveLength(2);
+    expect(provenanceEvents[0]).toMatchObject({
+      schemaVersion: 1,
+      seq: 1,
+      recordedAt: iso(t0),
+      type: 'program.applied',
+      payload: { program: 'frontend-interview' },
+    });
+    expect(
+      provenanceEvents[1]?.type === 'program.applied' ? provenanceEvents[1].payload.concepts : [],
+    ).toContainEqual({
+      id: 'hoisting',
+      title: 'Hoisting',
+      topic: 'general',
+      prerequisites: ['scope'],
+    });
+    await restoredCore.core.close();
+  });
+});
+
+test('reviewed program apply enforces its reviewed graph fingerprint inside the writer', async () => {
+  const dataDir = await tempDataDir();
+  const { core } = await createCoreHarness(dataDir, { now: () => t0 });
+  try {
+    await core.commitGraphIntent({
+      kind: 'upsertConcept',
+      concept: { id: 'scope', title: 'Lexical scope', topic: 'javascript' },
+    });
+    const document = {
+      schemaVersion: 1 as const,
+      program: 'frontend-interview',
+      concepts: [
+        { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+        { id: 'closures', title: 'Closures', topic: 'javascript', prerequisites: ['scope'] },
+      ],
+    };
+    const parsed = validateProgramDocument(document);
+    if (!parsed.ok) throw new Error('Expected valid program document');
+    const normalized: ProgramDocument = parsed.document;
+    const reviewedFingerprint = core.programReviewFingerprint(normalized);
+    const accepted = await core.commitReviewedProgramIntent(
+      { kind: 'applyProgram', document },
+      reviewedFingerprint,
+    );
+    expect(acceptedSyncId(accepted)).toBeGreaterThan(0);
+    expect(core.conceptView('closures')).toMatchObject({ title: 'Closures' });
+
+    const reviewedAgain = core.programReviewFingerprint(normalized);
+    const changedDocument = {
+      ...document,
+      concepts: [
+        { id: 'scope', title: 'Scope updated', topic: 'javascript', prerequisites: [] },
+        { id: 'closures', title: 'Closures', topic: 'javascript', prerequisites: ['scope'] },
+      ],
+    };
+    const changedParsed = validateProgramDocument(changedDocument);
+    if (!changedParsed.ok) throw new Error('Expected valid changed document');
+    const changedFingerprint = core.programReviewFingerprint(changedParsed.document);
+    expect(changedFingerprint).not.toBe(reviewedAgain);
+
+    await core.commitGraphIntent({
+      kind: 'upsertConcept',
+      concept: { id: 'scope', title: 'Edited manually', topic: 'javascript' },
+    });
+    const beforeSeq = core.journalSeq;
+    const refused = await core.commitReviewedProgramIntent(
+      { kind: 'applyProgram', document: changedDocument },
+      changedFingerprint,
+    );
+    expect(rejectedError(refused)).toMatchObject({
+      code: 'conflict',
+      domainCode: 'learning.program_drift',
+    });
+    expect(core.journalSeq).toBe(beforeSeq);
+    expect(core.conceptView('scope')?.title).toBe('Edited manually');
+    expect(core.conceptView('closures')?.title).toBe('Closures');
+
+    const invalid = await core.commitReviewedProgramIntent(
+      { kind: 'applyProgram', document: changedDocument },
+      'not-a-fingerprint',
+    );
+    expect(rejectedError(invalid)).toMatchObject({ code: 'invalid_request' });
+  } finally {
+    await core.close();
+  }
 });

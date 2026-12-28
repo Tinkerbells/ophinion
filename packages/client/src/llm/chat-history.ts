@@ -7,8 +7,10 @@ import type {
   ChatSessionSummary,
   ChatSessionsEvent,
   ChatSessionsSnapshot,
+  ChatStudyMessage,
   ChatTranscriptEvent,
   ChatTranscriptSnapshot,
+  StudyStep,
 } from '@ophinion/protocol/llm';
 import type { SyncErrorEnvelope } from '@ophinion/protocol/sync/descriptor';
 import {
@@ -39,6 +41,8 @@ export type ChatSessionsReducer = SyncReducer<
 export interface ChatTranscriptState {
   readonly snapshot: ChatTranscriptSnapshot | null;
   readonly removedSessionId: string | null;
+  /** Study revisions received before their original card sequence was paged in. */
+  readonly pendingStudyMessages: ReadonlyMap<string, ChatStudyMessage>;
 }
 
 export type ChatTranscriptReducer = SyncReducer<
@@ -166,12 +170,104 @@ function appendChatMessages(
   return mergeChatMessages(base, incoming);
 }
 
+function upsertStudyMessage(
+  messages: readonly ChatMessage[],
+  message: ChatStudyMessage,
+): { messages: ChatMessage[]; present: boolean } {
+  const index = messages.findIndex((entry) => entry.id === message.id);
+  if (index >= 0) {
+    if (messages[index] === message) return { messages: messages as ChatMessage[], present: true };
+    const next = messages.slice();
+    next[index] = message;
+    return { messages: next, present: true };
+  }
+  const last = messages[messages.length - 1];
+  if (last === undefined || message.seq > last.seq) {
+    return { messages: [...messages, message], present: true };
+  }
+  return { messages: messages as ChatMessage[], present: false };
+}
+
+function freshStudyMessage(message: ChatMessage, step: StudyStep): ChatMessage {
+  if (message.role !== 'study') return message;
+  return { ...message, step, text: step.title };
+}
+
 function normalizeTranscriptSnapshot(snapshot: ChatTranscriptSnapshot): ChatTranscriptSnapshot {
+  const activeStep = snapshot.activeStep;
+  const messages = mergeChatMessages([], snapshot.messages).map((message) =>
+    activeStep !== undefined && message.role === 'study' && message.id === activeStep.id
+      ? freshStudyMessage(message, activeStep)
+      : message,
+  );
   return {
     session: snapshot.session,
-    messages: mergeChatMessages([], snapshot.messages),
+    messages,
+    ...(activeStep !== undefined ? { activeStep } : {}),
+    ...(snapshot.program !== undefined ? { program: snapshot.program } : {}),
     hasOlder: snapshot.hasOlder,
     ...(snapshot.truncated !== undefined ? { truncated: snapshot.truncated } : {}),
+  };
+}
+
+function resolveActiveStep(
+  session: ChatSessionSummary,
+  current: StudyStep | undefined,
+  updated: StudyStep | undefined,
+): StudyStep | undefined {
+  if (session.activeStepId === undefined) return undefined;
+  if (updated !== undefined && updated.id === session.activeStepId) return updated;
+  if (current !== undefined && current.id === session.activeStepId) return current;
+  return undefined;
+}
+
+function snapshotWithEvent(
+  snapshot: ChatTranscriptSnapshot,
+  session: ChatSessionSummary,
+  messages: ChatMessage[],
+  activeStep: StudyStep | undefined,
+): ChatTranscriptSnapshot {
+  const next: ChatTranscriptSnapshot = { ...snapshot, session, messages };
+  if (activeStep === undefined) {
+    delete next.activeStep;
+  } else {
+    next.activeStep = activeStep;
+  }
+  return next;
+}
+
+function applyStudyEvent(
+  state: ChatTranscriptState,
+  snapshot: ChatTranscriptSnapshot,
+  event: Extract<ChatTranscriptEvent, { kind: 'study' }>,
+): ChatTranscriptState {
+  const activeStep = resolveActiveStep(event.session, snapshot.activeStep, event.message.step);
+  const upserted = upsertStudyMessage(snapshot.messages, event.message);
+  const pending = new Map(state.pendingStudyMessages);
+  if (upserted.present) {
+    pending.delete(event.message.id);
+  } else {
+    pending.set(event.message.id, event.message);
+  }
+  return {
+    snapshot: snapshotWithEvent(snapshot, event.session, upserted.messages, activeStep),
+    removedSessionId: null,
+    pendingStudyMessages: pending,
+  };
+}
+
+function applyProgramEvent(
+  state: ChatTranscriptState,
+  snapshot: ChatTranscriptSnapshot,
+  event: Extract<ChatTranscriptEvent, { kind: 'program' }>,
+): ChatTranscriptState {
+  const activeStep = resolveActiveStep(event.session, snapshot.activeStep, undefined);
+  const next = snapshotWithEvent(snapshot, event.session, snapshot.messages, activeStep);
+  next.program = event.program;
+  return {
+    snapshot: next,
+    removedSessionId: null,
+    pendingStudyMessages: state.pendingStudyMessages,
   };
 }
 
@@ -182,17 +278,22 @@ function applyTranscriptEvent(
   if (event.kind === 'remove') {
     if (state.removedSessionId === event.sessionId) return state;
     if (state.snapshot === null || state.snapshot.session.id !== event.sessionId) return state;
-    return { snapshot: null, removedSessionId: event.sessionId };
+    return { snapshot: null, removedSessionId: event.sessionId, pendingStudyMessages: new Map() };
   }
   if (state.removedSessionId !== null || state.snapshot === null) return state;
   if (state.snapshot.session.id !== event.session.id) return state;
+  if (event.kind === 'study') return applyStudyEvent(state, state.snapshot, event);
+  if (event.kind === 'program') return applyProgramEvent(state, state.snapshot, event);
+  const activeStep = resolveActiveStep(event.session, state.snapshot.activeStep, undefined);
   return {
-    snapshot: {
-      ...state.snapshot,
-      session: event.session,
-      messages: appendChatMessages(state.snapshot.messages, event.messages),
-    },
+    snapshot: snapshotWithEvent(
+      state.snapshot,
+      event.session,
+      appendChatMessages(state.snapshot.messages, event.messages),
+      activeStep,
+    ),
     removedSessionId: null,
+    pendingStudyMessages: state.pendingStudyMessages,
   };
 }
 
@@ -204,6 +305,7 @@ export function createChatTranscriptReducer(
     applySnapshot: (snapshot) => ({
       snapshot: normalizeTranscriptSnapshot(parseChatTranscriptSnapshot(snapshot)),
       removedSessionId: null,
+      pendingStudyMessages: new Map(),
     }),
     applyDelta: (state, event) => applyTranscriptEvent(state, parseChatTranscriptEvent(event)),
     applyLive: (state, event) => {
@@ -220,19 +322,43 @@ export function createChatTranscriptReducer(
       const parsed = parseChatTranscriptSnapshot(page);
       if (state.removedSessionId !== null) return state;
       if (state.snapshot === null) {
-        return { snapshot: normalizeTranscriptSnapshot(parsed), removedSessionId: null };
+        return {
+          snapshot: normalizeTranscriptSnapshot(parsed),
+          removedSessionId: null,
+          pendingStudyMessages: new Map(),
+        };
       }
       if (state.snapshot.session.id !== parsed.session.id) {
         throw new Error('Malformed chat transcript page: session id does not match');
       }
+      const activeStep = state.snapshot.activeStep;
+      const mergedBase = mergeChatMessages(state.snapshot.messages, parsed.messages);
+      const pending = new Map(state.pendingStudyMessages);
+      const messages = mergedBase.map((message) => {
+        if (message.role !== 'study') return message;
+        if (activeStep !== undefined && activeStep.id === message.id) {
+          pending.delete(message.id);
+          return freshStudyMessage(message, activeStep);
+        }
+        const fresh = state.pendingStudyMessages.get(message.id);
+        if (fresh !== undefined) {
+          pending.delete(message.id);
+          return fresh;
+        }
+        return message;
+      });
+      const program = state.snapshot.program ?? parsed.program;
       return {
         snapshot: {
           session: state.snapshot.session,
-          messages: mergeChatMessages(state.snapshot.messages, parsed.messages),
+          messages,
+          ...(activeStep !== undefined ? { activeStep } : {}),
+          ...(program !== undefined ? { program } : {}),
           hasOlder: parsed.hasOlder,
           ...mergeTruncated(state.snapshot.truncated, parsed.truncated),
         },
         removedSessionId: null,
+        pendingStudyMessages: pending,
       };
     },
   };

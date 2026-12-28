@@ -25,10 +25,14 @@ import { metrics, type Colors } from '../../../tokens';
 import { PressHighlight } from '../controls/button';
 import { Text } from '../layout';
 import { COMPOSER_FOCUS_HINT, useComposerFocusShortcut } from './composer-input-focus';
-import { isComposerSubmitKey } from './composer-input-keys';
+import {
+  composerPaletteKey,
+  isComposerSubmitKey,
+  type ComposerPaletteKey,
+} from './composer-input-keys';
 import { measureComposerInput } from './composer-input-measure';
 import { useShellConversationWidth } from './shell-frame';
-import { COMPOSER_INPUT_MIN_HEIGHT } from './composer-input-rails';
+import { resolveComposerInputBounds, type ComposerInputBounds } from './composer-input-bounds';
 
 export const COMPOSER_PLACEHOLDER = 'Ask a question or describe what you want to learn…';
 
@@ -41,6 +45,8 @@ export interface ComposerInputProps {
   onSubmit?: () => void;
   submitEnabled?: boolean;
   placeholder?: string;
+  /** Shorter placeholder used on compact viewports. Defaults to the ask placeholder. */
+  compactPlaceholder?: string;
   autoFocus?: boolean;
   testID?: string;
   onFocusChange?: (focused: boolean) => void;
@@ -48,11 +54,9 @@ export interface ComposerInputProps {
   onEnterExpanded?: () => void;
   onExitExpanded?: () => void;
   focusRequest?: number;
-}
-
-export interface ComposerInputBounds {
-  readonly minHeight: number;
-  readonly maxHeight: number;
+  /** True while the slash-command palette owns Enter, Tab, Escape and arrow keys. */
+  slashPaletteOpen?: boolean;
+  onSlashCommandKey?: (key: ComposerPaletteKey) => void;
 }
 
 function buildComposerInputStyle(input: {
@@ -89,30 +93,6 @@ function countRenderedLines(value: string, contentHeight: number, lineHeight: nu
   return Math.max(1, Math.ceil(contentHeight / lineHeight));
 }
 
-const COMPACT_MAX_HEIGHT = 160;
-const WIDE_MAX_HEIGHT = 240;
-const VIEWPORT_HEIGHT_RATIO = 0.4;
-
-/**
- * Growth bounds derived once per layout: a multiline field grows with its text, then scrolls
- * internally, while the cap shrinks with the keyboard-safe height available to the workspace.
- */
-export function resolveComposerInputBounds(input: {
-  readonly availableHeight: number;
-  readonly touch: boolean;
-  readonly lineHeight: number;
-}): ComposerInputBounds {
-  const minHeight = input.touch
-    ? COMPOSER_INPUT_MIN_HEIGHT.touch
-    : COMPOSER_INPUT_MIN_HEIGHT.pointer;
-  const available =
-    Number.isFinite(input.availableHeight) && input.availableHeight > 0 ? input.availableHeight : 0;
-  const preferredMax = input.touch ? COMPACT_MAX_HEIGHT : WIDE_MAX_HEIGHT;
-  if (available === 0) return { minHeight, maxHeight: Math.max(minHeight, preferredMax) };
-  const keyboardCap = Math.max(minHeight, Math.floor(available * VIEWPORT_HEIGHT_RATIO));
-  return { minHeight, maxHeight: Math.max(minHeight, Math.min(preferredMax, keyboardCap)) };
-}
-
 /**
  * Dedicated multiline composer field: no inner frame, a programmatic label, an upper-right
  * focus hint on wide pointer layouts, and internal scrolling once the keyboard-safe cap is hit.
@@ -124,6 +104,7 @@ export function ComposerInput({
   onSubmit,
   submitEnabled = false,
   placeholder = COMPOSER_PLACEHOLDER,
+  compactPlaceholder = 'Ask a question…',
   autoFocus = false,
   testID,
   onFocusChange,
@@ -131,6 +112,8 @@ export function ComposerInput({
   onEnterExpanded,
   onExitExpanded,
   focusRequest,
+  slashPaletteOpen = false,
+  onSlashCommandKey,
 }: ComposerInputProps) {
   const colors = useTheme();
   const layout = useLayout();
@@ -140,7 +123,6 @@ export function ComposerInput({
   const bounds = resolveComposerInputBounds({
     availableHeight,
     touch: layout.touch,
-    lineHeight: font.lineHeight,
   });
   const [contentHeight, setContentHeight] = useState(bounds.minHeight);
   const [focused, setFocused] = useState(false);
@@ -199,6 +181,18 @@ export function ComposerInput({
   }
 
   function handleKeyPress(event: Parameters<typeof isComposerSubmitKey>[0]): void {
+    if (slashPaletteOpen) {
+      const paletteKey = composerPaletteKey(event);
+      if (paletteKey !== null) {
+        event.preventDefault();
+        onSlashCommandKey?.(paletteKey);
+        return;
+      }
+      if (isComposerSubmitKey(event)) {
+        event.preventDefault();
+        return;
+      }
+    }
     if (!submitEnabled || onSubmit === undefined) return;
     if (!isComposerSubmitKey(event)) return;
     event.preventDefault();
@@ -227,7 +221,7 @@ export function ComposerInput({
       accessibilityLabel={label}
       value={value}
       onChangeText={onChangeText}
-      placeholder={layout.compact ? 'Ask a question…' : placeholder}
+      placeholder={layout.compact ? compactPlaceholder : placeholder}
       placeholderTextColor={colors.foregroundMuted}
       multiline
       numberOfLines={1}

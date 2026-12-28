@@ -6,9 +6,11 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { autorun } from 'mobx';
+import { LlmConnection } from '../llm/connection';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { WebSocketSyncHost, type WebSocketLike } from '@ophinion/client/transport';
 import type { LearningConceptView, LearningPlanItem } from '@ophinion/protocol/learning/descriptor';
+import type { ChatTranscriptSnapshot } from '@ophinion/protocol/llm';
 import { createDaemonRuntime, type DaemonRuntime } from '@ophinion/daemon/runtime';
 import type {
   SharedConnectionStatus,
@@ -316,11 +318,102 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+function directConnection(owner = new LlmConnection()): PracticeConnection {
+  const connection = new PracticeConnection({ direct: owner });
+  owner.canChangeConnection = () => connection.canChangeConnection;
+  cleanups.push(() => owner.dispose());
+  return connection;
+}
+
 describe('PracticeConnection', () => {
+  test('one window restores a diagnostic, freezes its fork and retains evidence after chat deletion', async () => {
+    const token = 'study-window-token';
+    const { runtime, url } = await startDaemon(token);
+    const fabric = new TestSocketFabric();
+    fabric.install();
+    const owner = new LlmConnection();
+    const learning = directConnection(owner);
+    cleanups.push(() => learning.dispose());
+    learning.connect(url, token);
+    await waitFor(() => learning.status === 'ready');
+    await learning.createConcept({ id: 'axes', title: 'Coordinate axes', description: 'Two axes' });
+    await waitFor(() => learning.plan.some((item) => item.conceptId === 'axes'));
+    const sessionId = 'study-window';
+    const history = owner.chatHistory!;
+    const sessions = history.openSessions();
+    cleanups.push(() => sessions.close());
+    expect((await sessions.load()).sessions).toEqual([]);
+    const { step } = await history.settings.studyAction({
+      sessionId,
+      operationId: 'diagnose',
+      kind: 'start',
+      action: 'placement',
+      conceptId: 'axes',
+    });
+    expect(step).toMatchObject({ conceptId: 'axes', revealed: false });
+    const transcript = history.openTranscript(sessionId);
+    const initial = await transcript.load();
+    expect(initial.activeStep).toEqual(step);
+    expect(initial.messages).toHaveLength(1);
+    expect(JSON.stringify(initial)).not.toContain('Two axes');
+    const fork = await history.settings.forkChatSession({
+      sessionId,
+      messageId: initial.messages[0]!.id,
+    });
+    expect(fork.activeStepId).toBeUndefined();
+    expect(fabric.sockets).toHaveLength(1);
+    sessions.close();
+    transcript.close();
+    owner.disconnect();
+    expect(learning.graph).toEqual([]);
+    owner.connect(url, token);
+    await waitFor(() => learning.status === 'ready');
+    const restored = owner.chatHistory!;
+    expect((await restored.settings.getActiveStudyStep()).step).toEqual(step);
+    const stream = restored.openTranscript(sessionId);
+    cleanups.push(() => stream.close());
+    const updates: ChatTranscriptSnapshot[] = [];
+    stream.subscribe((snapshot) => {
+      if (snapshot) updates.push(snapshot);
+    });
+    expect((await stream.load()).messages).toEqual(initial.messages);
+    await restored.settings.studyAction({
+      sessionId,
+      stepId: step!.id,
+      revision: step!.revision,
+      kind: 'confirm',
+      outcome: 'correct',
+      operationId: 'rate',
+    });
+    await waitFor(() => updates.some((snapshot) => !snapshot.activeStep));
+    expect(updates.at(-1)?.messages).toMatchObject([
+      {
+        id: initial.messages[0]!.id,
+        role: 'study',
+        step: { phase: 'completed', outcome: 'correct' },
+      },
+    ]);
+    await waitFor(() => learning.graph[0]?.attemptCount === 1 && learning.plan.length === 0);
+    await restored.settings.deleteChatSession({ sessionId });
+    expect(runtime.learning.conceptView('axes')?.attemptCount).toBe(1);
+    const branch = restored.openTranscript(fork.id);
+    cleanups.push(() => branch.close());
+    const frozen = await branch.load();
+    expect(frozen.activeStep).toBeUndefined();
+    expect(frozen.messages).toMatchObject([
+      { role: 'study', step: { phase: step!.phase, readOnly: true, revealed: false } },
+    ]);
+    expect(fabric.sockets).toHaveLength(2);
+    const other = await startDaemon('other-window-token');
+    owner.connect(other.url, 'other-window-token');
+    await waitFor(() => learning.status === 'ready');
+    expect(learning.graph).toEqual([]);
+    expect((await owner.chatHistory!.settings.getActiveStudyStep()).step).toBeUndefined();
+  });
   test('starts disconnected and rejects invalid endpoints without opening sockets or leaking secrets', () => {
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     expect(connection.status).toBe('disconnected');
     expect(connection.error).toBeNull();
     expect(connection.graph).toEqual([]);
@@ -358,7 +451,7 @@ describe('PracticeConnection', () => {
   test('accepts a secure wss endpoint and keeps the token out of the URL', () => {
     const fabric = new TestSocketFabric({ native: false });
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     const secret = 'token-in-memory-only';
     connection.connect('wss://daemon.example.test:4317/runtime', secret);
     expect(connection.status).toBe('connecting');
@@ -374,7 +467,7 @@ describe('PracticeConnection', () => {
     const daemon = await startDaemon('strict-token');
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
 
     connection.dispose();
@@ -412,7 +505,7 @@ describe('PracticeConnection', () => {
       }
       return undefined;
     };
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     const statuses: PracticeConnectionStatus[] = [];
     const graphs: Array<readonly LearningConceptView[]> = [];
@@ -463,7 +556,7 @@ describe('PracticeConnection', () => {
     const daemon = await startDaemon('token-refresh');
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     const graphs: Array<readonly LearningConceptView[]> = [];
     const plans: Array<readonly LearningPlanItem[]> = [];
@@ -602,7 +695,7 @@ describe('PracticeConnection', () => {
     const daemon = await startDaemon('secret-token-refusal');
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     connection.connect(daemon.url, 'secret-token-refusal');
     await waitFor(() => connection.status === 'ready');
@@ -647,7 +740,7 @@ describe('PracticeConnection', () => {
       }
       return undefined;
     };
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     const statuses: PracticeConnectionStatus[] = [];
     const stop = autorun(() => statuses.push(connection.status));
@@ -734,7 +827,7 @@ describe('PracticeConnection', () => {
     const daemon = await startDaemon('right-token');
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
 
     const wrong = 'wrong-secret-token';
@@ -777,7 +870,7 @@ describe('PracticeConnection', () => {
       }
       return undefined;
     };
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     connection.connect(daemonA.url, 'token-a');
     await waitFor(() => connection.status === 'error');
@@ -825,7 +918,7 @@ describe('PracticeConnection', () => {
     const daemon = await startDaemon('token-projection');
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     connection.connect(daemon.url, 'token-projection');
     await waitFor(() => connection.status === 'ready');
@@ -866,7 +959,7 @@ describe('PracticeConnection', () => {
     const daemon = await startDaemon('token-auth-projection');
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     connection.connect(daemon.url, 'token-auth-projection');
     await waitFor(() => connection.status === 'ready');
@@ -897,7 +990,7 @@ describe('PracticeConnection', () => {
       }
       return undefined;
     };
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     connection.connect(daemon.url, 'token-uncertain');
     await waitFor(() => connection.status === 'ready');
@@ -949,7 +1042,7 @@ describe('PracticeConnection', () => {
     const daemon = await startDaemon(secret);
     const fabric = new TestSocketFabric();
     fabric.install();
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     connection.connect(daemon.url, secret);
     await waitFor(() => connection.status === 'ready');
@@ -1066,7 +1159,7 @@ describe('PracticeConnection', () => {
       }
       return undefined;
     };
-    const connection = new PracticeConnection();
+    const connection = directConnection();
     cleanups.push(() => connection.dispose());
     connection.connect(daemon.url, secret);
     await waitFor(() => connection.status === 'ready');
@@ -1113,9 +1206,8 @@ describe('PracticeConnection', () => {
       const daemon = await startDaemon(secret);
       const fabric = new TestSocketFabric();
       fabric.install();
-      const source = new SharedSourceFake();
-      source.isDesktop = false;
-      const connection = new PracticeConnection({ sharedHost: source });
+      const owner = new LlmConnection();
+      const connection = directConnection(owner);
       cleanups.push(() => connection.dispose());
       connection.startShared();
       expect(connection.isDesktop).toBe(false);
@@ -1129,9 +1221,23 @@ describe('PracticeConnection', () => {
       await connection.refresh();
       expect(connection.graph.map((concept) => concept.id)).toEqual(['explicit']);
       const socket = fabric.last;
+      expect(owner.chatHistory).not.toBeNull();
+      connection.studyPending = true;
+      expect(() => owner.disconnect()).toThrow(/pending save/i);
+      connection.studyPending = false;
       connection.dispose();
-      expect(socket.closed).toBe(true);
+      expect(socket.closed).toBe(false);
       expect(connection.status).toBe('disconnected');
+      connection.startShared();
+      await waitFor(() => connection.status === 'ready');
+      expect(fabric.sockets).toHaveLength(1);
+      owner.disconnect();
+      expect(connection.graph).toEqual([]);
+      expect(socket.closed).toBe(true);
+      owner.connect(daemon.url, secret);
+      await waitFor(() => connection.status === 'ready');
+      expect(connection.graph.map((item) => item.id)).toEqual(['explicit']);
+      expect(fabric.sockets).toHaveLength(2);
     });
     test('borrows a shell host without disposing it and reattaches on a new learning session', async () => {
       const secret = 'shared-desktop-secret';
@@ -1206,21 +1312,13 @@ describe('PracticeConnection', () => {
       expect(connection.error).toBeNull();
     });
 
-    test('tears down an explicit session when a desktop source takes over', async () => {
-      const secret = 'shared-override-token';
-      const daemon = await startDaemon(secret);
-      const fabric = new TestSocketFabric();
-      fabric.install();
+    test('cannot replace the desktop host with an explicit connection', () => {
       const source = new SharedSourceFake();
       const connection = new PracticeConnection({ sharedHost: source });
       cleanups.push(() => connection.dispose());
-      connection.connect(daemon.url, secret);
-      await waitFor(() => connection.status === 'ready');
-      const socket = fabric.last;
-      expect(socket.closed).toBe(false);
-
       connection.startShared();
-      expect(socket.closed).toBe(true);
+      expect(() => connection.connect('ws://localhost', 'unused')).toThrow(/desktop host/i);
+      expect(() => connection.disconnect()).toThrow(/desktop host/i);
       expect(connection.status).toBe('connecting');
       expect(connection.graph).toEqual([]);
       expect(connection.plan).toEqual([]);
@@ -1292,7 +1390,7 @@ describe('PracticeConnection', () => {
       await connection.refresh();
       expect(connection.graph.map((concept) => concept.id)).toEqual(['c1']);
 
-      const writer = new PracticeConnection();
+      const writer = directConnection();
       cleanups.push(() => writer.dispose());
       writer.connect(daemon.url, secret);
       await waitFor(() => writer.status === 'ready');

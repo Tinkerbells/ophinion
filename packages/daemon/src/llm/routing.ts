@@ -18,6 +18,7 @@ import {
   type LlmErrorEnvelope,
   type McpServerSnapshot,
   type ProviderConfigSnapshot,
+  type ProviderCapabilities,
   type Route,
   type RouteFallbackSnapshot,
   type RouteSnapshot,
@@ -33,15 +34,20 @@ import {
   type WebConfigSnapshot,
 } from '@ophinion/protocol/llm';
 import {
+  chatHasTutor,
+  EXERCISE_GENERATION_PURPOSE,
   gateToolGrants,
   intersectToolGrants,
   isCoreToolAllowed,
   isMcpToolAllowed,
   isPluginToolAllowed,
+  isTutorDiscoveryToolName,
+  narrowTutorToolNames,
   requestedRequiresTools,
   type ConsentSettings,
   type GatedGrants,
 } from './grants.js';
+import { supportsIsolatedTutorMcp } from './harness-execution.js';
 import { isValidToolPolicyShape, toolRefKey } from './permissions.js';
 
 export type RouteValidationCode =
@@ -69,6 +75,8 @@ export interface RoutingEnvironment {
 }
 
 export interface RouteResolveOptions {
+  /** Explicit per-model approval for widget discovery tools; only for tutor turns. */
+  discoveryGranted?: boolean;
   callerGrants?: readonly CallerGrant[] | undefined;
   routeGrants?: ToolGrants | undefined;
   taskGrantsCap?: ToolGrants | undefined;
@@ -133,6 +141,13 @@ const MAX_VALIDATION_ISSUES = 64;
 const HARNESS_TIER_RANK = { no_tools: 0, workspace: 1, host: 2 } as const;
 const WEB_TOOL_NAMES = ['web_search', 'web_read'] as const;
 const MAX_POLICY_CORE_TOOLS = LLM_TOOL_LIST_MAX_COUNT;
+const HARNESS_PROVIDER_TYPES: Record<string, true> = {
+  'claude-code': true,
+  codex: true,
+  omp: true,
+  pi: true,
+  acp: true,
+};
 
 function toolRefLabel(ref: ToolRef): string {
   return ref.kind === 'mcp' ? `${ref.server}/${ref.tool}` : ref.name;
@@ -2347,6 +2362,172 @@ function buildRouteFallbacks(
   return fallback;
 }
 
+function strippedCapabilityRequirements(
+  requirements: TaskCapabilityRequirements | undefined,
+): TaskCapabilityRequirements | undefined {
+  if (requirements === undefined) return undefined;
+  const result: TaskCapabilityRequirements = {};
+  if (requirements.structuredOutput !== undefined) {
+    result.structuredOutput = requirements.structuredOutput;
+  }
+  if (requirements.vision !== undefined) result.vision = requirements.vision;
+  if (requirements.minContextTokens !== undefined) {
+    result.minContextTokens = requirements.minContextTokens;
+  }
+  if (requirements.costReporting !== undefined) {
+    result.costReporting = requirements.costReporting;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function resolveNoToolsRoute(
+  request: TaskRequest,
+  tree: RouteTree,
+  routeKey: string,
+  options: RouteResolveOptions,
+  env: RoutingEnvironment,
+): RouteResolutionResult {
+  const policy = defaultToolPolicy();
+  const callerFailure = checkCallerGrantsForRoute(options.callerGrants, policy, undefined);
+  if (callerFailure !== undefined) return callerFailure;
+  const requirements = strippedCapabilityRequirements(request.requiredCapabilities) ?? {};
+  const view = envViewFrom(env);
+  const evaluated = collectRouteCandidates(
+    tree.entries,
+    env,
+    requirements,
+    policy,
+    undefined,
+    view,
+  );
+  if (evaluated.candidates.length === 0) return chooseResolutionFailure(evaluated.failures);
+  const primary = evaluated.candidates[0] as SelectedCandidate;
+  const fallback = buildRouteFallbacks(evaluated.candidates, primary);
+  const snapshot: RouteSnapshot = {
+    configId: primary.provider.id,
+    providerType: primary.provider.type,
+    model: primary.model.id,
+    toolPolicy: clonePolicy(policy),
+    workspaceId: options.workspaceId ?? null,
+    fallbacks: fallback,
+  };
+  return {
+    ok: true,
+    routeKey,
+    snapshot,
+    provider: primary.provider,
+    model: primary.model,
+    policy,
+    grants: {},
+  };
+}
+
+/** True when the provider can enforce the tutor-only tool set for this model. */
+export function supportsTutorToolExecution(
+  providerType: string,
+  capabilities: ProviderCapabilities,
+  model: CatalogModel,
+): boolean {
+  if (providerType === 'omp') return supportsIsolatedTutorMcp(providerType, capabilities);
+  if (HARNESS_PROVIDER_TYPES[providerType] === true) return false;
+  return capabilities.toolCalling === true && model.supportsTools === true;
+}
+
+function tutorDiscoveryAllowed(chat: TaskRequest['chat']): boolean {
+  const tutor = chat?.tutor;
+  if (tutor === undefined) return false;
+  if (tutor.intent !== 'conversation' || tutor.stepId !== undefined) return false;
+  const widgets = tutor.widgets;
+  return (
+    Array.isArray(widgets) &&
+    widgets.length > 0 &&
+    widgets.every((widget) => typeof widget === 'string' && widget.trim().length > 0)
+  );
+}
+
+function resolveTutorRoute(
+  request: TaskRequest,
+  tree: RouteTree,
+  routeKey: string,
+  options: RouteResolveOptions,
+  env: RoutingEnvironment,
+): RouteResolutionResult {
+  if (
+    request.tools !== undefined ||
+    request.toolPolicy !== undefined ||
+    request.workspace !== undefined
+  ) {
+    return failureResult(
+      'invalid_request',
+      'Tutor chat submissions cannot carry tools, tool policy or workspace',
+    );
+  }
+  if (options.callerGrants !== undefined && !options.callerGrants.includes('llm.generate')) {
+    return failureResult('unauthorized', 'Caller is not granted llm.generate');
+  }
+  const rootEntry = tree.entries[0];
+  if (rootEntry === undefined) return failureResult('provider_not_configured', 'No route');
+  const requirements = strippedCapabilityRequirements(request.requiredCapabilities) ?? {};
+  const denyPolicy = defaultToolPolicy();
+  const view = envViewFrom(env);
+  const evaluated = evaluateRouteNode(rootEntry, env, requirements, denyPolicy, undefined, view);
+  if (!evaluated.ok) return evaluated;
+  const { provider, model } = evaluated.candidate;
+  if (provider.tools.enabled !== true) {
+    return failureResult(
+      'no_compatible_provider',
+      `Provider ${provider.id} tool policy disables tutor tools`,
+    );
+  }
+  if (!supportsTutorToolExecution(provider.type, provider.capabilities, model)) {
+    return failureResult(
+      'no_compatible_provider',
+      `Provider ${provider.id} cannot enforce the tutor tool set`,
+    );
+  }
+  const routeGrants = options.routeGrants ?? env.getRouteGrants?.(routeKey) ?? {};
+  const narrowed = narrowTutorToolNames(
+    [
+      rootEntry.route.toolPolicy?.coreTools,
+      routeGrants.coreTools,
+      options.taskGrantsCap?.coreTools,
+    ],
+    provider.tools.disabledTools ?? [],
+    options.discoveryGranted,
+  );
+  const allowed = tutorDiscoveryAllowed(request.chat)
+    ? narrowed
+    : narrowed.filter((name) => !isTutorDiscoveryToolName(name));
+  if (allowed.length === 0) {
+    return failureResult(
+      'no_compatible_provider',
+      `Provider ${provider.id} has no authorized tutor tools`,
+    );
+  }
+  const policy: ToolPolicy = {
+    coreTools: [...allowed],
+    preapproved: allowed.map((name) => ({ kind: 'tool', name })),
+    unmatched: 'deny',
+  };
+  const snapshot: RouteSnapshot = {
+    configId: provider.id,
+    providerType: provider.type,
+    model: model.id,
+    toolPolicy: clonePolicy(policy),
+    workspaceId: options.workspaceId ?? null,
+    fallbacks: [],
+  };
+  return {
+    ok: true,
+    routeKey,
+    snapshot,
+    provider,
+    model,
+    policy,
+    grants: { coreTools: [...allowed] },
+  };
+}
+
 /** Resolves the route for a task submission and captures an independent RouteSnapshot. */
 export function resolveTaskRoute(
   request: TaskRequest,
@@ -2372,6 +2553,16 @@ export function resolveTaskRoute(
       'invalid_request',
       `Route fallback chain exceeds ${LLM_ROUTE_FALLBACK_MAX_COUNT} fallback routes`,
     );
+  }
+  if (chatHasTutor(request.chat)) {
+    return resolveTutorRoute(request, tree.tree, routeKey, options, env);
+  }
+  if (
+    request.chat !== undefined ||
+    request.purpose === 'program-generation' ||
+    request.purpose === EXERCISE_GENERATION_PURPOSE
+  ) {
+    return resolveNoToolsRoute(request, tree.tree, routeKey, options, env);
   }
 
   const groups = env.getToolGroups();

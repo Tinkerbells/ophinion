@@ -86,6 +86,30 @@ describe('trusted directory lifecycle', () => {
     expect(await readdir(root)).toEqual([]);
   });
 
+  test('a directory cannot replace a bundled contribution or inherit its grants', async () => {
+    await host.installBuiltin(
+      {
+        id,
+        version: '1.0.0',
+        requirements: { ophinion: '*' },
+        capabilities: [generate],
+        entries: { server: 'lesson.js' },
+      },
+      { activate: (context) => context.contribute(point, 'summary', 'bundled') },
+    );
+    expect((await host.enable(id)).status).toBe('needs_consent');
+    expect(host.getContributions(point)).toEqual([]);
+    await host.grantCapabilities(id, [generate]);
+    await expect(host.installDirectory(await source())).rejects.toMatchObject({
+      code: 'duplicate_contribution',
+    });
+    expect(host.getContributions(point)).toEqual([
+      { pluginId: id, id: 'summary', value: 'bundled' },
+    ]);
+    await host.disable(id);
+    expect(host.getContributions(point)).toEqual([]);
+  });
+
   test('installation is inert, reload preserves data, removal preserves source', async () => {
     const path = await source();
     const listing = await readdir(path);

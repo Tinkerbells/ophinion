@@ -13,10 +13,11 @@
  */
 
 import { InterfaceText as Text } from '../../../theme/fonts';
-import { useRef, useState } from 'react';
+import { useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { View, type PressableProps } from 'react-native';
 
 import { useLayout } from '../../../environment';
+import { focusTarget } from '../layout/focus-target';
 import { useTheme } from '../../../theme';
 import { metrics } from '../../../tokens';
 import { AnimatedPressable, useControlMotion } from './control-motion';
@@ -27,12 +28,21 @@ export interface SegmentedControlOption<T extends string> {
   readonly value: T;
 }
 
+export interface SegmentedControlHandle {
+  /** Moves keyboard focus to the selected option. */
+  focusSelectedOption(): void;
+}
+
 export interface SegmentedControlProps<T extends string> {
   label: string;
   options: readonly SegmentedControlOption<T>[];
   value: T | null;
   onChange: (value: T) => void;
+  /** Hides only the visible caption; the group keeps its accessible name. */
+  showLabel?: boolean;
+  disabled?: boolean;
   testID?: string;
+  ref?: Ref<SegmentedControlHandle>;
 }
 
 interface WebKeyEvent {
@@ -40,17 +50,14 @@ interface WebKeyEvent {
   preventDefault: () => void;
 }
 
-interface Focusable {
-  focus: () => void;
-}
-
 interface SegmentedOptionProps {
   readonly label: string;
   readonly selected: boolean;
+  readonly disabled: boolean;
   readonly tabIndex: number;
   readonly minHeight: number;
   readonly minWidth: number | undefined;
-  readonly registerRef: (node: Focusable | null) => void;
+  readonly registerRef: (node: unknown) => void;
   readonly onSelect: () => void;
   readonly onKeyDown: (event: WebKeyEvent) => void;
 }
@@ -58,6 +65,7 @@ interface SegmentedOptionProps {
 function SegmentedOption({
   label,
   selected,
+  disabled,
   tabIndex,
   minHeight,
   minWidth,
@@ -74,19 +82,21 @@ function SegmentedOption({
   if (selected) state = 'selected';
   else if (hovered) state = 'hover';
   const webProps = {
-    tabIndex,
+    tabIndex: disabled ? -1 : tabIndex,
     'aria-checked': selected,
-    onKeyDown,
+    onKeyDown: (event: WebKeyEvent) => {
+      if (!disabled) onKeyDown(event);
+    },
   } as unknown as Partial<PressableProps>;
 
   return (
     <AnimatedPressable
-      ref={(node: unknown) => registerRef(node as Focusable | null)}
+      ref={(node: unknown) => registerRef(node)}
       accessibilityRole="radio"
       accessibilityLabel={label}
-      accessibilityState={{ checked: selected }}
+      accessibilityState={{ checked: selected, disabled }}
       onPress={() => {
-        if (!selected) onSelect();
+        if (!disabled && !selected) onSelect();
       }}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
@@ -105,6 +115,7 @@ function SegmentedOption({
               boxShadow: `0 0 0 ${metrics.focusRingWidth}px ${colors.accent}`,
             }
           : null,
+        disabled ? { opacity: 0.5 } : null,
         motionStyle,
       ]}
     >
@@ -118,21 +129,33 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   onChange,
+  showLabel = true,
+  disabled = false,
   testID,
+  ref,
 }: SegmentedControlProps<T>) {
   const { controlHeight, touch } = useLayout();
-  const optionRefs = useRef<Array<Focusable | null>>([]);
+  const optionRefs = useRef<Array<unknown>>([]);
   const selectedIndex = options.findIndex((option) => option.value === value);
   const focusableIndex = selectedIndex >= 0 ? selectedIndex : 0;
+  useImperativeHandle(
+    ref,
+    () => ({
+      focusSelectedOption: () => focusTarget(optionRefs.current[focusableIndex]),
+    }),
+    [focusableIndex],
+  );
 
   function selectIndex(index: number) {
+    if (disabled) return;
     const option = options[index];
     if (!option) return;
-    optionRefs.current[index]?.focus();
+    focusTarget(optionRefs.current[index]);
     if (option.value !== value) onChange(option.value);
   }
 
   function handleKeyDown(event: WebKeyEvent, index: number) {
+    if (disabled) return;
     const forward = event.key === 'ArrowRight' || event.key === 'ArrowDown';
     const backward = event.key === 'ArrowLeft' || event.key === 'ArrowUp';
     if (forward || backward) {
@@ -153,13 +176,16 @@ export function SegmentedControl<T extends string>({
   }
 
   return (
-    <View className="gap-2">
-      <Text className="font-semibold uppercase tracking-wide text-caption text-foregroundMuted">
-        {label}
-      </Text>
+    <View className={showLabel ? 'gap-2' : undefined}>
+      {showLabel ? (
+        <Text className="font-semibold uppercase tracking-wide text-caption text-foregroundMuted">
+          {label}
+        </Text>
+      ) : null}
       <View
         accessibilityRole="radiogroup"
         accessibilityLabel={label}
+        aria-disabled={disabled || undefined}
         className="flex-row flex-wrap gap-1"
         testID={testID}
       >
@@ -168,13 +194,16 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             label={option.label}
             selected={option.value === value}
+            disabled={disabled}
             tabIndex={index === focusableIndex ? 0 : -1}
             minHeight={controlHeight}
             minWidth={touch ? controlHeight : undefined}
             registerRef={(node) => {
               optionRefs.current[index] = node;
             }}
-            onSelect={() => onChange(option.value)}
+            onSelect={() => {
+              if (!disabled) onChange(option.value);
+            }}
             onKeyDown={(event) => handleKeyDown(event, index)}
           />
         ))}

@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 import { BUILTIN_PROVIDER_TYPES } from '@ophinion/protocol/llm';
 import type {
+  ExerciseAction,
+  ExerciseResult,
   McpServerCatalog,
   McpServerConfig,
   McpServerSnapshot,
@@ -21,7 +23,11 @@ import type {
 } from '@ophinion/protocol/llm';
 import { ChatStoreError } from './chat-store.js';
 import { ConfigStore } from './config.js';
-import { GrantStore } from './grants.js';
+import {
+  EXERCISE_GENERATION_CALLER_ID,
+  EXERCISE_GENERATION_PURPOSE,
+  GrantStore,
+} from './grants.js';
 import { McpManager, type McpServerEntry } from './mcp.js';
 import { PermissionEngine } from './permissions.js';
 import { ProviderRegistry, type ProviderAdapter } from './registry.js';
@@ -976,6 +982,12 @@ describe('LLM settings tool, routing, grant and consent handlers', () => {
       ),
     );
     expect(h.grants.getTaskGrants('task-1')).toEqual({ coreTools: ['core_note'] });
+    await expectOk(
+      await h.call(
+        request('setGrant', { target: 'task', taskId: 'task-1', grants: { coreTools: false } }),
+      ),
+    );
+    expect(h.grants.getTaskGrants('task-1')).toEqual({ coreTools: false });
 
     const consent = await expectOk(
       await h.call(request('setConsent', { consent: 'network', enabled: true })),
@@ -1207,6 +1219,11 @@ describe('LLM settings permissions, tasks and error boundaries', () => {
       expect(result).toMatchObject({ task: { request: { chat, messages: [message] } } });
       expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(1024 * 1024);
       expect(task.request.messages).toHaveLength(41);
+      Object.assign(chat, { tutor: { intent: 'teach' } });
+      const legacy = await expectOk(await h.call(request('getTask', { taskId })));
+      expect(legacy).not.toHaveProperty('task.request.chat.tutor');
+      expect(legacy).toHaveProperty('task.request.chat.sessionId', chat.sessionId);
+      expect(task.request.chat?.tutor?.intent).toBe('teach');
       const stop = request('cancelTask', { taskId, chatStop: true });
       expect((await h.call(stop, { callerId: 'other' })).error?.code).toBe('not_found');
       expect(
@@ -1314,5 +1331,124 @@ describe('LLM settings permissions, tasks and error boundaries', () => {
     await failing.projections.closeAndDrain();
     await h.engine.shutdown();
     await failing.engine.shutdown();
+  });
+});
+
+describe('LLM settings exercise and internal task boundaries', () => {
+  test('routes local exerciseAction with validated args and results without leaking private drafts', async () => {
+    const h = await createHarness();
+    try {
+      const calls: ExerciseAction[] = [];
+      const result: ExerciseResult = { notice: 'Ready' };
+      h.deps.exercise = {
+        exerciseAction: async (action) => {
+          calls.push(action);
+          return result;
+        },
+      };
+      expect(h.grants.getCallerGrants('local')).toEqual([]);
+      const list: ExerciseAction = {
+        sessionId: 's1',
+        operationId: 'op-1',
+        kind: 'list',
+        conceptId: 'concept-1',
+      };
+      expect(
+        await expectOk(
+          await h.call(request('exerciseAction', list), { admin: true, callerId: 'local' }),
+        ),
+      ).toEqual(result);
+      expect(calls).toEqual([list]);
+
+      const privateMarker = 'private-reference-steep-hill-9281';
+      const malformed = {
+        sessionId: 's1',
+        operationId: 'op-2',
+        kind: 'save',
+        draft: {
+          conceptId: 'concept-1',
+          mode: 'recall',
+          format: 'answer',
+          prompt: 'x'.repeat(4097),
+          reference: privateMarker,
+        },
+      };
+      const rejected = await h.call(request('exerciseAction', malformed as ExerciseAction));
+      expect(rejected.error).toEqual({
+        code: 'invalid_request',
+        message: 'Invalid exercise action',
+        retryable: false,
+      });
+      expect(JSON.stringify(rejected)).not.toContain(privateMarker);
+      expect(JSON.stringify(h.errors)).not.toContain(privateMarker);
+      expect(calls).toHaveLength(1);
+
+      const remote = await h.call(request('exerciseAction', list), {
+        admin: true,
+        callerId: 'remote',
+      });
+      expect(remote.error?.code).toBe('unauthorized');
+      const nonAdmin = await h.call(request('exerciseAction', list), { admin: false });
+      expect(nonAdmin.error?.code).toBe('unauthorized');
+      expect(calls).toHaveLength(1);
+
+      h.deps.exercise = {
+        exerciseAction: async () => ({ extra: true }) as unknown as ExerciseResult,
+      };
+      const malformedResult = await h.call(request('exerciseAction', list));
+      expect(malformedResult.error).toEqual({
+        code: 'internal',
+        message: 'Exercise action returned an invalid result',
+        retryable: false,
+      });
+      h.deps.exercise = undefined;
+      const unavailable = await h.call(request('exerciseAction', list));
+      expect(unavailable.error?.code).toBe('unsupported');
+    } finally {
+      await h.router.flush();
+      await h.projections.closeAndDrain();
+      await h.engine.shutdown();
+    }
+  });
+
+  test('hides internal exercise-generation tasks from public task commands', async () => {
+    const h = await createHarness();
+    try {
+      const submitted: Array<{ callerId: string; request: TaskSubmitRequest }> = [];
+      h.deps.submitTask = async (callerId, submittedRequest) => {
+        submitted.push({ callerId, request: submittedRequest });
+        return { taskId: 'task-new', status: 'queued', deduplicated: false };
+      };
+      h.tasks.set(
+        'task-internal',
+        taskRecord('task-internal', EXERCISE_GENERATION_CALLER_ID, 'running'),
+      );
+      const hiddenTask = await h.call(request('getTask', { taskId: 'task-internal' }));
+      expect(hiddenTask.error?.code).toBe('not_found');
+      const hiddenCancel = await h.call(request('cancelTask', { taskId: 'task-internal' }));
+      expect(hiddenCancel.error?.code).toBe('not_found');
+      expect(h.cancelled).toEqual([]);
+
+      const base = {
+        idempotencyKey: 'key-1',
+        messages: [{ role: 'user' as const, content: 'hi' }],
+        budget: { maxWallMs: 1000 },
+        deadlineAt: '2030-01-01T00:00:00.000Z',
+      };
+      const internalCaller = await h.call(request('submitTask', { ...base, purpose: 'chat' }), {
+        admin: true,
+        callerId: EXERCISE_GENERATION_CALLER_ID,
+      });
+      expect(internalCaller.error?.code).toBe('unauthorized');
+      const internalPurpose = await h.call(
+        request('submitTask', { ...base, purpose: EXERCISE_GENERATION_PURPOSE }),
+      );
+      expect(internalPurpose.error?.code).toBe('unauthorized');
+      expect(submitted).toEqual([]);
+    } finally {
+      await h.router.flush();
+      await h.projections.closeAndDrain();
+      await h.engine.shutdown();
+    }
   });
 });

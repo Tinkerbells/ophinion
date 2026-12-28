@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { DESKTOP_PROTOCOL_VERSION } from '../bridge-protocol.js';
 import type { InstanceRecord } from '../connection.js';
 import type { DaemonShutdownTarget, StopDaemonResult } from './daemon-control.js';
 import { DaemonIdentityChangedError, DaemonStopError } from './daemon-control.js';
@@ -15,13 +16,14 @@ import {
 import type { DaemonStatusSink } from './daemon-status-reporter.js';
 
 const ENDPOINT = { kind: 'unix' as const, path: '/data/runtime/daemon.sock' };
+const RETIRED_V2_PROTOCOL_VERSION = 2;
 
 function record(overrides: Partial<InstanceRecord> = {}): InstanceRecord {
   return {
     pid: 4100,
     startedAt: '2026-01-01T00:00:00.000Z',
     endpoint: ENDPOINT,
-    protocolVersion: 2,
+    protocolVersion: DESKTOP_PROTOCOL_VERSION,
     serverVersion: '0.0.0',
     desktopManaged: false,
     ...overrides,
@@ -102,7 +104,7 @@ function createHarness(initialLive: InstanceRecord | null) {
   let stopExternalResult: StopDaemonResult = { graceful: true, forced: false, exited: true };
   const manager = createDaemonManager({
     dataDir: '/data',
-    supportedProtocolVersion: 2,
+    supportedProtocolVersion: DESKTOP_PROTOCOL_VERSION,
     status: status.sink,
     readLiveInstance: async () => live,
     readToken: async () => {
@@ -150,15 +152,28 @@ function createHarness(initialLive: InstanceRecord | null) {
 
 describe('daemon startup decisions', () => {
   it('classifies every live-record branch', () => {
-    expect(decideDaemonStartup(null, 2)).toEqual({ kind: 'start' });
-    expect(decideDaemonStartup(record(), 2)).toEqual({ kind: 'attach', record: record() });
-    expect(decideDaemonStartup(record({ protocolVersion: 1, desktopManaged: false }), 2)).toEqual({
-      kind: 'incompatible',
-      record: record({ protocolVersion: 1, desktopManaged: false }),
+    expect(decideDaemonStartup(null, DESKTOP_PROTOCOL_VERSION)).toEqual({ kind: 'start' });
+    expect(decideDaemonStartup(record(), DESKTOP_PROTOCOL_VERSION)).toEqual({
+      kind: 'attach',
+      record: record(),
     });
-    expect(decideDaemonStartup(record({ protocolVersion: 1, desktopManaged: true }), 2)).toEqual({
+    expect(
+      decideDaemonStartup(
+        record({ protocolVersion: RETIRED_V2_PROTOCOL_VERSION, desktopManaged: false }),
+        DESKTOP_PROTOCOL_VERSION,
+      ),
+    ).toEqual({
+      kind: 'incompatible',
+      record: record({ protocolVersion: RETIRED_V2_PROTOCOL_VERSION, desktopManaged: false }),
+    });
+    expect(
+      decideDaemonStartup(
+        record({ protocolVersion: RETIRED_V2_PROTOCOL_VERSION, desktopManaged: true }),
+        DESKTOP_PROTOCOL_VERSION,
+      ),
+    ).toEqual({
       kind: 'replace-managed',
-      record: record({ protocolVersion: 1, desktopManaged: true }),
+      record: record({ protocolVersion: RETIRED_V2_PROTOCOL_VERSION, desktopManaged: true }),
     });
   });
 
@@ -204,7 +219,10 @@ describe('daemon manager decisions', () => {
   });
 
   it('reports an incompatible non-managed daemon without stopping it', async () => {
-    const live = record({ protocolVersion: 1, desktopManaged: false });
+    const live = record({
+      protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
+      desktopManaged: false,
+    });
     const harness = createHarness(live);
     const error = await harness.manager.start().catch((caught: unknown) => caught);
 
@@ -221,14 +239,17 @@ describe('daemon manager decisions', () => {
   });
 
   it('replaces an incompatible desktop-managed daemon and starts the bundled one', async () => {
-    const incompatible = record({ protocolVersion: 1, desktopManaged: true });
+    const incompatible = record({
+      protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
+      desktopManaged: true,
+    });
     const harness = createHarness(incompatible);
     // The first start() loop sees the incompatible record, replaceManaged re-reads it, stops it,
     // then the next iteration re-reads the live state.
     const readCount = { value: 0 };
     const manager = createDaemonManager({
       dataDir: '/data',
-      supportedProtocolVersion: 2,
+      supportedProtocolVersion: DESKTOP_PROTOCOL_VERSION,
       status: harness.status.sink,
       readLiveInstance: async () => {
         readCount.value += 1;
@@ -260,9 +281,12 @@ describe('daemon manager decisions', () => {
   });
 
   it('refuses replacement when the managed daemon identity changed before stopping', async () => {
-    const first = record({ protocolVersion: 1, desktopManaged: true });
+    const first = record({
+      protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
+      desktopManaged: true,
+    });
     const second = record({
-      protocolVersion: 1,
+      protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
       desktopManaged: true,
       pid: 9999,
       startedAt: '2026-04-04T00:00:00.000Z',
@@ -353,7 +377,7 @@ describe('daemon manager decisions', () => {
     let startCount = 0;
     const manager = createDaemonManager({
       dataDir: '/data',
-      supportedProtocolVersion: 2,
+      supportedProtocolVersion: DESKTOP_PROTOCOL_VERSION,
       status: status.sink,
       readLiveInstance: async () => null,
       readToken: async () => 'runtime-token',
@@ -382,7 +406,7 @@ describe('daemon manager decisions', () => {
     let stopCalls = 0;
     const manager = createDaemonManager({
       dataDir: '/data',
-      supportedProtocolVersion: 2,
+      supportedProtocolVersion: DESKTOP_PROTOCOL_VERSION,
       status: status.sink,
       readLiveInstance: async () => null,
       readToken: async () => 'runtime-token',
@@ -422,7 +446,7 @@ describe('daemon manager decisions', () => {
     const stopped: Array<{ process: BundledDaemon; connection: DaemonShutdownTarget | null }> = [];
     const manager = createDaemonManager({
       dataDir: '/data',
-      supportedProtocolVersion: 2,
+      supportedProtocolVersion: DESKTOP_PROTOCOL_VERSION,
       status: status.sink,
       readLiveInstance: async () => null,
       readToken: async () => 'runtime-token',

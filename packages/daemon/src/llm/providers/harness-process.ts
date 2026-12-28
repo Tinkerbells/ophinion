@@ -881,6 +881,12 @@ export interface HarnessMcpEndpoint {
   serverName?: string;
 }
 
+export function harnessTaskSecrets(
+  task: Pick<HarnessRunTask, 'mcpEndpoint' | 'redactionSecrets'>,
+): string[] {
+  return [...(task.mcpEndpoint ? [task.mcpEndpoint.token] : []), ...(task.redactionSecrets ?? [])];
+}
+
 export interface HarnessInvocation {
   command: string;
   args: string[];
@@ -913,7 +919,17 @@ export interface HarnessRunTask {
   tier: HarnessPermissionTier;
   network: boolean;
   preapproved: readonly ToolRef[];
+  /**
+   * When true, the harness may load only the task-scoped MCP endpoint and must not expose
+   * native tools, extensions, skills, rules, context files, LSP or ambient MCP servers.
+   * Adapters that cannot enforce that contract must run without tools.
+   */
+  isolatedMcp?: boolean;
+  /** Exact MCP tool wire names allowed in isolated task-MCP mode. */
+  mcpToolNames?: readonly string[];
   mcpEndpoint?: HarnessMcpEndpoint;
+  /** Additional task-scoped secret values to redact from logs and errors. */
+  redactionSecrets?: readonly string[];
   model?: string;
   reasoningLevel?: string;
   responseSchema?: JsonSchema;
@@ -1734,6 +1750,8 @@ export interface HarnessProbeSpec {
   command: string;
   versionArgs?: readonly string[];
   authArgs?: readonly string[];
+  /** Optional bounded help probe used to verify exact CLI capability contracts. */
+  helpArgs?: readonly string[];
   interpretAuth?: (result: HarnessRunResult) => 'authenticated' | 'unauthenticated' | null;
   extractModels?: (result: HarnessRunResult) => CatalogModel[] | undefined;
   envOverrides?: Record<string, string>;
@@ -1778,7 +1796,12 @@ function runProbeProcess(
 export async function probeHarnessExecutable(
   spec: HarnessProbeSpec,
   deps: HarnessProbeDeps = {},
-): Promise<{ status: ProviderStatusInfo; version?: string; models?: CatalogModel[] }> {
+): Promise<{
+  status: ProviderStatusInfo;
+  version?: string;
+  models?: CatalogModel[];
+  helpText?: string;
+}> {
   const runProbe = (args: readonly string[]): Promise<HarnessRunResult> =>
     runProbeProcess(spec, deps, args);
 
@@ -1795,6 +1818,7 @@ export async function probeHarnessExecutable(
   const version = firstVersionLine(versionResult);
   let models: CatalogModel[] | undefined;
 
+  let helpText: string | undefined;
   if (spec.authArgs && spec.authArgs.length > 0) {
     const authResult = await runProbe(spec.authArgs);
     if (authResult.spawnErrorCode === 'ENOENT') {
@@ -1835,10 +1859,22 @@ export async function probeHarnessExecutable(
       }
     }
   }
+  if (spec.helpArgs && spec.helpArgs.length > 0) {
+    const helpResult = await runProbe(spec.helpArgs);
+    if (
+      helpResult.spawnErrorCode === undefined &&
+      !helpResult.timedOut &&
+      helpResult.error === null &&
+      helpResult.exitCode === 0
+    ) {
+      helpText = helpResult.stdout;
+    }
+  }
   return {
     status: { state: 'ready' },
     ...(version !== undefined ? { version } : {}),
     ...(models !== undefined ? { models } : {}),
+    ...(helpText !== undefined ? { helpText } : {}),
   };
 }
 

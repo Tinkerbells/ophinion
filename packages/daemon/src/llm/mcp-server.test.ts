@@ -16,6 +16,12 @@ import {
   type TaskMcpPermissionRequest,
   type ToolPermissionDecision,
 } from './mcp-server.js';
+import {
+  narrowTutorToolNames,
+  TUTOR_DISCOVERY_TOOL_NAMES,
+  TUTOR_TOOL_NAMES,
+  tutorToolWireAlias,
+} from './grants.js';
 import { TaskMcpTokenRegistry } from './token-registry.js';
 import {
   TaskToolkit,
@@ -220,6 +226,55 @@ describe('TaskMcpEndpoint in-process MCP round trip', () => {
   });
 });
 
+describe('TaskMcpEndpoint extended tutor discovery', () => {
+  test('isolated task MCP lists exact extended tutor tools and revokes after discovery', async () => {
+    const extended = [...TUTOR_TOOL_NAMES, ...TUTOR_DISCOVERY_TOOL_NAMES];
+    const allowed = narrowTutorToolNames([true, extended]);
+    expect(allowed).toEqual(extended);
+    const registry = new ToolRegistry();
+    for (const name of allowed) {
+      registry.register(coreTool(name, () => ({ content: `ran:${name}` }), noArgsSchema));
+    }
+    let authorized = true;
+    const controller = new AbortController();
+    const toolkit = buildToolkit(registry, {
+      taskId: 'tutor-task',
+      signal: controller.signal,
+      grants: { coreTools: allowed },
+      toolPolicy: {
+        coreTools: allowed,
+        preapproved: allowed.map((name) => ({ kind: 'tool' as const, name })),
+        unmatched: 'deny',
+      },
+      providerCapabilities: { toolCategories: ['other'] },
+      authorizationCheck: () => authorized,
+    });
+    const tokens = new TaskMcpTokenRegistry();
+    const endpoint = new TaskMcpEndpoint({ tokenRegistry: tokens });
+    const { token } = endpoint.registerTask({
+      taskId: 'tutor-task',
+      toolkit,
+      signal: controller.signal,
+    });
+    const listed = await rpc(endpoint, token, 'tools/list');
+    expect(listed.status).toBe(200);
+    const tools = successResult(listed.body) as { tools: Tool[] };
+    expect(tools.tools.map((tool) => tool.name)).toEqual(allowed.map(tutorToolWireAlias));
+
+    const called = await callToolHttp(endpoint, token, 'core_ui_search', {});
+    expect(called.isError).toBe(false);
+    expect(firstText(called)).toBe('ran:ui.search');
+
+    authorized = false;
+    const afterRevocation = await rpc(endpoint, token, 'tools/list');
+    expect(afterRevocation.status).toBe(200);
+    expect((successResult(afterRevocation.body) as { tools: Tool[] }).tools).toEqual([]);
+    const denied = await callToolHttp(endpoint, token, 'core_ui_describe', {});
+    expect(denied.isError).toBe(true);
+    expect(firstText(denied)).toContain('[unauthorized]');
+  });
+});
+
 describe('TaskMcpEndpoint HTTP handler seam', () => {
   test('rejects missing, malformed, unknown, foreign and revoked tokens with unauthorized', async () => {
     const registryOne = new ToolRegistry();
@@ -272,6 +327,61 @@ describe('TaskMcpEndpoint HTTP handler seam', () => {
     endpoint.endAll();
     expect(endpoint.activeCount).toBe(0);
     expect((await rpc(endpoint, two.token, 'tools/list')).status).toBe(401);
+  });
+
+  test('handshakes initialize and notifications over authenticated HTTP with standard tools capabilities', async () => {
+    const registry = new ToolRegistry();
+    registry.register(coreTool('echo', () => ({ content: 'ok' })));
+    const controller = new AbortController();
+    const toolkit = buildToolkit(registry, { signal: controller.signal });
+    const tokens = new TaskMcpTokenRegistry();
+    const endpoint = new TaskMcpEndpoint({ tokenRegistry: tokens });
+    const { token } = endpoint.registerTask({
+      taskId: 'task-1',
+      toolkit,
+      signal: controller.signal,
+    });
+
+    const initialize = await rpc(
+      endpoint,
+      token,
+      'initialize',
+      {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'omp-coding-agent', version: '1.0.0' },
+      },
+      'init-1',
+    );
+    expect(initialize.status).toBe(200);
+    expect(successResult(initialize.body)).toEqual({
+      protocolVersion: '2025-11-25',
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: 'ophinion-task-tools', version: '1.0.0' },
+    });
+    const discover = await rpc(endpoint, token, 'server/discover', { _meta: {} }, 'discover-1');
+    expect(discover.status).toBe(200);
+    expect(rpcErrorCode(discover.body)).toBe(-32601);
+
+    const initialized = await endpoint.handleRequest({
+      authorization: `Bearer ${token}`,
+      body: { jsonrpc: '2.0', method: 'notifications/initialized' },
+    });
+    expect(initialized.status).toBe(202);
+    expect(successResult(initialized.body)).toEqual({});
+
+    const unauthorized = await endpoint.handleRequest({
+      body: { jsonrpc: '2.0', id: 'init-unauth', method: 'initialize', params: {} },
+    });
+    expect(unauthorized.status).toBe(401);
+    const badVersion = await rpc(endpoint, token, 'initialize', { protocolVersion: 5 }, 'init-2');
+    expect(badVersion.status).toBe(200);
+    expect(rpcErrorCode(badVersion.body)).toBe(-32602);
+
+    const listed = await rpc(endpoint, token, 'tools/list', undefined, 'list-after-init');
+    expect(listed.status).toBe(200);
+    const result = successResult(listed.body) as { tools: Tool[] };
+    expect(result.tools.map((tool) => tool.name)).toEqual(['core_echo']);
   });
 
   test('rejects malformed requests with bounded JSON-RPC errors and keeps the session usable', async () => {

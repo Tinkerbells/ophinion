@@ -7,6 +7,7 @@
  */
 
 import { InterfaceText as NativeText } from '../../../theme/fonts';
+import type { ReactNode } from 'react';
 import { ActivityIndicator, View, type TextStyle } from 'react-native';
 
 import { useReducedMotion } from '../../../motion';
@@ -131,9 +132,11 @@ export function LoadingState({ label }: LoadingStateProps) {
 export interface EmptyStateProps {
   title: string;
   message: string;
+  /** Optional direct actions shown under the empty-state copy. */
+  action?: ReactNode;
 }
 
-export function EmptyState({ title, message }: EmptyStateProps) {
+export function EmptyState({ title, message, action }: EmptyStateProps) {
   const colors = useTheme();
   return (
     <View className="flex-1 items-center justify-center gap-2 p-6">
@@ -141,6 +144,7 @@ export function EmptyState({ title, message }: EmptyStateProps) {
       <NativeText style={[EMPTY_MESSAGE_STYLE, { color: colors.foregroundMuted }]}>
         {message}
       </NativeText>
+      {action ? <View className="w-full items-center gap-2 pt-2">{action}</View> : null}
     </View>
   );
 }

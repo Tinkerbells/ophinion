@@ -504,6 +504,7 @@ describe('TaskToolkit filtering and execution', () => {
     });
     expect(result).toMatchObject({ content: 'done', isError: false });
     expect(seenContext?.taskId).toBe('task-1');
+    expect(seenContext?.callId).toBe(result.callId);
     expect(seenContext?.callerId).toBe('caller-1');
     expect(seenContext?.workspaceId).toBe('workspace-a');
     expect(seenContext?.signal.aborted).toBe(false);

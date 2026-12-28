@@ -165,6 +165,10 @@ export const ConnectionSection = observer(function ConnectionSection({
         </Stack>
       ) : null}
 
+      {!needsForm && model.connectError && !model.desktop ? (
+        <Alert title="Connection unchanged" message={model.connectError} />
+      ) : null}
+
       {!model.desktop && model.connectionStatus === 'reconnecting' ? (
         <Alert
           title="Reconnecting"

@@ -17,6 +17,8 @@
     "expo-document-picker": "~57.0.3",
     "lucide-react-native": "1.96.0",
     "@ophinion/highlight": "workspace:*",
+    "@ophinion/plugin-sdk": "workspace:*",
+    "@ophinion/protocol": "workspace:*",
     "react-native-enriched-markdown": "workspace:*",
     "htmlparser2": "12.0.0",
     "katex": "0.16.47",

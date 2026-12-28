@@ -1,6 +1,8 @@
+import type { StudyStep } from '../study/types';
+import type { TutorEffect, TutorProgramReview } from '../tutor/types';
 import type { ComposerAttachment } from './composer-attachments';
 
-export type ShellMessageRole = 'learner' | 'assistant' | 'system';
+export type ShellMessageRole = 'learner' | 'assistant' | 'system' | 'study';
 
 /** Lifecycle of an assistant reply shown in the transcript. */
 export type ShellMessageStatus = 'streaming' | 'completed' | 'stopped';
@@ -20,6 +22,12 @@ export interface ShellMessage {
   readonly reasoningActive?: boolean;
   /** Assistant turn state; absent on settled final-only or loaded history messages. */
   readonly status?: ShellMessageStatus;
+  /** Durable study entry projection when role is `study`. */
+  readonly step?: StudyStep;
+  /** Trusted tutor effect committed with this assistant turn. */
+  readonly tutor?: TutorEffect;
+  /** Latest program lifecycle linked to this committed program offer. */
+  readonly tutorProgram?: TutorProgramReview | null;
 }
 
 export interface ShellSessionSummary {

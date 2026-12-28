@@ -6,9 +6,9 @@
   "description": "Cross-platform Expo + React Native client (web, iOS, Android, desktop wrapper)",
   "main": "expo-router/entry",
   "scripts": {
-    "web": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client && expo start --web --localhost --max-workers 2",
-    "export:web": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client && expo export --platform web --max-workers 2",
-    "export:native": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client && expo export --platform ios --platform android --output-dir dist/native --max-workers 2",
+    "web": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client ../../packages/plugin-sdk && expo start --web --localhost --max-workers 2",
+    "export:web": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client ../../packages/plugin-sdk && expo export --platform web --max-workers 2",
+    "export:native": "pnpm --filter @ophinion/highlight run build && tsc -b ../../packages/client ../../packages/plugin-sdk && expo export --platform ios --platform android --output-dir dist/native --max-workers 2",
     "stories": "storylite dev --port 6006",
     "typecheck": "tsc --noEmit"
   },

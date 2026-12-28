@@ -105,7 +105,7 @@ interface MessageForkActionProps {
   readonly onFork: (messageId: string) => void;
 }
 
-function MessageForkAction({ messageId, onFork }: MessageForkActionProps) {
+export function MessageForkAction({ messageId, onFork }: MessageForkActionProps) {
   const colors = useTheme();
 
   return (

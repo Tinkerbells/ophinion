@@ -1,22 +1,33 @@
 import { expect, observeNetwork, readAttempts, test } from './practice-fixtures';
 import {
+  answerField,
+  askQuestionButton,
+  backToAnswerButton,
+  beginStep,
   chooseAssessment,
-  connectDaemon,
+  chooseIntent,
+  closeStudyActions,
+  confirmOutcomeButton,
+  connectSettingsDaemon,
   controlHeight,
   controlWidth,
-  createConcept,
+  createFirstConcept,
   DARK_SURFACE,
-  explain,
+  expectNoHorizontalScroll,
+  fillConnection,
+  latestStudyCard,
+  leaveSettings,
   LIGHT_SURFACE,
-  openPractice,
-  openRecall,
-  planRow,
-  revealReference,
-  savedHeading,
-  submitAttempt,
+  openHome,
+  openSettingsModels,
+  openStudyActions,
+  sendAnswerButton,
+  startStudy,
+  studyActionButton,
+  studyActionsDialog,
+  submitConnection,
   surfaceBackground,
   tabTo,
-  expectNoHorizontalScroll,
 } from './practice-helpers';
 
 test('wide pointer layout keeps compact control sizing and updates appearance live', async ({
@@ -31,11 +42,12 @@ test('wide pointer layout keeps compact control sizing and updates appearance li
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.emulateMedia({ colorScheme: 'light' });
-  await openPractice(page);
+  await openHome(page);
   const baseOrigin = new URL(page.url()).origin;
   expect(await page.evaluate(() => matchMedia('(pointer: fine)').matches)).toBe(true);
   expect(await surfaceBackground(page)).toBe(LIGHT_SURFACE);
 
+  await openSettingsModels(page);
   expect(await controlHeight(page.getByRole('button', { name: 'Connect', exact: true }))).toBe(32);
   expect(
     await controlHeight(page.getByRole('textbox', { name: 'Daemon endpoint', exact: true })),
@@ -43,63 +55,90 @@ test('wide pointer layout keeps compact control sizing and updates appearance li
   expect(
     await controlHeight(page.getByLabel('Access token', { exact: true })),
   ).toBeGreaterThanOrEqual(28);
+  await fillConnection(page, daemon.endpoint, daemon.token);
+  await submitConnection(page);
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
+  await leaveSettings(page);
+  await expect(page.getByRole('heading', { name: 'Session workspace', exact: true })).toBeVisible();
 
-  await connectDaemon(page, daemon.endpoint, daemon.token);
-  await expect(page.getByRole('heading', { name: 'No concepts yet', exact: true })).toBeVisible();
-  expect(await controlHeight(page.getByRole('button', { name: 'Disconnect', exact: true }))).toBe(
-    28,
-  );
+  await expect(
+    page.getByRole('heading', { name: 'Create your first concept', exact: true }),
+  ).toBeVisible();
+  expect(
+    await controlHeight(page.getByRole('textbox', { name: 'Concept title', exact: true })),
+  ).toBeGreaterThanOrEqual(28);
+  expect(
+    await controlHeight(page.getByRole('textbox', { name: 'Reference (optional)', exact: true })),
+  ).toBeGreaterThanOrEqual(28);
   expect(await controlHeight(page.getByRole('button', { name: 'Save concept', exact: true }))).toBe(
     32,
   );
-
-  await page.getByRole('button', { name: 'Save concept', exact: true }).click();
-  await expect(page.getByText('Enter a concept title.', { exact: true })).toBeVisible();
-  await expect(
-    page.getByText('You can practice the concept once the daemon confirms it in your plan.'),
-  ).toBeVisible();
-
-  await createConcept(page, title, reference);
-  const row = planRow(page, 1, title);
-  await expect(row).toBeVisible();
-  expect(await controlHeight(page.getByRole('button', { name: 'Refresh plan', exact: true }))).toBe(
-    28,
-  );
-  expect(await controlHeight(row)).toBeGreaterThanOrEqual(32);
+  await createFirstConcept(page, title, reference);
+  await expect(studyActionButton(page, 'Start')).toBeVisible();
+  expect(await controlHeight(studyActionButton(page, 'Start'))).toBe(32);
+  const homeActions = await openStudyActions(page);
+  for (const label of ['Next', 'Review', 'Check my level']) {
+    expect(
+      await controlHeight(homeActions.getByRole('button', { name: label, exact: true })),
+    ).toBeGreaterThanOrEqual(32);
+  }
+  await closeStudyActions(page);
 
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', LIGHT_SURFACE);
   await page.emulateMedia({ colorScheme: 'dark' });
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
-  await expect(row).toBeVisible();
+  await expect(studyActionButton(page, 'Start')).toBeVisible();
   await page.emulateMedia({ colorScheme: 'light' });
   await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', LIGHT_SURFACE);
 
-  await openRecall(page, 1, title);
-  expect(
-    await controlHeight(page.getByRole('button', { name: 'Reveal reference', exact: true })),
-  ).toBe(32);
-  expect(await controlHeight(page.getByRole('radio', { name: 'Partial', exact: true }))).toBe(32);
-  expect(await controlHeight(page.getByRole('button', { name: 'Save attempt', exact: true }))).toBe(
-    32,
-  );
+  await startStudy(page, 'Start');
+  const card = latestStudyCard(page);
+  const heading = card.getByRole('heading', { name: title, exact: true });
+  await expect(heading).toBeVisible();
+  await expect(heading).toBeFocused();
+  await expect(page.getByText(reference, { exact: true })).toHaveCount(0);
+  expect(await controlHeight(card.getByRole('button', { name: 'Begin', exact: true }))).toBe(32);
 
-  await explain(page, explanation);
-  await page.emulateMedia({ colorScheme: 'dark' });
-  await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
-  await expect(page.getByRole('textbox', { name: 'Your explanation', exact: true })).toHaveValue(
-    explanation,
-  );
-  await expect(page.getByRole('radio', { name: 'Partial', exact: true })).toBeVisible();
-  await page.emulateMedia({ colorScheme: 'light' });
-  await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', LIGHT_SURFACE);
-
-  await revealReference(page);
+  await beginStep(page);
+  await chooseIntent(page, 'Answer');
+  const answerInput = answerField(page);
+  expect(await controlHeight(answerInput)).toBeGreaterThanOrEqual(40);
+  await answerInput.fill(explanation);
+  const activeActions = await openStudyActions(page);
+  const revealAction = activeActions.getByRole('button', {
+    name: 'Reveal reference',
+    exact: true,
+  });
+  expect(await controlHeight(revealAction)).toBeGreaterThanOrEqual(32);
+  await expect(page.getByText(reference, { exact: true })).toHaveCount(0);
+  await revealAction.click();
+  await expect(studyActionsDialog(page)).toHaveCount(0);
   await expect(page.getByText(reference, { exact: true })).toBeVisible();
-  await chooseAssessment(page, 'Partial');
-  await submitAttempt(page);
-  await expect(savedHeading(page)).toBeVisible();
-  expect(await controlHeight(page.getByRole('button', { name: 'Continue', exact: true }))).toBe(32);
+
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
+  await expect(answerField(page)).toHaveValue(explanation);
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', LIGHT_SURFACE);
+  await expect(answerField(page)).toHaveValue(explanation);
+
+  await sendAnswerButton(page).click();
+  await expect(confirmOutcomeButton(page)).toBeVisible();
+  expect(await controlHeight(page.getByRole('radio', { name: 'Partial', exact: true }))).toBe(32);
+  expect(await controlHeight(confirmOutcomeButton(page))).toBe(32);
   expect(await controlHeight(page.getByRole('button', { name: 'Finish', exact: true }))).toBe(32);
+  await chooseAssessment(page, 'Partial');
+  await confirmOutcomeButton(page).click();
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
+  await expect(latestStudyCard(page).getByText('Partial', { exact: true }).first()).toBeVisible();
+  expect(
+    await controlHeight(
+      latestStudyCard(page).getByRole('button', { name: 'Continue', exact: true }),
+    ),
+  ).toBe(32);
+  expect(
+    await controlHeight(latestStudyCard(page).getByRole('button', { name: 'Finish', exact: true })),
+  ).toBe(32);
   await expectNoHorizontalScroll(page);
   expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
   await observation.expectNoExternal([baseOrigin], daemon.endpoint);
@@ -124,9 +163,9 @@ test.describe('compact touch', () => {
     ).join('\n')}\n${longWord}`;
 
     await page.emulateMedia({ colorScheme: 'light' });
-    await openPractice(page);
+    await openHome(page);
     expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
-
+    await openSettingsModels(page);
     const connect = page.getByRole('button', { name: 'Connect', exact: true });
     expect(await controlHeight(connect)).toBe(44);
     expect(await controlWidth(connect)).toBeGreaterThanOrEqual(44);
@@ -137,69 +176,96 @@ test.describe('compact touch', () => {
       await controlHeight(page.getByLabel('Access token', { exact: true })),
     ).toBeGreaterThanOrEqual(40);
     await expectNoHorizontalScroll(page);
+    await fillConnection(page, daemon.endpoint, daemon.token);
+    await submitConnection(page);
+    await expect(page.getByTestId('connection-status')).toHaveText('Connected');
+    await leaveSettings(page);
+    await expect(
+      page.getByRole('heading', { name: 'Session workspace', exact: true }),
+    ).toBeVisible();
+    await expectNoHorizontalScroll(page);
 
-    await connectDaemon(page, daemon.endpoint, daemon.token);
-    await expect(page.getByRole('heading', { name: 'No concepts yet', exact: true })).toBeVisible();
-    expect(await controlHeight(page.getByRole('button', { name: 'Disconnect', exact: true }))).toBe(
-      44,
-    );
-    expect(
-      await controlHeight(page.getByRole('button', { name: 'Save concept', exact: true })),
-    ).toBe(44);
+    await expect(
+      page.getByRole('heading', { name: 'Create your first concept', exact: true }),
+    ).toBeVisible();
     expect(
       await controlHeight(page.getByRole('textbox', { name: 'Concept title', exact: true })),
     ).toBeGreaterThanOrEqual(40);
-    await expectNoHorizontalScroll(page);
-
-    await createConcept(page, title, reference);
-    const row = planRow(page, 1, title);
-    await expect(row).toBeVisible();
-    expect(await controlHeight(row)).toBeGreaterThanOrEqual(44);
-    await expect(row).toContainText(title);
-    await expect(row).toContainText('New');
     expect(
-      await controlHeight(page.getByRole('button', { name: 'Refresh plan', exact: true })),
+      await controlHeight(page.getByRole('textbox', { name: 'Reference (optional)', exact: true })),
+    ).toBeGreaterThanOrEqual(40);
+    expect(
+      await controlHeight(page.getByRole('button', { name: 'Save concept', exact: true })),
     ).toBe(44);
+    await createFirstConcept(page, title, reference);
+    await expect(studyActionButton(page, 'Start')).toBeVisible();
+    expect(await controlHeight(studyActionButton(page, 'Start'))).toBe(44);
+    await expectNoHorizontalScroll(page);
+    const homeActions = await openStudyActions(page);
+    for (const label of ['Next', 'Review', 'Check my level']) {
+      expect(
+        await controlHeight(homeActions.getByRole('button', { name: label, exact: true })),
+      ).toBeGreaterThanOrEqual(44);
+    }
+    await closeStudyActions(page);
+
+    await startStudy(page, 'Start');
+    const card = latestStudyCard(page);
+    await expect(card.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    const cardActions = await openStudyActions(page);
+    const backOrFinish = cardActions.getByRole('button', { name: 'Finish', exact: true });
+    await expect(backOrFinish).toBeVisible();
+    expect(await controlHeight(backOrFinish)).toBeGreaterThanOrEqual(44);
+    await closeStudyActions(page);
+    expect(await controlHeight(card.getByRole('button', { name: 'Begin', exact: true }))).toBe(44);
     await expectNoHorizontalScroll(page);
 
-    await openRecall(page, 1, title);
-    const back = page.getByRole('button', { name: 'Back', exact: true });
-    await expect(back).toBeVisible();
-    expect(await controlHeight(back)).toBe(44);
-    await expectNoHorizontalScroll(page);
-
-    const explanationField = page.getByRole('textbox', {
-      name: 'Your explanation',
-      exact: true,
-    });
-    expect(await controlHeight(explanationField)).toBeGreaterThanOrEqual(44);
+    await beginStep(page);
+    await chooseIntent(page, 'Answer');
+    const explanationField = answerField(page);
+    expect(await controlHeight(explanationField)).toBeGreaterThanOrEqual(40);
     await explanationField.fill(explanation);
     await expectNoHorizontalScroll(page);
 
-    await revealReference(page);
+    const activeActions = await openStudyActions(page);
+    const reveal = activeActions.getByRole('button', { name: 'Reveal reference', exact: true });
+    expect(await controlHeight(reveal)).toBeGreaterThanOrEqual(44);
+    await reveal.click();
+    await expect(studyActionsDialog(page)).toHaveCount(0);
     await expect(page.getByText(reference, { exact: true })).toBeVisible();
     await expect(explanationField).toHaveValue(explanation);
     await expectNoHorizontalScroll(page);
 
+    await sendAnswerButton(page).click();
+    await expect(confirmOutcomeButton(page)).toBeVisible();
     const partial = page.getByRole('radio', { name: 'Partial', exact: true });
     expect(await controlHeight(partial)).toBe(44);
     expect(await controlWidth(partial)).toBeGreaterThanOrEqual(44);
     await chooseAssessment(page, 'Partial');
-    const save = page.getByRole('button', { name: 'Save attempt', exact: true });
-    expect(await controlHeight(save)).toBe(44);
+    const confirm = confirmOutcomeButton(page);
+    expect(await controlHeight(confirm)).toBe(44);
+    await expectNoHorizontalScroll(page);
+    await confirm.click();
+    await expect(confirmOutcomeButton(page)).toHaveCount(0);
+    await expect(latestStudyCard(page).getByText('Partial', { exact: true }).first()).toBeVisible();
+    expect(
+      await controlHeight(
+        latestStudyCard(page).getByRole('button', { name: 'Continue', exact: true }),
+      ),
+    ).toBe(44);
+    expect(
+      await controlHeight(
+        latestStudyCard(page).getByRole('button', { name: 'Finish', exact: true }),
+      ),
+    ).toBe(44);
     await expectNoHorizontalScroll(page);
 
-    await save.click();
-    await expect(savedHeading(page)).toBeVisible();
-    expect(await controlHeight(page.getByRole('button', { name: 'Continue', exact: true }))).toBe(
-      44,
-    );
-    expect(await controlHeight(page.getByRole('button', { name: 'Finish', exact: true }))).toBe(44);
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', DARK_SURFACE);
+    await page.emulateMedia({ colorScheme: 'light' });
+    await expect(page.locator('.bg-surface0').first()).toHaveCSS('background-color', LIGHT_SURFACE);
     await expectNoHorizontalScroll(page);
-
-    await page.getByRole('button', { name: 'Finish', exact: true }).click();
-    await expect(planRow(page, 1, title)).toBeVisible();
-    await expectNoHorizontalScroll(page);
+    expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
   });
 });
 
@@ -212,27 +278,11 @@ test('keyboard-only navigation completes the loop and moves focus to new steps',
   const explanation = 'Conditioning restricts the sample space to B and rescales probabilities.';
 
   await page.setViewportSize({ width: 1280, height: 800 });
-  await openPractice(page);
-
-  const endpointField = page.getByRole('textbox', { name: 'Daemon endpoint', exact: true });
-  await tabTo(page, endpointField);
-  await page.keyboard.type(daemon.endpoint);
-
-  const tokenField = page.getByLabel('Access token', { exact: true });
-  await page.keyboard.press('Tab');
-  await expect(tokenField).toBeFocused();
-  await page.keyboard.type(daemon.token);
-
-  const connect = page.getByRole('button', { name: 'Connect', exact: true });
-  await page.keyboard.press('Tab');
-  await expect(connect).toBeFocused();
-  await page.keyboard.press('Enter');
-
-  const emptyHeading = page.getByRole('heading', { name: 'No concepts yet', exact: true });
-  await expect(emptyHeading).toBeVisible();
-  await expect(emptyHeading).toBeFocused();
+  await openHome(page);
+  await connectSettingsDaemon(page, daemon.endpoint, daemon.token);
 
   const titleField = page.getByRole('textbox', { name: 'Concept title', exact: true });
+  await expect(titleField).toBeVisible();
   await tabTo(page, titleField);
   await page.keyboard.type(title);
   await page.keyboard.press('Tab');
@@ -243,51 +293,76 @@ test('keyboard-only navigation completes the loop and moves focus to new steps',
   const saveConcept = page.getByRole('button', { name: 'Save concept', exact: true });
   await expect(saveConcept).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(planRow(page, 1, title)).toBeVisible();
+  const start = studyActionButton(page, 'Start');
+  await expect(start).toBeVisible();
 
-  const row = planRow(page, 1, title);
-  await tabTo(page, row);
+  await tabTo(page, start);
   await page.keyboard.press('Enter');
-  const heading = page.getByRole('heading', { name: title, exact: true });
+  const card = latestStudyCard(page);
+  const heading = card.getByRole('heading', { name: title, exact: true });
   await expect(heading).toBeVisible();
   await expect(heading).toBeFocused();
   await expect(page.getByText(reference, { exact: true })).toHaveCount(0);
 
-  const explanationField = page.getByRole('textbox', {
-    name: 'Your explanation',
-    exact: true,
-  });
-  await tabTo(page, explanationField);
-  await page.keyboard.type(explanation);
-  await page.keyboard.press('Tab');
-  const reveal = page.getByRole('button', { name: 'Reveal reference', exact: true });
-  await expect(reveal).toBeFocused();
+  const begin = card.getByRole('button', { name: 'Begin', exact: true });
+  await tabTo(page, begin);
   await page.keyboard.press('Enter');
+  await expect(answerField(page)).toBeVisible();
+  await tabTo(page, askQuestionButton(page), 120);
+  await page.keyboard.press('Enter');
+  await expect(backToAnswerButton(page)).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible();
+  await tabTo(page, backToAnswerButton(page), 40);
+  await page.keyboard.press('Enter');
+  await expect(answerField(page)).toBeVisible();
+  await tabTo(page, card.getByRole('button', { name: 'Study actions', exact: true }), 140);
+  await page.keyboard.press('Enter');
+  const actionsDialog = studyActionsDialog(page);
+  await expect(actionsDialog).toBeVisible();
+  const reveal = actionsDialog.getByRole('button', { name: 'Reveal reference', exact: true });
+  await tabTo(page, reveal, 40);
+  await page.keyboard.press('Enter');
+  await expect(actionsDialog).toHaveCount(0);
   await expect(page.getByText(reference, { exact: true })).toBeVisible();
+  const explanationField = page.getByRole('textbox', { name: 'Answer', exact: true });
+  await tabTo(page, explanationField, 140);
+  await page.keyboard.type(explanation);
+
+  const sendAnswer = sendAnswerButton(page);
+  await tabTo(page, sendAnswer, 80);
+  await page.keyboard.press('Enter');
+  await expect(confirmOutcomeButton(page)).toBeVisible();
 
   const correctRadio = page.getByRole('radio', { name: 'Correct', exact: true });
-  await tabTo(page, correctRadio);
+  await tabTo(page, correctRadio, 120);
   await page.keyboard.press('ArrowRight');
   const partialRadio = page.getByRole('radio', { name: 'Partial', exact: true });
   await expect(partialRadio).toBeFocused();
   await expect(partialRadio).toHaveAttribute('aria-checked', 'true');
   await expect(correctRadio).toHaveAttribute('aria-checked', 'false');
-  await page.keyboard.press('Tab');
 
-  const saveAttempt = page.getByRole('button', { name: 'Save attempt', exact: true });
-  await expect(saveAttempt).toBeFocused();
+  const confirm = confirmOutcomeButton(page);
+  await tabTo(page, confirm, 120);
   await page.keyboard.press('Enter');
-  await expect(savedHeading(page)).toBeVisible();
-  await expect(savedHeading(page)).toBeFocused();
-  await expect(page.getByText(`Next: ${title}`, { exact: true })).toBeVisible();
+  await expect(confirmOutcomeButton(page)).toHaveCount(0);
+  await expect(latestStudyCard(page).getByText('Partial', { exact: true }).first()).toBeVisible();
+  await expect(latestStudyCard(page).getByText('Partial', { exact: true })).toHaveCount(1);
 
-  const continueButton = page.getByRole('button', { name: 'Continue', exact: true });
-  await page.keyboard.press('Tab');
-  await expect(continueButton).toBeFocused();
+  const continueButton = latestStudyCard(page).getByRole('button', {
+    name: 'Continue',
+    exact: true,
+  });
+  await tabTo(page, continueButton, 120);
   await page.keyboard.press('Enter');
-  await expect(savedHeading(page)).toHaveCount(0);
-  await expect(heading).toBeVisible();
-  await expect(heading).toBeFocused();
-  await expect(explanationField).toHaveValue('');
+  const nextCard = latestStudyCard(page);
+  const nextHeading = nextCard.getByRole('heading', { name: title, exact: true });
+  await expect(nextHeading).toBeVisible();
+  await expect(nextHeading).toBeFocused();
+  await expect(nextCard.getByText('Partial', { exact: true })).toHaveCount(0);
+  const nextBegin = nextCard.getByRole('button', { name: 'Begin', exact: true });
+  await tabTo(page, nextBegin);
+  await page.keyboard.press('Enter');
+  await expect(answerField(page)).toHaveValue('');
+  await expect(askQuestionButton(page)).toBeVisible();
   expect(await readAttempts(daemon.dataDir)).toHaveLength(1);
 });

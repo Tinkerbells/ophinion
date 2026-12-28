@@ -1,5 +1,6 @@
 // Shared desktop bridge contract: channel names, payload types and strict argument validation.
 
+import { RUNTIME_PROTOCOL_VERSION } from '@ophinion/protocol/runtime/descriptor';
 import type {
   DesktopBridgeCommand,
   DesktopConnection,
@@ -26,7 +27,7 @@ export type {
 export const DESKTOP_BRIDGE_INVOKE_CHANNEL = 'ophinion:desktop:invoke';
 export const DESKTOP_BRIDGE_EVENT_CHANNEL = 'ophinion:desktop:event';
 
-export const DESKTOP_PROTOCOL_VERSION = 2;
+export const DESKTOP_PROTOCOL_VERSION = RUNTIME_PROTOCOL_VERSION;
 export const MAX_TRANSPORT_FRAME_BYTES = 1024 * 1024;
 export const MAX_TRANSPORT_SESSION_ID_LENGTH = 128;
 export const MAX_TRANSPORT_SESSIONS_PER_WINDOW = 8;

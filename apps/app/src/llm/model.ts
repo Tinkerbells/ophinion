@@ -290,7 +290,7 @@ export class LlmSettingsModel {
   chatGrantBusy = false;
   chatGrantError: string | null = null;
 
-  private readonly connection: LlmConnectionHandle;
+  readonly connection: LlmConnectionHandle;
   private readonly now: () => number;
   private readonly freshnessWindowMs: number;
   private readonly connectFailure = observable.box<string | null>(null);
@@ -1585,6 +1585,7 @@ export function createLlmConnectionModel(
     readonly now?: () => number;
     readonly freshnessWindowMs?: number;
     readonly onError?: (error: unknown, context: string) => void;
+    readonly canChangeConnection?: () => boolean;
   } = {},
 ): LlmModelContextValue {
   const connection = new LlmConnection({
@@ -1595,6 +1596,7 @@ export function createLlmConnectionModel(
       ? { freshnessWindowMs: options.freshnessWindowMs }
       : {}),
     ...(options.onError ? { onError: options.onError } : {}),
+    ...(options.canChangeConnection ? { canChangeConnection: options.canChangeConnection } : {}),
   });
   const model = new LlmSettingsModel(connection, {
     ...(options.now ? { now: options.now } : {}),

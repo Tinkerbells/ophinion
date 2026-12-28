@@ -1,0 +1,33 @@
+{
+  "name": "@ophinion/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local ophinion CLI client over the authenticated runtime transport",
+  "files": [
+    "dist",
+    "skill"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "ophinion": "./dist/main.js"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@ophinion/client": "workspace:*",
+    "@ophinion/program": "workspace:*",
+    "@ophinion/protocol": "workspace:*",
+    "ws": "8.23.4"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2"
+  }
+}

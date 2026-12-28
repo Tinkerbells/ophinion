@@ -61,6 +61,18 @@
       "types": "./dist/llm/schemas.d.ts",
       "import": "./dist/llm/schemas.js"
     },
+    "./program": {
+      "types": "./dist/program/index.d.ts",
+      "import": "./dist/program/index.js"
+    },
+    "./program/descriptor": {
+      "types": "./dist/program/descriptor.d.ts",
+      "import": "./dist/program/descriptor.js"
+    },
+    "./program/schemas": {
+      "types": "./dist/program/schemas.d.ts",
+      "import": "./dist/program/schemas.js"
+    },
     "./runtime": {
       "types": "./dist/runtime/index.d.ts",
       "import": "./dist/runtime/index.js"
@@ -91,6 +103,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@ophinion/program": "workspace:*",
     "zod": "4.6.7"
   }
 }

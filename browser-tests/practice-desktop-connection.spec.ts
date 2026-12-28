@@ -1,16 +1,22 @@
 import type { Page } from '@playwright/test';
 import { expect, observeNetwork, test } from './practice-fixtures';
 import {
+  chooseStudyAction,
   controlHeight,
-  createConcept,
   expectNoHorizontalScroll,
-  planRow,
+  openDestination,
+  placementRow,
   tabTo,
 } from './practice-helpers';
 
 interface FakeDesktopConfig {
   readonly endpoint: string;
   readonly token: string;
+}
+
+interface DesktopCounts {
+  readonly connectionRequests: number;
+  readonly transportOpens: number;
 }
 
 interface DesktopTestController {
@@ -21,7 +27,13 @@ interface DesktopTestController {
     readonly reason?: string;
   }): void;
   dropTransport(): void;
-  counts(): { readonly connectionRequests: number; readonly transportOpens: number };
+  counts(): DesktopCounts;
+}
+
+declare global {
+  interface Window {
+    __desktopTest: DesktopTestController;
+  }
 }
 
 async function installFakeDesktopBridge(page: Page, config: FakeDesktopConfig): Promise<void> {
@@ -123,39 +135,29 @@ async function installFakeDesktopBridge(page: Page, config: FakeDesktopConfig): 
   }, config);
 }
 
-async function desktopCounts(page: Page): Promise<DesktopTestController['counts']> {
-  return page.evaluate(() =>
-    (window as unknown as { __desktopTest: DesktopTestController }).__desktopTest.counts(),
-  );
+async function desktopCounts(page: Page): Promise<DesktopCounts> {
+  return page.evaluate(() => window.__desktopTest.counts());
 }
 
 async function startDesktopDaemon(page: Page): Promise<void> {
-  await page.evaluate(() =>
-    (window as unknown as { __desktopTest: DesktopTestController }).__desktopTest.startDaemon(),
-  );
+  await page.evaluate(() => window.__desktopTest.startDaemon());
 }
 
 async function setDesktopDaemonStatus(
   page: Page,
   status: Parameters<DesktopTestController['setDaemonStatus']>[0],
 ): Promise<void> {
-  await page.evaluate(
-    (next) =>
-      (window as unknown as { __desktopTest: DesktopTestController }).__desktopTest.setDaemonStatus(
-        next,
-      ),
-    status,
-  );
+  await page.evaluate((next) => window.__desktopTest.setDaemonStatus(next), status);
 }
 
-async function openDesktopDestination(
-  page: Page,
-  label: 'Practice' | 'Graph' | 'Placement',
-): Promise<void> {
-  const showSidebar = page.getByRole('button', { name: 'Show sidebar', exact: true });
-  if (await showSidebar.isVisible()) await showSidebar.click();
-  await page.getByRole('button', { name: label, exact: true }).click();
-  await expect(page.getByRole('heading', { name: label, exact: true })).toBeVisible();
+async function createDesktopConcept(page: Page, title: string): Promise<void> {
+  await page.getByRole('button', { name: 'New concept', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('textbox', { name: 'Concept title', exact: true }).fill(title);
+  await dialog.getByRole('button', { name: 'Save concept', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('button', { name: title, exact: true })).toBeVisible();
 }
 
 test('desktop learning connection starts automatically and shares one bridge session', async ({
@@ -166,9 +168,14 @@ test('desktop learning connection starts automatically and shares one bridge ses
   await installFakeDesktopBridge(page, { endpoint: daemon.endpoint, token: daemon.token });
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.emulateMedia({ colorScheme: 'light' });
-  await page.goto('/practice');
+  await page.goto('/');
   const baseOrigin = new URL(page.url()).origin;
+  await expect(page.getByRole('heading', { name: 'Session workspace', exact: true })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Daemon endpoint' })).toHaveCount(0);
+  await expect(page.getByLabel('Access token', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Connect', exact: true })).toHaveCount(0);
 
+  await openDestination(page, 'Graph');
   const heading = page.getByRole('heading', { name: 'Desktop daemon connection', exact: true });
   await expect(heading).toBeVisible();
   await expect(
@@ -181,39 +188,42 @@ test('desktop learning connection starts automatically and shares one bridge ses
   expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 0 });
 
   await startDesktopDaemon(page);
-  await expect(page.getByRole('heading', { name: 'No concepts yet', exact: true })).toBeVisible();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0);
+  await expect(
+    page.getByRole('heading', { name: 'No concepts in your graph', exact: true }),
+  ).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Daemon endpoint' })).toHaveCount(0);
   await expect(page.getByLabel('Access token', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Connect', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0);
   expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 1 });
-  expect(await controlHeight(page.getByRole('button', { name: 'Save concept', exact: true }))).toBe(
-    32,
-  );
 
   const title = 'Desktop bridge concept';
-  await createConcept(page, title);
-  await expect(planRow(page, 1, title)).toBeVisible();
+  await createDesktopConcept(page, title);
 
   // Opening and switching learning destinations borrows the same host and handshake.
-  await openDesktopDestination(page, 'Graph');
-  await expect(page.getByRole('button', { name: title, exact: true })).toBeVisible();
+  await openDestination(page, 'Session workspace');
+  await expect(page.getByRole('heading', { name: 'Session workspace', exact: true })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Daemon endpoint' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Connect', exact: true })).toHaveCount(0);
   expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 1 });
-  await openDesktopDestination(page, 'Placement');
-  await expect(page.getByRole('button', { name: `${title} — Unseen`, exact: true })).toBeVisible();
-  expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 1 });
-  await openDesktopDestination(page, 'Practice');
-  await expect(planRow(page, 1, title)).toBeVisible();
+  await chooseStudyAction(page, 'Check my level');
+  await expect(
+    page.getByRole('heading', { name: 'Choose a concept to diagnose', exact: true }),
+  ).toBeVisible();
+  await expect(placementRow(page, title)).toBeVisible();
   expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 1 });
 
-  // Connection loss shows reconnecting with the last confirmed plan and recovers in place.
-  await page.evaluate(() =>
-    (window as unknown as { __desktopTest: DesktopTestController }).__desktopTest.dropTransport(),
-  );
-  await expect(page.getByText('Reconnecting', { exact: true })).toBeVisible();
+  await openDestination(page, 'Graph');
+  await expect(page.getByRole('button', { name: title, exact: true })).toBeVisible();
+  expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 1 });
+
+  // Connection loss shows reconnecting with the last confirmed graph and recovers in place.
+  await page.evaluate(() => window.__desktopTest.dropTransport());
+  await expect(page.getByText('Reconnecting', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible({ timeout: 15_000 });
   expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 2 });
-  await expect(planRow(page, 1, title)).toBeVisible();
+  await expect(page.getByRole('button', { name: title, exact: true })).toBeVisible();
 
   // Daemon unavailability is reported safely with focus, then recovers without credentials.
   await setDesktopDaemonStatus(page, {
@@ -237,7 +247,7 @@ test('desktop learning connection starts automatically and shares one bridge ses
   await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0);
 
   await setDesktopDaemonStatus(page, { state: 'running', ownership: 'owned' });
-  await expect(planRow(page, 1, title)).toBeVisible();
+  await expect(page.getByRole('button', { name: title, exact: true })).toBeVisible();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   expect(await desktopCounts(page)).toEqual({ connectionRequests: 1, transportOpens: 2 });
 
@@ -255,8 +265,15 @@ test.describe('compact touch', () => {
   }) => {
     await installFakeDesktopBridge(page, { endpoint: daemon.endpoint, token: daemon.token });
     await page.emulateMedia({ colorScheme: 'light' });
-    await page.goto('/practice');
+    await page.goto('/');
+    await expect(
+      page.getByRole('heading', { name: 'Session workspace', exact: true }),
+    ).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Daemon endpoint' })).toHaveCount(0);
+    await expect(page.getByLabel('Access token', { exact: true })).toHaveCount(0);
+    await expectNoHorizontalScroll(page);
 
+    await openDestination(page, 'Graph');
     await expect(
       page.getByRole('heading', { name: 'Desktop daemon connection', exact: true }),
     ).toBeVisible();
@@ -268,7 +285,9 @@ test.describe('compact touch', () => {
     await expectNoHorizontalScroll(page);
 
     await startDesktopDaemon(page);
-    await expect(page.getByRole('heading', { name: 'No concepts yet', exact: true })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'No concepts in your graph', exact: true }),
+    ).toBeVisible();
     await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0);
     await expectNoHorizontalScroll(page);
 

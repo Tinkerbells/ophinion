@@ -48,13 +48,19 @@ A chat turn SHALL become durable only at a terminal boundary. Success commits th
 
 ### Requirement: New session persistence
 
-A newly created empty session MUST remain local to the open window until its first turn commits. After a successful or stopped first turn it SHALL appear in persisted session history under one stable identifier and MUST NOT appear again as a separate local session.
+An empty session MUST remain local until its first learning step or conversation turn commits. It SHALL then appear in saved history under the same identifier without a duplicate local row. A program command result alone MUST NOT save the session.
 
 #### Scenario: Empty session is not saved
 
-- **GIVEN** the learner creates a new session without sending a message
+- **GIVEN** the learner opens a session without committing a turn or a learning step
 - **WHEN** the app reloads
 - **THEN** no saved session is listed for that empty session
+
+#### Scenario: A step saves a model-free session
+
+- **WHEN** the learner opens a first learning step without a model
+- **THEN** a single session is saved with a title derived from the concept and no invented conversation turn
+- **AND** a later model turn requires a model and preserves the session identity and title
 
 #### Scenario: First committed turn creates saved history
 
@@ -80,7 +86,7 @@ The daemon SHALL allow at most one active chat turn per session across connectio
 
 ### Requirement: Ordered bounded transcript history
 
-Each session's committed transcript SHALL be append-only and ordered. Reads MUST return a bounded latest page with an explicit indication when older messages exist, and older messages MUST be retrievable on request without gaps or reordering. Oversized messages or pages MUST be bounded and marked as truncated.
+Transcript entries SHALL keep their original sequence positions. Committed conversation turns are immutable; a learning step updates in place. Reads MUST return a bounded latest page with an explicit indication when older messages exist, and older messages MUST be retrievable on request without gaps or reordering. Oversized messages or pages MUST be bounded and marked as truncated.
 
 #### Scenario: Latest page and older page reconstruct the transcript
 
@@ -126,7 +132,7 @@ Connected clients SHALL receive committed session-list and transcript changes th
 
 ### Requirement: Persisted selection and session metadata
 
-The daemon SHALL persist each session's title, optional goal, chosen model and reasoning selection and last reported context usage. A session without an explicit title MUST receive a bounded deterministic title from its first learner message, and a fork MUST use `Branch of <source title>`.
+The daemon SHALL persist each session's title, optional goal, optional model and reasoning selection and last reported context usage. A session without an explicit title MUST receive a bounded deterministic title from the first committed concept or learner message, and a fork MUST use `Branch of <source title>`.
 
 #### Scenario: Selection and usage restore
 
@@ -147,7 +153,7 @@ The daemon SHALL persist each session's title, optional goal, chosen model and r
 
 ### Requirement: Durable session fork
 
-Forking at a committed message SHALL create a persisted session containing the source transcript through that message, with the source's model selection and optional goal. The source MUST remain unchanged and the fork MUST survive restart.
+Forking at a committed entry SHALL save the source transcript through that entry, including any selection and goal. Learning steps MUST be frozen read-only copies with no active claim. The source MUST remain unchanged and the fork MUST survive restart.
 
 #### Scenario: Fork copies the committed prefix
 

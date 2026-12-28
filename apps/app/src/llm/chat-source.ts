@@ -10,7 +10,15 @@ import {
   type ChatSessionUpdate,
   type ChatSessionsSnapshot,
   type ChatTranscriptSnapshot,
+  type ExerciseAction,
+  type ExerciseResult,
+  type StudyAction,
+  type StudyResult,
+  type SetTutorAccessArgs,
   type TaskCancelResponse,
+  type TutorAccess,
+  type TutorProgramAction,
+  type TutorProgramReview,
   type TaskMessage,
   type TaskRoute,
   type TaskSubmitRequest,
@@ -18,23 +26,28 @@ import {
 } from '@ophinion/protocol/llm';
 import {
   LlmSettingsError,
+  PROGRAM_GENERATION_RUN_MAX_WALL_MS,
   SyncRpcError,
   decodeLlmRouteId,
   encodeLlmRouteId,
   runLlmTask,
+  runProgramGeneration,
   taskContentStateFromResult,
   type LlmTaskOutcome,
   type LlmTaskPollBackoff,
   type LlmTaskRunOptions,
   type LlmTaskSubmitClient,
+  type ProgramGenerationPollBackoff,
   type TaskContentState,
   type TaskContentStream,
 } from '@ophinion/client/llm';
-import type {
-  ComposerAttachment,
-  ModelSelection,
-  ShellMessage,
-  ShellSessionSummary,
+import type { ProgramGenerationRecord, ProgramGenerationRequest } from '@ophinion/protocol/program';
+import {
+  parseSlashCommand,
+  type ComposerAttachment,
+  type ModelSelection,
+  type ShellMessage,
+  type ShellSessionSummary,
 } from '@ophinion/ui';
 import {
   WORKSPACE_BUDGET_REASON,
@@ -44,6 +57,7 @@ import {
   WORKSPACE_PROVIDER_REASON,
   WORKSPACE_ROUTE_REASON,
   WORKSPACE_TIMEOUT_REASON,
+  WORKSPACE_TUTOR_REASON,
   WorkspaceSendError,
   type WorkspaceReply,
   type WorkspaceSendTurn,
@@ -55,6 +69,17 @@ import {
 import { chatId } from '../shell/session-history';
 import { HistoryBinding, historyFailure, workspaceSession } from './chat-history';
 import type { ChatHistoryConnection } from './connection';
+import {
+  PROGRAM_GOAL_REQUIRED_REASON,
+  formatNoActiveProgramGeneration,
+  formatNoReadyProgramGeneration,
+  formatProgramCommandError,
+  formatProgramGeneration,
+  formatProgramGenerationList,
+  formatProgramNotFound,
+  parseProgramCommandArgs,
+  type ProgramCommand,
+} from './program-generation-commands';
 
 export const CHAT_TASK_PURPOSE = 'chat';
 export const CHAT_TASK_MAX_WALL_MS = 120_000;
@@ -72,6 +97,9 @@ export interface DaemonChatWorkspaceOptions {
   readonly now?: () => number;
   readonly maxWallMs?: number;
   readonly pollBackoff?: LlmTaskPollBackoff;
+  readonly programPollBackoff?: ProgramGenerationPollBackoff;
+  readonly programMaxWallMs?: number;
+  readonly programSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 interface ActiveTurn {
@@ -81,6 +109,7 @@ interface ActiveTurn {
   lastUpdate: WorkspaceTurnUpdate | null;
   stopped: boolean;
   released: boolean;
+  abort?: () => void;
   stop(notifyObserver: boolean): void;
 }
 
@@ -95,7 +124,7 @@ function clipMessage(text: string): string {
   return bounded;
 }
 
-function taskRole(role: ShellMessage['role']): TaskMessage['role'] {
+function taskRole(role: ShellMessage['role']): TaskMessage['role'] | null {
   switch (role) {
     case 'learner':
       return 'user';
@@ -103,6 +132,8 @@ function taskRole(role: ShellMessage['role']): TaskMessage['role'] {
       return 'assistant';
     case 'system':
       return 'system';
+    case 'study':
+      return null;
   }
 }
 
@@ -112,9 +143,11 @@ function buildTaskMessages(history: readonly ShellMessage[], text: string): Task
   const messages: TaskMessage[] = [];
   for (const message of prior) {
     if (message.role === 'assistant' && message.status === 'stopped') continue;
+    const role = taskRole(message.role);
+    if (role === null) continue;
     const content = clipMessage(message.text);
     if (content.trim().length === 0) continue;
-    messages.push({ role: taskRole(message.role), content });
+    messages.push({ role, content });
   }
   const boundedPrior = messages.slice(-(LLM_MESSAGES_MAX_COUNT - 1));
   boundedPrior.push({ role: 'user', content: clipMessage(text) });
@@ -262,18 +295,49 @@ function shouldRetireIdempotencyKey(error: unknown): boolean {
   return error instanceof LlmSettingsError;
 }
 
-function mapChatFailure(error: unknown, runtime: ChatTaskRuntime): WorkspaceSendError {
+function errorCode(error: unknown): string | undefined {
+  if (error instanceof LlmSettingsError || error instanceof SyncRpcError) {
+    return error.envelope.code;
+  }
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = error.code;
+    if (typeof code === 'string' && code.length > 0) return code;
+  }
+  return undefined;
+}
+
+function programProgressText(record: ProgramGenerationRecord): string {
+  if (record.status === 'queued') return 'Generating program... queued';
+  if (record.status === 'running') {
+    return `Generating program... attempt ${Math.max(1, record.attempts)}/${record.maxAttempts}`;
+  }
+  return '';
+}
+
+function mapChatFailure(
+  error: unknown,
+  runtime: ChatTaskRuntime,
+  tutor = false,
+): WorkspaceSendError {
   if (error instanceof WorkspaceSendError) return error;
   if (error instanceof LlmSettingsError) {
-    return mapCode(error.envelope.code, runtime, error);
+    return mapCode(error.envelope.code, runtime, error, tutor);
   }
   if (error instanceof SyncRpcError) {
-    return mapCode(error.envelope.code, runtime, error);
+    return mapCode(error.envelope.code, runtime, error, tutor);
   }
   return new WorkspaceSendError('provider', WORKSPACE_PROVIDER_REASON, { cause: error });
 }
 
-function mapCode(code: string, runtime: ChatTaskRuntime, cause: unknown): WorkspaceSendError {
+function mapCode(
+  code: string,
+  runtime: ChatTaskRuntime,
+  cause: unknown,
+  tutor: boolean,
+): WorkspaceSendError {
+  if (tutor && (code === 'unauthorized' || code === 'permission_denied' || code === 'forbidden')) {
+    return new WorkspaceSendError('tutor', WORKSPACE_TUTOR_REASON, { cause });
+  }
   if (code === 'unauthorized' || code === 'permission_denied') {
     runtime.reportChatUnauthorized();
     return new WorkspaceSendError('grant', WORKSPACE_GRANT_REASON, { cause });
@@ -315,6 +379,10 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
   private readonly now: () => number;
   private readonly maxWallMs: number;
   private readonly pollBackoff: LlmTaskPollBackoff | undefined;
+  private readonly programPollBackoff: ProgramGenerationPollBackoff | undefined;
+  private readonly programMaxWallMs: number;
+  private readonly programSleep: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
+  private programIdempotencyCounter = 0;
   private readonly activeTurns = new Map<string, ActiveTurn>();
   /** Terminal attempts retire their idempotency key so a new send is not replayed as failed. */
   private readonly retiredKeys = new Map<string, number>();
@@ -332,10 +400,81 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
         ? Math.min(requested, LLM_TASK_MAX_WALL_MS)
         : CHAT_TASK_MAX_WALL_MS;
     this.pollBackoff = options.pollBackoff;
+    const requestedProgram = options.programMaxWallMs ?? PROGRAM_GENERATION_RUN_MAX_WALL_MS;
+    this.programMaxWallMs =
+      Number.isFinite(requestedProgram) && requestedProgram > 0
+        ? Math.min(requestedProgram, PROGRAM_GENERATION_RUN_MAX_WALL_MS)
+        : PROGRAM_GENERATION_RUN_MAX_WALL_MS;
+    this.programPollBackoff = options.programPollBackoff;
+    this.programSleep = options.programSleep;
   }
 
   get historyIdentity(): string | undefined {
     return this.runtime.chatHistory?.identity ?? this.lastIdentity;
+  }
+
+  get studyConnected(): boolean {
+    return this.runtime.chatHistory?.settings.studyAction !== undefined;
+  }
+
+  get exerciseConnected(): boolean {
+    return this.runtime.chatHistory?.settings.exerciseAction !== undefined;
+  }
+
+  get tutorConnected(): boolean {
+    const settings = this.runtime.chatHistory?.settings;
+    return (
+      settings?.tutorProgramAction !== undefined &&
+      settings.getTutorAccess !== undefined &&
+      settings.setTutorAccess !== undefined
+    );
+  }
+
+  async studyAction(args: StudyAction): Promise<StudyResult> {
+    return this.settingsCommand((settings) => settings.studyAction(args));
+  }
+
+  async exerciseAction(args: ExerciseAction): Promise<ExerciseResult> {
+    return this.settingsCommand((settings) => settings.exerciseAction(args));
+  }
+
+  async getActiveStudyStep(args: { sessionId?: string }): Promise<StudyResult> {
+    return this.settingsCommand((settings) => settings.getActiveStudyStep(args));
+  }
+
+  async getTutorAccess(args: { modelId: string }): Promise<TutorAccess> {
+    return this.settingsCommand((settings) => settings.getTutorAccess(args));
+  }
+
+  async setTutorAccess(args: SetTutorAccessArgs): Promise<TutorAccess> {
+    return this.settingsCommand((settings) => settings.setTutorAccess(args));
+  }
+
+  async tutorProgramAction(args: TutorProgramAction): Promise<TutorProgramReview> {
+    return this.settingsCommand((settings) => settings.tutorProgramAction(args));
+  }
+
+  private async settingsCommand<T>(
+    execute: (settings: ChatHistoryConnection['settings']) => Promise<T>,
+  ): Promise<T> {
+    const connection = this.runtime.chatHistory ?? null;
+    const settings = connection?.settings;
+    if (connection === null || settings === undefined) {
+      throw new SyncRpcError({
+        code: 'unavailable',
+        message: 'Not connected to the daemon',
+        retryable: true,
+      });
+    }
+    const result = await execute(settings);
+    if (this.runtime.chatHistory !== connection) {
+      throw new SyncRpcError({
+        code: 'unavailable',
+        message: 'Connection changed before the result arrived',
+        retryable: true,
+      });
+    }
+    return result;
   }
 
   async listSessions(): Promise<readonly ShellSessionSummary[]> {
@@ -463,7 +602,7 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     }
   }
 
-  private availableClient(id: string, signal: AbortSignal): LlmTaskSubmitClient {
+  private claimActiveTurn(id: string, signal: AbortSignal): void {
     const existing = this.activeTurns.get(id);
     if (existing !== undefined && (!existing.signal.aborted || existing.signal.reason === 'stop')) {
       throw new WorkspaceSendError('busy', WORKSPACE_BUSY_REASON);
@@ -475,6 +614,10 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     if (this.disposed || signal.aborted) {
       throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON);
     }
+  }
+
+  private availableClient(id: string, signal: AbortSignal): LlmTaskSubmitClient {
+    this.claimActiveTurn(id, signal);
     const client = this.runtime.taskClient;
     if (client === null) {
       throw new WorkspaceSendError('provider', WORKSPACE_PROVIDER_REASON);
@@ -492,6 +635,10 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     observer?: WorkspaceTurnObserver,
     metadata?: WorkspaceSendTurn,
   ): Promise<WorkspaceReply> {
+    const parsed = parseSlashCommand(text);
+    if (parsed !== null && parsed.command.name === 'program') {
+      return this.sendProgramCommand(id, parsed.args, selection, signal, observer, metadata);
+    }
     const client = this.availableClient(id, signal);
     const route = taskRouteForSelection(selection);
     const { attemptKey, request } = metadata
@@ -541,12 +688,12 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
       return committedReply(outcome);
     } catch (error) {
       if (metadata && signal.reason === 'stop' && !this.disposed)
-        throw mapChatFailure(error, this.runtime);
+        throw mapChatFailure(error, this.runtime, request.chat?.tutor !== undefined);
       if (!this.isTurnActive(id, turn)) {
         throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON, { cause: error });
       }
       if (shouldRetireIdempotencyKey(error)) retire();
-      throw mapChatFailure(error, this.runtime);
+      throw mapChatFailure(error, this.runtime, request.chat?.tutor !== undefined);
     } finally {
       finished = true;
       signal.removeEventListener('abort', onAbort);
@@ -610,6 +757,11 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
   ): void {
     if (turn.stopped) return;
     turn.stopped = true;
+    try {
+      turn.abort?.();
+    } catch {
+      // The program run may already be settling.
+    }
     const partial = hasVisibleContent(turn.lastUpdate) ? turn.lastUpdate : null;
     this.releaseTurnStream(turn);
     if (notifyObserver && partial !== null && observer?.onStopped) {
@@ -713,6 +865,298 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     }
   }
 
+  private nextProgramIdempotencyKey(): string {
+    this.programIdempotencyCounter += 1;
+    const stamp = Math.max(0, Math.trunc(this.now())).toString(36);
+    const key = `program-${stamp}-${this.programIdempotencyCounter.toString(36)}`;
+    return key.length <= 128 ? key : key.slice(0, 128);
+  }
+
+  private programFailureMessage(error: unknown): string {
+    if (error instanceof WorkspaceSendError) throw error;
+    const code = errorCode(error);
+    if (code === 'unauthorized' || code === 'permission_denied') {
+      this.runtime.reportChatUnauthorized();
+      return WORKSPACE_GRANT_REASON;
+    }
+    if (code === 'llm_timeout') return WORKSPACE_TIMEOUT_REASON;
+    if (code === 'llm_budget_exhausted') return WORKSPACE_BUDGET_REASON;
+    if (code === 'llm_cancelled') return WORKSPACE_CANCELLED_REASON;
+    if (code === 'conflict') {
+      return 'That action is not available for this program generation status.';
+    }
+    if (code === 'not_found') {
+      return 'The requested chat session or program generation was not found.';
+    }
+    if (code === 'invalid_request') return 'The program request is not valid.';
+    const mapped = mapChatFailure(error, this.runtime);
+    return mapped.message;
+  }
+
+  private unavailableProgramReply(error?: unknown): WorkspaceReply {
+    const reason = error === undefined ? historyFailure() : historyFailure(error);
+    return { text: formatProgramCommandError(reason.message), persisted: false };
+  }
+
+  private async sendProgramCommand(
+    id: string,
+    args: string,
+    selection: ModelSelection,
+    signal: AbortSignal,
+    observer: WorkspaceTurnObserver | undefined,
+    metadata: WorkspaceSendTurn | undefined,
+  ): Promise<WorkspaceReply> {
+    this.claimActiveTurn(id, signal);
+    const parsed = parseProgramCommandArgs(args);
+    if (!parsed.ok) return { text: parsed.message, persisted: false };
+    const savedChat = metadata !== undefined && metadata.create !== true;
+    if (
+      parsed.command.kind === 'generate' &&
+      !savedChat &&
+      parsed.command.instruction === undefined
+    ) {
+      return { text: PROGRAM_GOAL_REQUIRED_REASON, persisted: false };
+    }
+
+    const connection = this.historyConnection();
+    const settings = connection?.settings;
+    if (!connection || !settings) {
+      return this.unavailableProgramReply();
+    }
+
+    const route = parsed.command.kind === 'generate' ? taskRouteForSelection(selection) : undefined;
+    const controller = new AbortController();
+    const turn: ActiveTurn = {
+      signal,
+      binding: null,
+      unsubscribeContent: null,
+      lastUpdate: null,
+      stopped: false,
+      released: false,
+      abort: () => {
+        if (!controller.signal.aborted) controller.abort('stop');
+      },
+      stop: (notifyObserver) => this.stopActiveTurn(turn, observer, notifyObserver),
+    };
+    let seq = 0;
+    let lastProgressText = '';
+    const progress = (text: string, attempt: number): void => {
+      if (!this.isTurnActive(id, turn)) return;
+      const bounded = text.length > 200 ? text.slice(0, 200) : text;
+      if (bounded.length === 0 || bounded === lastProgressText) return;
+      lastProgressText = bounded;
+      seq += 1;
+      const update: WorkspaceTurnUpdate = {
+        attempt,
+        segment: 0,
+        seq,
+        text: bounded,
+        reasoning: '',
+        truncated: false,
+      };
+      turn.lastUpdate = update;
+      if (observer !== undefined) safeObserverCall(() => observer.onUpdate(update));
+    };
+    const progressFromRecord = (record: ProgramGenerationRecord): void => {
+      const text = programProgressText(record);
+      if (text.length === 0) return;
+      progress(text, record.status === 'running' ? 1 : 0);
+    };
+    const onAbort = (): void => {
+      turn.stop(signal.reason === 'stop' && hasVisibleContent(turn.lastUpdate));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    this.activeTurns.set(id, turn);
+    try {
+      if (connection !== this.connection) return this.unavailableProgramReply();
+      const reply = await this.executeProgramCommand(
+        savedChat ? id : undefined,
+        parsed.command,
+        settings,
+        route,
+        controller.signal,
+        progress,
+        progressFromRecord,
+      );
+      if (!this.isTurnActive(id, turn)) {
+        throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON);
+      }
+      return { ...reply, persisted: false };
+    } catch (error) {
+      if (error instanceof WorkspaceSendError) throw error;
+      if (signal.aborted || this.disposed || !this.isTurnActive(id, turn)) {
+        throw new WorkspaceSendError('cancelled', WORKSPACE_CANCELLED_REASON, { cause: error });
+      }
+      return {
+        text: formatProgramCommandError(this.programFailureMessage(error)),
+        persisted: false,
+      };
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      this.releaseTurnStream(turn);
+      if (this.activeTurns.get(id) === turn) this.activeTurns.delete(id);
+    }
+  }
+
+  private async executeProgramCommand(
+    savedSessionId: string | undefined,
+    command: ProgramCommand,
+    settings: ChatHistoryConnection['settings'],
+    route: TaskRoute | undefined,
+    signal: AbortSignal,
+    progress: (text: string, attempt: number) => void,
+    progressFromRecord: (record: ProgramGenerationRecord) => void,
+  ): Promise<WorkspaceReply> {
+    switch (command.kind) {
+      case 'generate':
+        return this.generateProgramCommand(
+          savedSessionId,
+          command.instruction,
+          settings,
+          route,
+          signal,
+          progress,
+          progressFromRecord,
+        );
+      case 'show':
+      case 'status':
+        return this.showProgramCommand(command.id, settings);
+      case 'list':
+        return this.listProgramCommand(command.limit, settings);
+      case 'apply':
+        return this.applyProgramCommand(command.id, settings);
+      case 'reject':
+        return this.rejectProgramCommand(command.id, settings);
+      case 'cancel':
+        return this.cancelProgramCommand(command.id, settings);
+    }
+  }
+
+  private async generateProgramCommand(
+    savedSessionId: string | undefined,
+    instruction: string | undefined,
+    settings: ChatHistoryConnection['settings'],
+    route: TaskRoute | undefined,
+    signal: AbortSignal,
+    progress: (text: string, attempt: number) => void,
+    progressFromRecord: (record: ProgramGenerationRecord) => void,
+  ): Promise<WorkspaceReply> {
+    if (route === undefined) throw new WorkspaceSendError('route', WORKSPACE_ROUTE_REASON);
+    const deadlineMs = this.now() + this.programMaxWallMs;
+    const source =
+      savedSessionId === undefined
+        ? { kind: 'goal' as const, text: instruction ?? '' }
+        : { kind: 'chat' as const, sessionId: savedSessionId };
+    const request: ProgramGenerationRequest = {
+      source,
+      ...(savedSessionId !== undefined && instruction !== undefined ? { instruction } : {}),
+      route,
+      idempotencyKey: this.nextProgramIdempotencyKey(),
+      budget: { maxWallMs: this.programMaxWallMs },
+      deadlineAt: new Date(deadlineMs).toISOString(),
+    };
+    progress('Generating program...', 0);
+    const record = await runProgramGeneration(settings, request, {
+      signal,
+      deadlineAt: request.deadlineAt,
+      now: this.now,
+      ...(this.programSleep === undefined ? {} : { sleep: this.programSleep }),
+      ...(this.programPollBackoff === undefined ? {} : { backoff: this.programPollBackoff }),
+      onSubmitted: progressFromRecord,
+      onStatus: progressFromRecord,
+    });
+    return { text: formatProgramGeneration(record) };
+  }
+
+  private async showProgramCommand(
+    generationId: string | undefined,
+    settings: ChatHistoryConnection['settings'],
+  ): Promise<WorkspaceReply> {
+    if (generationId !== undefined) {
+      return this.runProgramAction(() => settings.getProgramGeneration(generationId), generationId);
+    }
+    const { generations } = await settings.listProgramGenerations(1);
+    const latest = generations[0];
+    if (latest === undefined) return { text: 'No program generations yet.' };
+    return { text: formatProgramGeneration(latest) };
+  }
+
+  private async listProgramCommand(
+    limit: number,
+    settings: ChatHistoryConnection['settings'],
+  ): Promise<WorkspaceReply> {
+    const { generations } = await settings.listProgramGenerations(limit);
+    return { text: formatProgramGenerationList(generations) };
+  }
+
+  private async latestProgramId(
+    settings: ChatHistoryConnection['settings'],
+    matches: (record: ProgramGenerationRecord) => boolean,
+  ): Promise<string | undefined> {
+    const { generations } = await settings.listProgramGenerations(50);
+    return generations.find(matches)?.id;
+  }
+
+  private async runProgramAction(
+    action: () => Promise<ProgramGenerationRecord>,
+    generationId: string,
+  ): Promise<WorkspaceReply> {
+    try {
+      const record = await action();
+      return { text: formatProgramGeneration(record) };
+    } catch (error) {
+      if (errorCode(error) === 'not_found') {
+        return { text: formatProgramNotFound(generationId) };
+      }
+      throw error;
+    }
+  }
+
+  private async applyProgramCommand(
+    generationId: string | undefined,
+    settings: ChatHistoryConnection['settings'],
+  ): Promise<WorkspaceReply> {
+    const target =
+      generationId ?? (await this.latestProgramId(settings, (record) => record.status === 'ready'));
+    if (target === undefined) return { text: formatNoReadyProgramGeneration('apply') };
+    try {
+      const record = await settings.applyProgramGeneration(target);
+      return {
+        text: formatProgramGeneration(record),
+        ...(record.status === 'applied' ? { programApplied: true } : {}),
+      };
+    } catch (error) {
+      if (errorCode(error) === 'not_found') {
+        return { text: formatProgramNotFound(target) };
+      }
+      throw error;
+    }
+  }
+
+  private async rejectProgramCommand(
+    generationId: string | undefined,
+    settings: ChatHistoryConnection['settings'],
+  ): Promise<WorkspaceReply> {
+    const target =
+      generationId ?? (await this.latestProgramId(settings, (record) => record.status === 'ready'));
+    if (target === undefined) return { text: formatNoReadyProgramGeneration('reject') };
+    return this.runProgramAction(() => settings.rejectProgramGeneration(target), target);
+  }
+
+  private async cancelProgramCommand(
+    generationId: string | undefined,
+    settings: ChatHistoryConnection['settings'],
+  ): Promise<WorkspaceReply> {
+    const target =
+      generationId ??
+      (await this.latestProgramId(
+        settings,
+        (record) => record.status === 'queued' || record.status === 'running',
+      ));
+    if (target === undefined) return { text: formatNoActiveProgramGeneration() };
+    return this.runProgramAction(() => settings.cancelProgramGeneration(target), target);
+  }
+
   private prepareSavedRequest(
     sessionId: string,
     metadata: WorkspaceSendTurn,
@@ -725,7 +1169,7 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
     }
     // Only an unchanged shell retry has the same message ids. Replay the exact wire request,
     // even if the live model selection or creation state changed after a lost response.
-    const { learnerMessageId, assistantMessageId, create, goal } = metadata;
+    const { learnerMessageId, assistantMessageId, create, goal, tutor } = metadata;
     const attemptKey = JSON.stringify([sessionId, learnerMessageId, assistantMessageId]);
     const prior = this.savedRequests.get(attemptKey);
     if (prior) return { attemptKey, request: prior };
@@ -742,6 +1186,17 @@ export class DaemonChatWorkspaceSource implements WorkspaceSource {
         create,
         modelId: encodeLlmRouteId(route.configId, route.model),
         ...(goal === undefined ? {} : { goal }),
+        ...(tutor === undefined
+          ? {}
+          : {
+              tutor: {
+                intent: tutor.intent,
+                ...(tutor.stepId === undefined ? {} : { stepId: tutor.stepId }),
+                ...(tutor.revision === undefined ? {} : { revision: tutor.revision }),
+                ...(tutor.operationId === undefined ? {} : { operationId: tutor.operationId }),
+                ...(tutor.widgets === undefined ? {} : { widgets: [...tutor.widgets] }),
+              },
+            }),
       },
       idempotencyKey: turnId,
       budget: { maxWallMs: this.maxWallMs },

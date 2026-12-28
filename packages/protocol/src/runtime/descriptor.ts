@@ -4,7 +4,7 @@
 
 import type { SyncErrorEnvelope } from '../sync/descriptor.js';
 
-export const RUNTIME_PROTOCOL_VERSION = 2;
+export const RUNTIME_PROTOCOL_VERSION = 7;
 
 export type RuntimeProtocolVersion = typeof RUNTIME_PROTOCOL_VERSION;
 

@@ -384,6 +384,102 @@ describe('learning journal persistence and local writes', () => {
     expect(accepted.seq).toBe(1);
     expect(accepted.syncId).toBe(1);
   });
+
+  test('reads legacy and v2 program.applied records and rejects malformed program events', async () => {
+    const programEvent: LearningJournalEvent = {
+      type: 'program.applied',
+      payload: {
+        program: 'frontend-interview',
+        digest: 'b'.repeat(64),
+        concepts: [
+          { id: 'scope', title: 'Lexical scope', topic: 'javascript', prerequisites: [] },
+          { id: 'closures', title: 'Closures', topic: 'general', prerequisites: ['scope'] },
+        ],
+      },
+    };
+    const legacyDir = await tempDataDir();
+    const legacyLine = JSON.stringify({
+      schemaVersion: 1,
+      seq: 1,
+      recordedAt: iso(t0),
+      ...programEvent,
+    });
+    await writeJournal(legacyDir, `${legacyLine}\n`);
+    const legacy = await new LearningJournal({ dataDir: legacyDir }).load();
+    expect(legacy.entries).toHaveLength(1);
+    expect(legacy.entries[0]).toMatchObject({
+      schemaVersion: 1,
+      outcome: 'legacy',
+      events: [programEvent],
+    });
+    expect(legacy.events[0]).toMatchObject({
+      schemaVersion: 1,
+      seq: 1,
+      recordedAt: iso(t0),
+      ...programEvent,
+    });
+
+    const v2Dir = await tempDataDir();
+    const journal = new LearningJournal({ dataDir: v2Dir, now: () => t0 });
+    const record = acceptedOutcome(
+      await journal.commitMutation({
+        receipt: identity(1),
+        events: [programEvent],
+        syncId: 1,
+      }),
+    );
+    const reloaded = await new LearningJournal({ dataDir: v2Dir }).load();
+    expect(reloaded.entries).toEqual([record]);
+    expect(reloaded.events).toEqual([
+      { schemaVersion: 1, seq: 1, recordedAt: iso(t0), ...programEvent },
+    ]);
+
+    const malformedDir = await tempDataDir();
+    const malformedProgram = JSON.stringify({
+      schemaVersion: 1,
+      seq: 1,
+      recordedAt: iso(t0),
+      type: 'program.applied',
+      payload: {
+        program: 'frontend-interview',
+        digest: 'not-a-digest',
+        concepts: [],
+      },
+    });
+    await writeJournal(malformedDir, `${malformedProgram}\n`);
+    await expect(new LearningJournal({ dataDir: malformedDir }).load()).rejects.toMatchObject({
+      code: 'malformed',
+    });
+
+    const unknownDir = await tempDataDir();
+    const unknownEvent = JSON.stringify({
+      schemaVersion: 1,
+      seq: 1,
+      recordedAt: iso(t0),
+      type: 'program.deleted',
+      payload: { program: 'frontend-interview' },
+    });
+    await writeJournal(unknownDir, `${unknownEvent}\n`);
+    await expect(new LearningJournal({ dataDir: unknownDir }).load()).rejects.toMatchObject({
+      code: 'malformed',
+    });
+
+    const newerDir = await tempDataDir();
+    const newer = {
+      schemaVersion: LEARNING_JOURNAL_SCHEMA_VERSION + 1,
+      seq: 1,
+      recordedAt: iso(t0),
+      outcome: 'accepted',
+      events: [programEvent],
+      syncId: 1,
+      maxSyncId: 1,
+      receipt: null,
+    };
+    await writeJournal(newerDir, `${JSON.stringify(newer)}\n`);
+    await expect(new LearningJournal({ dataDir: newerDir }).load()).rejects.toBeInstanceOf(
+      LearningSchemaError,
+    );
+  });
 });
 
 describe('durable receipts and atomic acceptance', () => {

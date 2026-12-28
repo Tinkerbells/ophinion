@@ -4,7 +4,7 @@
 
 ### Requirement: Persisted chat history
 
-Chat sessions and transcripts SHALL persist in the daemon, and reloading the app SHALL restore the saved session list and committed turns. Empty sessions, unsent drafts and local attachments MUST remain window-only and MUST NOT be presented as saved history. History that cannot be loaded MUST show a safe failure rather than an empty saved transcript.
+Chat sessions and transcripts SHALL persist in the daemon, and reloading the app SHALL restore the saved session list, committed turns and learning steps. Empty sessions, unsent drafts and local attachments MUST remain window-only and MUST NOT be presented as saved history. History that cannot be loaded MUST show a safe failure rather than an empty saved transcript.
 
 #### Scenario: Reload restores saved history
 
@@ -32,7 +32,12 @@ Chat sessions and transcripts SHALL persist in the daemon, and reloading the app
 
 ### Requirement: Restored session selection
 
-A restored session SHALL use its saved model and reasoning selection for later turns when that model is available. When the saved model is unavailable, the session MUST remain readable, identify the selection as unavailable with a safe reason, and block sending until another usable model is selected.
+A restored session SHALL use its saved model and reasoning selection for later turns when that model is available. When the saved model is unavailable, the session MUST remain readable, identify the selection as unavailable with a safe reason, and block model requests until another usable model is selected. Manual study MUST remain available with a missing or absent model.
+
+#### Scenario: No saved model
+
+- **WHEN** a learner restores a session saved by a learning step without a model
+- **THEN** the learner can resume and assess that step without configuring a provider
 
 #### Scenario: Restored selection is used
 
@@ -44,7 +49,7 @@ A restored session SHALL use its saved model and reasoning selection for later t
 
 - **GIVEN** a saved session selected a model whose provider was removed or disabled
 - **WHEN** the session is restored
-- **THEN** the transcript remains readable and the composer identifies the model as unavailable and blocks sending
+- **THEN** the transcript remains readable and the composer identifies the model as unavailable and blocks only model requests
 
 ### Requirement: Saved session fork and deletion
 

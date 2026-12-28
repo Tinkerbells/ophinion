@@ -19,6 +19,7 @@ import {
   chooseModel,
   newChatSession,
   openDestination,
+  catalogModelLabel,
   openSidebar,
   reconnectChat,
   sendMessage,
@@ -103,8 +104,8 @@ test('Models connection states, provider CRUD, secret presence, test/refresh and
 
   // Refresh discovers the provider catalog through the real adapter.
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
-  await expect(page.getByText('Beta Model', { exact: true })).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
+  await expect(catalogModelLabel(page, 'Beta Model')).toBeVisible();
   await expect(row).toContainText('OpenAI-compatible API · 2 models');
   await expect(row).toContainText('Ready');
   await expect
@@ -130,8 +131,8 @@ test('Models connection states, provider CRUD, secret presence, test/refresh and
   provider.modelsMode = 'fail';
   await page.getByRole('button', { name: 'Test', exact: true }).click();
   await expect(row).toContainText('Unreachable');
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
-  await expect(page.getByText('Beta Model', { exact: true })).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
+  await expect(catalogModelLabel(page, 'Beta Model')).toBeVisible();
   await expect(
     page.getByRole('alert').filter({ hasText: 'OpenAI-compatible returned HTTP 500' }),
   ).toBeVisible();
@@ -141,7 +142,7 @@ test('Models connection states, provider CRUD, secret presence, test/refresh and
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(row).toContainText('Ready');
   await expect(row).toContainText('2 models');
-  await expect(page.getByText('Alpha Model', { exact: true })).toBeVisible();
+  await expect(catalogModelLabel(page, 'Alpha Model')).toBeVisible();
 
   // Invalid edit shows a field-specific error and preserves the previous valid configuration.
   await page.getByRole('button', { name: 'Edit', exact: true }).click();

@@ -31,7 +31,9 @@ vi.mock('@ophinion/ui', async () => {
   const safeReason = await import('../../../../packages/ui/src/components/ui/shell/safe-reason');
   const attachmentUri =
     await import('../../../../packages/ui/src/components/ui/shell/composer-attachment-uri');
-  return { ...registry, ...safeReason, ...attachmentUri };
+  const slashCommands =
+    await import('../../../../packages/ui/src/components/ui/shell/slash-commands');
+  return { ...registry, ...safeReason, ...attachmentUri, ...slashCommands };
 });
 
 interface Submission {
@@ -313,6 +315,46 @@ describe('ShellModel', () => {
     });
     expect(shell.activeSendError).toBeNull();
     expect(shell.activeDraft).toBe('');
+  });
+
+  test('starts goal-sourced /program from home and requires a goal for an empty command', async () => {
+    const source = new FakeSource();
+    const shell = new ShellModel(source);
+    shell.updateModelCatalog([READY_MODEL, SECOND_MODEL]);
+    shell.setHomeDraft('/program');
+    await shell.send();
+    expect(shell.sessions).toEqual([]);
+    expect(shell.activeSessionId).toBeNull();
+    expect(source.sent).toEqual([]);
+    expect(shell.homeDraft).toBe('/program');
+    expect(shell.homeCommandError).toContain('Describe the learning goal');
+
+    shell.setHomeDraft('/program focus on interview fundamentals');
+    expect(shell.homeCommandError).toBeNull();
+    await shell.send();
+    expect(shell.homeCommandError).toBeNull();
+    expect(source.sent).toHaveLength(1);
+    expect(source.sent[0]?.text).toBe('/program focus on interview fundamentals');
+    expect(shell.activeSessionId).toBe('local-session-1');
+    expect(shell.homeDraft).toBe('');
+
+    const secondSource = new FakeSource();
+    const secondShell = new ShellModel(secondSource);
+    secondShell.updateModelCatalog([READY_MODEL, SECOND_MODEL]);
+    secondShell.setHomeDraft('/program');
+    await secondShell.send();
+    expect(secondShell.homeCommandError).not.toBeNull();
+    secondShell.selectHomeModel({ modelId: SECOND_MODEL.id });
+    expect(secondShell.homeCommandError).toBeNull();
+    secondShell.setHomeDraft('/program');
+    await secondShell.send();
+    expect(secondShell.homeCommandError).not.toBeNull();
+    secondShell.setHomeDraft('/unknown topic');
+    expect(secondShell.homeCommandError).toBeNull();
+    await secondShell.send();
+    expect(secondSource.sent).toHaveLength(1);
+    expect(secondSource.sent[0]?.text).toBe('/unknown topic');
+    expect(secondShell.homeCommandError).toBeNull();
   });
 
   test('keeps home draft and selection transient until a valid submit', async () => {

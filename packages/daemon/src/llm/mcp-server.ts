@@ -9,8 +9,10 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
   ErrorCode,
+  LATEST_PROTOCOL_VERSION,
   ListToolsRequestSchema,
   McpError,
+  SUPPORTED_PROTOCOL_VERSIONS,
   type CallToolResult,
   type Implementation,
   type Tool,
@@ -293,9 +295,10 @@ function convertJsonValue(
 }
 
 interface ParsedJsonRpcRequest {
-  id: string | number;
+  id: McpJsonRpcId;
   method: string;
   params: Record<string, unknown> | undefined;
+  notification?: true;
 }
 
 type ParseResult =
@@ -316,18 +319,20 @@ function parseJsonRpcBody(body: unknown): ParseResult {
   if (parsed.jsonrpc !== '2.0') {
     return { ok: false, code: ErrorCode.InvalidRequest, message: 'Invalid Request' };
   }
-  const id = parsed.id;
-  if (
-    (typeof id !== 'string' && typeof id !== 'number') ||
-    (typeof id === 'number' && !Number.isFinite(id)) ||
-    (typeof id === 'string' && id.length > LLM_ID_MAX_LENGTH)
-  ) {
-    return { ok: false, code: ErrorCode.InvalidRequest, message: 'Invalid Request' };
-  }
   if (
     typeof parsed.method !== 'string' ||
     parsed.method.length < 1 ||
     parsed.method.length > LLM_ID_MAX_LENGTH
+  ) {
+    return { ok: false, code: ErrorCode.InvalidRequest, message: 'Invalid Request' };
+  }
+  const notification = parsed.id === undefined && parsed.method.startsWith('notifications/');
+  const id = parsed.id;
+  if (
+    !notification &&
+    ((typeof id !== 'string' && typeof id !== 'number') ||
+      (typeof id === 'number' && !Number.isFinite(id)) ||
+      (typeof id === 'string' && id.length > LLM_ID_MAX_LENGTH))
   ) {
     return { ok: false, code: ErrorCode.InvalidRequest, message: 'Invalid Request' };
   }
@@ -337,7 +342,12 @@ function parseJsonRpcBody(body: unknown): ParseResult {
   }
   return {
     ok: true,
-    request: { id, method: parsed.method, params: params as Record<string, unknown> | undefined },
+    request: {
+      id: notification ? null : (id as string | number),
+      method: parsed.method,
+      params: params as Record<string, unknown> | undefined,
+      ...(notification ? { notification: true as const } : {}),
+    },
   };
 }
 
@@ -777,6 +787,32 @@ export class TaskMcpEndpoint {
     }
   }
 
+  private handleInitialize(
+    id: McpJsonRpcId,
+    params: Record<string, unknown> | undefined,
+  ): McpHttpResponse {
+    const requested = params?.protocolVersion;
+    if (requested !== undefined && (typeof requested !== 'string' || requested.length > 64)) {
+      return {
+        status: 200,
+        body: jsonRpcError(id, ErrorCode.InvalidParams, 'Invalid params'),
+      };
+    }
+    const protocolVersion =
+      requested !== undefined &&
+      (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+        ? requested
+        : LATEST_PROTOCOL_VERSION;
+    return {
+      status: 200,
+      body: jsonRpcSuccess(id, {
+        protocolVersion,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'ophinion-task-tools', version: '1.0.0' },
+      }),
+    };
+  }
+
   private handleToolsList(
     session: SessionState,
     id: McpJsonRpcId,
@@ -835,7 +871,12 @@ export class TaskMcpEndpoint {
       return { status: 400, body: jsonRpcError(null, parsed.code, parsed.message) };
     }
     const { id, method, params } = parsed.request;
+    if (parsed.request.notification === true) {
+      // JSON-RPC notifications such as notifications/initialized need no response body.
+      return { status: 202, body: jsonRpcSuccess(null, {}) };
+    }
     try {
+      if (method === 'initialize') return this.handleInitialize(id, params);
       if (method === 'tools/list') return this.handleToolsList(session, id, params);
       if (method === 'tools/call') {
         return await this.handleToolsCall(session, id, params, request.signal);

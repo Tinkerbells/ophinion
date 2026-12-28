@@ -338,6 +338,28 @@ describe('metadata-driven provider form', () => {
     expect(built.config.settings).not.toHaveProperty('proxy');
   });
 
+  test('enables provider tools explicitly while preserving disabled tools', () => {
+    const draft = {
+      ...initialProviderFormDraft(BASE_CONFIG, OMP_METADATA),
+      allowProviderTools: true,
+    };
+    const built = buildProviderFormConfig({
+      draft,
+      metadata: OMP_METADATA,
+      existing: BASE_CONFIG,
+      secretPresence: {},
+    });
+    expect(built.fieldErrors).toEqual({});
+    expect(built.config.tools).toEqual({ enabled: true, disabledTools: ['shell'] });
+    const fresh = buildProviderFormConfig({
+      draft: { ...initialProviderFormDraft(null, OMP_METADATA, 'omp-new'), label: 'New' },
+      metadata: OMP_METADATA,
+      existing: null,
+      secretPresence: {},
+    });
+    expect(fresh.config.tools).toEqual({ enabled: false, disabledTools: [] });
+  });
+
   test('reports field-specific errors for required, number and select values', () => {
     const draft = {
       ...initialProviderFormDraft(null, OMP_METADATA, 'omp-2'),

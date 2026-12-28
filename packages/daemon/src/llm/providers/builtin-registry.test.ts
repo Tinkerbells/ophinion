@@ -181,6 +181,7 @@ describe('built-in harness model discovery', () => {
     expect(port.spawns.map((spawn) => spawn.args)).toEqual([
       ['--version'],
       ['models', '--json', '--no-extensions'],
+      ['--help'],
     ]);
     for (const spawn of port.spawns) expect(spawn.child.stdin.writes).toEqual([]);
 

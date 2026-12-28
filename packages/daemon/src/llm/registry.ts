@@ -1118,6 +1118,9 @@ export function deriveProviderCapabilities(
     toolCalling,
     harnessTools,
     coreMcpTools,
+    ...(coreMcpTools && harnessTools && base.isolatedMcpTools === true
+      ? { isolatedMcpTools: true }
+      : {}),
     webTools,
     toolCategories,
     permissionTiers,
@@ -1748,6 +1751,11 @@ export class ProviderRegistry {
       this.restoreCachedState(next, fingerprint);
     }
     return cloneConfig(next);
+  }
+
+  /** Stable endpoint identity for consent checks; never includes secrets or model curation. */
+  getFingerprint(configId: string): string | undefined {
+    return this.fingerprints.get(configId);
   }
 
   getConfig(configId: string): ProviderConfig | null {

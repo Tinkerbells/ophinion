@@ -361,7 +361,7 @@ describe('ProviderSnapshotCache persistence', () => {
     });
   });
 
-  test('round-trips reasoningStream and rejects malformed persisted capability values', async () => {
+  test('round-trips reasoningStream and isolatedMcpTools and rejects malformed persisted values', async () => {
     const entryBase = {
       fingerprint: 'fingerprint',
       status: { state: 'ready' as const },
@@ -381,6 +381,16 @@ describe('ProviderSnapshotCache persistence', () => {
       ...entryBase,
       configId: 'cfg-absent',
     });
+    cache.put({
+      ...entryBase,
+      configId: 'cfg-isolated',
+      capabilities: { ...CAPABILITIES, isolatedMcpTools: true },
+    });
+    cache.put({
+      ...entryBase,
+      configId: 'cfg-isolated-false',
+      capabilities: { ...CAPABILITIES, isolatedMcpTools: false },
+    });
     await cache.flush();
 
     const restored = new ProviderSnapshotCache({ dataDir });
@@ -388,6 +398,13 @@ describe('ProviderSnapshotCache persistence', () => {
     expect(restored.get('cfg-reasoning', 'fingerprint')?.capabilities.reasoningStream).toBe(true);
     expect(restored.get('cfg-absent', 'fingerprint')?.capabilities).not.toHaveProperty(
       'reasoningStream',
+    );
+    expect(restored.get('cfg-absent', 'fingerprint')?.capabilities).not.toHaveProperty(
+      'isolatedMcpTools',
+    );
+    expect(restored.get('cfg-isolated', 'fingerprint')?.capabilities.isolatedMcpTools).toBe(true);
+    expect(restored.get('cfg-isolated-false', 'fingerprint')?.capabilities.isolatedMcpTools).toBe(
+      false,
     );
 
     await writeFile(
@@ -399,6 +416,11 @@ describe('ProviderSnapshotCache persistence', () => {
             ...entryBase,
             configId: 'cfg-bad',
             capabilities: { ...CAPABILITIES, reasoningStream: 'yes' },
+          },
+          {
+            ...entryBase,
+            configId: 'cfg-bad-isolated',
+            capabilities: { ...CAPABILITIES, isolatedMcpTools: 'yes' },
           },
         ],
       }),

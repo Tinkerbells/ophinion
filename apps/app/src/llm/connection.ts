@@ -69,7 +69,21 @@ export interface ChatHistoryConnection {
   readonly identity: string;
   readonly settings: Pick<
     LlmSettingsClient,
-    'updateChatSession' | 'forkChatSession' | 'deleteChatSession'
+    | 'updateChatSession'
+    | 'forkChatSession'
+    | 'deleteChatSession'
+    | 'submitProgramGeneration'
+    | 'getProgramGeneration'
+    | 'listProgramGenerations'
+    | 'cancelProgramGeneration'
+    | 'applyProgramGeneration'
+    | 'rejectProgramGeneration'
+    | 'studyAction'
+    | 'exerciseAction'
+    | 'getActiveStudyStep'
+    | 'tutorProgramAction'
+    | 'getTutorAccess'
+    | 'setTutorAccess'
   >;
   openSessions(): ChatHistoryStream<ChatSessionsSnapshot>;
   openTranscript(sessionId: string): ChatHistoryStream<ChatTranscriptSnapshot>;
@@ -96,6 +110,10 @@ export interface LlmConnectionHandle {
   readonly settings: LlmSettingsCommands | null;
   readonly chatHistory?: ChatHistoryConnection | null;
   readonly isConnected: boolean;
+  /** Direct session host while connected or reconnecting; desktop callers use the shared host. */
+  readonly syncHost?: WebSocketSyncHost | null;
+  /** Assignable guard: returns false while a learning write must block endpoint changes. */
+  canChangeConnection?: (() => boolean) | undefined;
   /** Opens the ephemeral live content stream for one daemon task when connected. */
   openTaskContent?(taskId: string): TaskContentStream | null;
   addChangeListener(listener: () => void): () => void;
@@ -118,6 +136,8 @@ export interface LlmConnectionOptions {
   readonly createHost?: (
     options: ConstructorParameters<typeof WebSocketSyncHost>[0],
   ) => WebSocketSyncHost;
+  /** Refuses endpoint changes while a learning write is pending. */
+  readonly canChangeConnection?: () => boolean;
 }
 
 interface InternalSession {
@@ -192,6 +212,7 @@ export class LlmConnection implements LlmConnectionHandle {
   private readonly onError: ((error: unknown, context: string) => void) | undefined;
   private readonly hostFactory:
     ((options: ConstructorParameters<typeof WebSocketSyncHost>[0]) => WebSocketSyncHost) | null;
+  canChangeConnection: (() => boolean) | undefined;
   private readonly listeners = new Set<() => void>();
   private generationCounter = 0;
   private clearEpochValue = 0;
@@ -212,6 +233,7 @@ export class LlmConnection implements LlmConnectionHandle {
     this.backoff = options.backoff;
     this.onError = options.onError;
     this.hostFactory = options.createHost ?? null;
+    this.canChangeConnection = options.canChangeConnection;
     this.currentStatus = this.desktop ? 'connecting' : 'disconnected';
     this.restoringCache = this.storage !== undefined;
     if (this.storage !== undefined) void this.restoreRememberedCache();
@@ -275,6 +297,12 @@ export class LlmConnection implements LlmConnectionHandle {
     return this.currentStatus === 'ready' && this.session !== null && !this.session.disposed;
   }
 
+  /** Direct session host while connected or reconnecting; desktop callers use the shared host. */
+  get syncHost(): WebSocketSyncHost | null {
+    if (this.currentStatus !== 'ready' && this.currentStatus !== 'reconnecting') return null;
+    return this.directHost;
+  }
+
   openTaskContent(taskId: string): TaskContentStream | null {
     const session = this.session;
     if (session === null || session.disposed || session.offline || !this.isConnected) {
@@ -315,6 +343,7 @@ export class LlmConnection implements LlmConnectionHandle {
   }
 
   connect(endpoint: string, token: string): void {
+    this.assertCanChangeConnection();
     if (this.desktop) {
       this.resetPreservingOffline();
       this.updateStatus('error', DESKTOP_EXPLICIT_CONNECT_ERROR, true);
@@ -352,6 +381,7 @@ export class LlmConnection implements LlmConnectionHandle {
   }
 
   disconnect(): void {
+    if (!this.disposed) this.assertCanChangeConnection();
     this.stopShared();
     this.resetForNewConnection();
     this.updateStatus('disconnected', null, true);
@@ -365,6 +395,12 @@ export class LlmConnection implements LlmConnectionHandle {
   redact(text: string): string {
     const token = this.session?.token ?? this.directToken;
     return sanitizeLlmDiagnostic(text, token, 240) ?? '';
+  }
+
+  private assertCanChangeConnection(): void {
+    if (this.canChangeConnection?.() === false) {
+      throw new Error('Wait for the pending save to finish before disconnecting.');
+    }
   }
 
   private resetForNewConnection(): void {

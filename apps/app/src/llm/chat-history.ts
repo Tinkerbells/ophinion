@@ -12,6 +12,8 @@ import type { ChatHistoryConnection } from './connection';
 export function workspaceSession({
   session,
   messages,
+  activeStep,
+  program,
   hasOlder,
 }: ChatTranscriptSnapshot): WorkspaceSession {
   return {
@@ -19,6 +21,8 @@ export function workspaceSession({
     title: session.title,
     summary: session,
     messages,
+    ...(activeStep !== undefined ? { activeStep } : {}),
+    ...(program !== undefined ? { program } : {}),
     hasOlder,
     ...(session.contextUsedTokens !== undefined
       ? { contextUsedTokens: session.contextUsedTokens }

@@ -21,6 +21,7 @@ import {
 
 const WS_SCHEME = 'ws';
 const DEFAULT_URL = `${WS_SCHEME}://127.0.0.1/runtime`;
+const RETIRED_V2_PROTOCOL_VERSION = 2;
 
 const flush = async (turns = 10): Promise<void> => {
   for (let index = 0; index < turns; index += 1) await Promise.resolve();
@@ -313,6 +314,67 @@ describe('WebSocketSyncHost', () => {
     host.connect();
     expect(host.status).toBe('connecting');
     expect(sockets).toHaveLength(2);
+    host.dispose();
+  });
+
+  test('handshake refuses a retired v2 welcome and stops reconnect', () => {
+    const { host, sockets, errors, scheduler } = createHarness();
+    const socket = sockets[0]!;
+    socket.open();
+    const hello = socket.lastJson();
+    socket.emit({
+      type: RUNTIME_WELCOME_TYPE,
+      payload: {
+        requestId: hello.requestId,
+        protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
+        serverVersion: '0.1.0',
+        connectionId: 'conn-v2',
+      },
+    });
+    expect(host.status).toBe('closed');
+    expect(socket.closed).toBe(true);
+    expect(scheduler.pending).toBe(0);
+    expect(errors).toHaveLength(1);
+    const error = errors[0]!.error;
+    expect(error).toBeInstanceOf(SyncRpcError);
+    expect((error as SyncRpcError).envelope).toMatchObject({
+      code: 'unsupported',
+      retryable: false,
+      domainCode: 'protocol_version',
+    });
+    expect(scheduler.runAll()).toBe(0);
+    host.dispose();
+  });
+
+  test('handshake refuses an older v2 daemon protocol error without reconnecting', () => {
+    const { host, sockets, errors, scheduler } = createHarness();
+    const socket = sockets[0]!;
+    socket.open();
+    const requestId = helloRequestId(socket);
+    socket.emit({
+      type: RUNTIME_ERROR_TYPE,
+      payload: {
+        requestId,
+        error: {
+          code: 'unsupported',
+          message: 'Unsupported runtime protocol version',
+          retryable: false,
+          domainCode: 'protocol_version',
+        },
+      },
+    });
+    expect(host.status).toBe('closed');
+    expect(socket.closed).toBe(true);
+    expect(scheduler.pending).toBe(0);
+    expect(errors).toHaveLength(1);
+    const error = errors[0]!.error;
+    expect(error).toBeInstanceOf(SyncRpcError);
+    expect((error as SyncRpcError).envelope).toMatchObject({
+      code: 'unsupported',
+      retryable: false,
+      domainCode: 'protocol_version',
+    });
+    expect(scheduler.runAll()).toBe(0);
     host.dispose();
   });
 

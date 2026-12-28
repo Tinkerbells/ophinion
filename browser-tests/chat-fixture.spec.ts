@@ -435,7 +435,7 @@ test('desktop pointer controls use 32 and 28 unit heights across shell, reading 
   const nav = await openSidebar(page);
   expect(await controlHeight(nav.getByRole('button', { name: 'New session' }))).toBe(28);
   expect(await controlHeight(nav.getByRole('button', { name: 'Search sessions' }))).toBe(28);
-  for (const label of ['Session workspace', 'Practice', 'Settings']) {
+  for (const label of ['Session workspace', 'Graph', 'Settings']) {
     expect(await controlHeight(nav.getByRole('button', { name: label, exact: true }))).toBe(32);
   }
   expect(await controlHeight(nav.locator('[data-testid="session-row-fixture-history"]'))).toBe(32);

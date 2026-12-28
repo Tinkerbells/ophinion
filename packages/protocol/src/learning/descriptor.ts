@@ -2,6 +2,7 @@
 // this module at startup, so it must never import zod or any other runtime module. Wire schemas
 // live in ./schemas.ts.
 
+import type { ProgramConcept, ProgramDocumentInput } from '@ophinion/program';
 import type {
   SyncCollectionDelta,
   SyncCollectionDescriptor,
@@ -15,6 +16,7 @@ export const CONCEPT_UPSERTED_EVENT_TYPE = 'concept.upserted';
 export const CONCEPT_PREREQUISITES_SET_EVENT_TYPE = 'concept.prerequisites_set';
 export const CONCEPT_REMOVED_EVENT_TYPE = 'concept.removed';
 export const ATTEMPT_RECORDED_EVENT_TYPE = 'attempt.recorded';
+export const PROGRAM_APPLIED_EVENT_TYPE = 'program.applied';
 
 /** Published learning journal event types. Tuple order is part of the contract. */
 export const LEARNING_EVENT_TYPES = [
@@ -22,6 +24,7 @@ export const LEARNING_EVENT_TYPES = [
   CONCEPT_PREREQUISITES_SET_EVENT_TYPE,
   CONCEPT_REMOVED_EVENT_TYPE,
   ATTEMPT_RECORDED_EVENT_TYPE,
+  PROGRAM_APPLIED_EVENT_TYPE,
 ] as const;
 
 export type LearningEventType = (typeof LEARNING_EVENT_TYPES)[number];
@@ -35,6 +38,9 @@ export const LEARNING_PREREQUISITES_MAX_COUNT = 128;
 export const LEARNING_CONCEPTS_MAX_COUNT = 1024;
 export const LEARNING_ATTEMPT_ID_MAX_LENGTH = 128;
 export const LEARNING_SESSION_ID_MAX_LENGTH = 128;
+export const LEARNING_STUDY_STEP_ID_MAX_LENGTH = 128;
+export const LEARNING_QUESTION_ID_MAX_LENGTH = 128;
+export const LEARNING_CONCEPT_VERSION_MAX_LENGTH = 128;
 export const LEARNING_SELF_EXPLANATION_MAX_LENGTH = 4096;
 export const LEARNING_TIMESTAMP_MAX_LENGTH = 64;
 export const LEARNING_PLAN_DEFAULT_LIMIT = 20;
@@ -53,6 +59,20 @@ export type MasteryState = (typeof MASTERY_STATES)[number];
 
 export const ATTEMPT_MODES = ['diagnostic', 'recall', 'explain', 'code_reading'] as const;
 export type AttemptMode = (typeof ATTEMPT_MODES)[number];
+
+export const EXERCISE_FORMATS = ['answer', 'choice', 'multiChoice', 'ordering'] as const;
+export type ExerciseFormat = (typeof EXERCISE_FORMATS)[number];
+
+export const EXERCISE_ASSISTANCE_LEVELS = ['none', 'hint', 'scaffold', 'revealed'] as const;
+export type ExerciseAssistance = (typeof EXERCISE_ASSISTANCE_LEVELS)[number];
+
+/** Pinned exercise provenance carried only on confirmed study attempts. */
+export interface ExerciseEvidence {
+  questionId: string;
+  questionRevision: number;
+  format: ExerciseFormat;
+  assistance: ExerciseAssistance;
+}
 
 export const ATTEMPT_OUTCOMES = ['correct', 'partial', 'incorrect'] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
@@ -121,6 +141,13 @@ export interface RecordAttemptIntent {
 
 export type LearningAttemptsIntent = RecordAttemptIntent;
 
+export interface ApplyProgramIntent {
+  kind: 'applyProgram';
+  document: ProgramDocumentInput;
+}
+
+export type LearningProgramIntent = ApplyProgramIntent;
+
 // ---------------------------------------------------------------------------
 // Journal contracts
 // ---------------------------------------------------------------------------
@@ -147,6 +174,12 @@ export interface AttemptRecordedPayload {
   sessionId?: string;
   selfExplanation?: string;
   answeredAt?: string;
+  /** Durable learning-step identity when this attempt confirms a step; all three appear together. */
+  stepId?: string;
+  stepRevision?: number;
+  conceptVersion?: string;
+  /** Optional exercise provenance supplied only through internal step confirmation. */
+  exercise?: ExerciseEvidence;
 }
 
 export interface ConceptUpsertedEvent {
@@ -169,8 +202,24 @@ export interface AttemptRecordedEvent {
   payload: AttemptRecordedPayload;
 }
 
+/** Canonical program representation stored in the journal; provenance timestamp is on the record. */
+export interface ProgramAppliedPayload {
+  program: string;
+  digest: string;
+  concepts: ProgramConcept[];
+}
+
+export interface ProgramAppliedEvent {
+  type: typeof PROGRAM_APPLIED_EVENT_TYPE;
+  payload: ProgramAppliedPayload;
+}
+
 export type LearningJournalEvent =
-  ConceptUpsertedEvent | ConceptPrerequisitesSetEvent | ConceptRemovedEvent | AttemptRecordedEvent;
+  | ConceptUpsertedEvent
+  | ConceptPrerequisitesSetEvent
+  | ConceptRemovedEvent
+  | AttemptRecordedEvent
+  | ProgramAppliedEvent;
 
 export type LearningJournalRecord = LearningJournalEvent & {
   schemaVersion: typeof LEARNING_SCHEMA_VERSION;
@@ -294,6 +343,17 @@ export const learningAttemptsTransaction: SyncTransactionDescriptor<
   key: () => LEARNING_SYNC_KEY,
 };
 
+export const learningProgramTransaction: SyncTransactionDescriptor<
+  'learning.program',
+  LearningSyncArgs,
+  LearningProgramIntent
+> = {
+  prefix: 'learning.program',
+  requestType: 'learning.program.transaction.request',
+  responseType: 'learning.program.transaction.response',
+  key: () => LEARNING_SYNC_KEY,
+};
+
 export const learningSyncResources = {
   resources: {
     graph: learningGraph,
@@ -302,5 +362,6 @@ export const learningSyncResources = {
   transactions: {
     graph: learningGraphTransaction,
     attempts: learningAttemptsTransaction,
+    program: learningProgramTransaction,
   },
 } as const;

@@ -20,6 +20,12 @@ import { DaemonChatWorkspaceSource } from './chat-source';
 import { REMEMBERED_DAEMON_ID_KEY, rememberDaemonId } from './daemon-identity';
 import { LlmSettingsModel, createLlmConnectionModel } from './model';
 
+vi.mock('@ophinion/ui', async () => {
+  const slashCommands =
+    await import('../../../../packages/ui/src/components/ui/shell/slash-commands');
+  return { ...slashCommands };
+});
+
 const DAEMON_A = 'daemon-identity-aaaaaaaaaaaa';
 const DAEMON_B = 'daemon-identity-bbbbbbbbbbbb';
 const NOW = Date.parse('2026-12-25T00:10:00.000Z');

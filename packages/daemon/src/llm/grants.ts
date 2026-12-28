@@ -12,6 +12,7 @@ import {
   LLM_TOOL_NAME_MAX_LENGTH,
   TOOL_GROUPS,
   type CallerGrant,
+  type ChatTurn,
   type HarnessPermissionTier,
   type TaskToolRequirements,
   type ToolGrants,
@@ -19,6 +20,111 @@ import {
   type ToolSourceGrant,
   type ToolGroupsSettings,
 } from '@ophinion/protocol/llm';
+
+export const TUTOR_TOOL_NAMES = [
+  'learning.get_plan',
+  'learning.get_progress',
+  'learning.get_concept',
+  'learning.get_active_step',
+  'learning.present',
+  'learning.propose_assessment',
+] as const;
+
+/** Widget discovery tools enabled only by an explicit route coreTools array naming both. */
+export const TUTOR_DISCOVERY_TOOL_NAMES = ['ui.search', 'ui.describe'] as const;
+
+const TUTOR_TOOL_LOOKUP: Record<string, true> = {
+  'learning.get_plan': true,
+  'learning.get_progress': true,
+  'learning.get_concept': true,
+  'learning.get_active_step': true,
+  'learning.present': true,
+  'learning.propose_assessment': true,
+  'ui.search': true,
+  'ui.describe': true,
+};
+
+export function isTutorToolName(name: string): boolean {
+  return TUTOR_TOOL_LOOKUP[name] === true;
+}
+
+/** True for the scoped discovery tools that require an explicitly extended route grant. */
+export function isTutorDiscoveryToolName(name: string): boolean {
+  return name === 'ui.search' || name === 'ui.describe';
+}
+
+export function tutorToolWireAlias(name: string): string {
+  const sanitized = name.replace(/[^A-Za-z0-9_-]/g, '_');
+  return `core_${sanitized}`.slice(0, 64);
+}
+
+export function chatHasTutor(chat: ChatTurn | undefined): boolean {
+  return chat !== undefined && 'tutor' in chat && chat.tutor !== undefined;
+}
+
+/** Internal caller used only by durable exercise generation tasks; never client-addressable. */
+export const EXERCISE_GENERATION_CALLER_ID = 'ophinion.exercise-generation';
+
+/** Task purpose for durable exercise generation; always tool-free. */
+export const EXERCISE_GENERATION_PURPOSE = 'exercise-generation';
+
+/** True for chat envelopes (including tutor turns), program generation and exercise generation. */
+export function isToolFreeRequest(request: { chat?: ChatTurn; purpose?: string }): boolean {
+  return (
+    request.chat !== undefined ||
+    request.purpose === 'program-generation' ||
+    request.purpose === EXERCISE_GENERATION_PURPOSE
+  );
+}
+
+export function isTutorChatRequest(
+  input: { chat?: ChatTurn } | { request: { chat?: ChatTurn } },
+): boolean {
+  const chat = 'request' in input ? input.request.chat : input.chat;
+  return chatHasTutor(chat);
+}
+
+/**
+ * Intersects the exact tutor allowlist with explicit core-tool limits and provider exclusions.
+ * Tri-state per-model choice: `undefined` enables discovery only through a route grant limit
+ * (`limits[1]`) naming both; `false` is an explicit model veto even when the route names both;
+ * `true` starts from all eight and intersects the remaining limits. Root policy, `true`, task
+ * caps and inherited limits never add discovery, and it is omitted as a pair if either tool is
+ * missing after all filters.
+ */
+export function narrowTutorToolNames(
+  limits: readonly (boolean | readonly string[] | undefined)[],
+  disabledTools: readonly string[] = [],
+  discoveryGranted?: boolean,
+): string[] {
+  const routeGrants = limits[1];
+  const routeNamesBoth =
+    Array.isArray(routeGrants) &&
+    TUTOR_DISCOVERY_TOOL_NAMES.every((name) => routeGrants.includes(name));
+  const wantsDiscovery =
+    discoveryGranted === false ? false : discoveryGranted === true || routeNamesBoth;
+  let allowed: string[] = wantsDiscovery
+    ? [...TUTOR_TOOL_NAMES, ...TUTOR_DISCOVERY_TOOL_NAMES]
+    : [...TUTOR_TOOL_NAMES];
+  for (const limit of limits) {
+    if (limit === undefined || limit === true) continue;
+    if (limit === false) return [];
+    allowed = allowed.filter((name) => limit.includes(name));
+  }
+  if (disabledTools.length > 0) {
+    const disabled = new Set(disabledTools);
+    allowed = allowed.filter(
+      (name) =>
+        !disabled.has(name) &&
+        !disabled.has(`core:${name}`) &&
+        !disabled.has(tutorToolWireAlias(name)),
+    );
+  }
+  if (wantsDiscovery && TUTOR_DISCOVERY_TOOL_NAMES.some((name) => !allowed.includes(name))) {
+    return allowed.filter((name) => !isTutorDiscoveryToolName(name));
+  }
+  return allowed;
+}
 
 export interface ConsentSettings {
   web: boolean;
@@ -82,6 +188,8 @@ export interface ResolveTaskGrantsInput {
   callerGrants?: readonly CallerGrant[] | undefined;
   /** Force the llm.tools check even when no source is enabled yet. */
   toolsRequired?: boolean | undefined;
+  /** Chat envelopes and program generation never inherit route/task tool grants. */
+  toolFree?: boolean | undefined;
 }
 
 const MAX_GRANT_SOURCES = 256;
@@ -171,11 +279,9 @@ function normalizeSourceGrantMap(value: unknown): Record<string, ToolSourceGrant
 }
 
 function normalizeCoreTools(value: unknown): ToolGrants['coreTools'] {
-  if (value === true) return true;
-  if (!Array.isArray(value)) return undefined;
-  const coreTools = boundedToolList(value);
-  if (coreTools === undefined || coreTools.length === 0) return undefined;
-  return coreTools;
+  // An absent limit permits scoped tutor tools. An explicit empty list must deny them.
+  if (typeof value === 'boolean') return value;
+  return boundedToolList(value);
 }
 
 function normalizeHarnessTier(value: unknown): HarnessPermissionTier | undefined {
@@ -299,14 +405,10 @@ function intersectCoreTools(
   cap: ToolGrants['coreTools'],
 ): ToolGrants['coreTools'] {
   if (base === undefined || cap === undefined) return undefined;
-  if (base === true && cap === true) return true;
-  if (base === true && Array.isArray(cap)) return cap.length > 0 ? cap : undefined;
-  if (Array.isArray(base) && cap === true) return base.length > 0 ? base : undefined;
-  if (Array.isArray(base) && Array.isArray(cap)) {
-    const values = base.filter((name) => cap.includes(name));
-    return values.length > 0 ? values : undefined;
-  }
-  return undefined;
+  if (base === false || cap === false) return false;
+  if (base === true) return cap;
+  if (cap === true) return base;
+  return base.filter((name) => cap.includes(name));
 }
 
 /** Intersects two grant sets; the result never widens either side. */
@@ -658,6 +760,7 @@ export function resolveTaskGrants(input: ResolveTaskGrantsInput): GrantResolutio
   if (input.callerGrants !== undefined && !input.callerGrants.includes('llm.generate')) {
     return failure('caller_generate_denied', 'Caller is not granted llm.generate');
   }
+  if (input.toolFree === true) return { ok: true, effective: {} };
   const gated = gateToolGrants(input.routeGrants, input.groups, input.consents);
   const capped =
     input.taskGrantsCap === undefined
@@ -704,6 +807,7 @@ export interface TaskBindingInput {
   routeKey?: string | undefined;
   requested?: TaskToolRequirements | undefined;
   usesTools: boolean;
+  toolFree?: boolean | undefined;
 }
 
 export interface TaskBinding {
@@ -712,6 +816,7 @@ export interface TaskBinding {
   routeKey?: string;
   requested?: TaskToolRequirements;
   usesTools: boolean;
+  toolFree?: boolean;
   effectiveKey: string;
   effective?: ToolGrants;
 }
@@ -1100,6 +1205,7 @@ export class GrantStore {
     taskId?: string | undefined;
     requested?: TaskToolRequirements | undefined;
     usesTools?: boolean | undefined;
+    toolFree?: boolean | undefined;
   }): GrantResolution {
     const routeGrants = input.routeKey === undefined ? {} : this.getRouteGrants(input.routeKey);
     const taskGrantsCap = input.taskId === undefined ? undefined : this.tasks.get(input.taskId);
@@ -1111,6 +1217,7 @@ export class GrantStore {
       consents: this.consents,
       callerGrants: this.getCallerGrants(input.callerId),
       toolsRequired: input.usesTools,
+      toolFree: input.toolFree,
     });
   }
 
@@ -1127,6 +1234,7 @@ export class GrantStore {
       taskId: input.taskId,
       requested: input.requested,
       usesTools: input.usesTools,
+      toolFree: input.toolFree,
     });
     this.bindings.set(input.taskId, {
       ...input,
@@ -1232,6 +1340,7 @@ export class GrantStore {
       consents: this.consents,
       callerGrants: this.getCallerGrants(binding.callerId),
       toolsRequired: binding.usesTools,
+      toolFree: binding.toolFree,
     });
   }
 
@@ -1324,11 +1433,10 @@ function coreToolsCover(
   superset: ToolGrants['coreTools'],
   subset: ToolGrants['coreTools'],
 ): boolean {
-  if (subset === undefined) return true;
-  if (superset === undefined) return false;
+  if (subset === undefined || subset === false || (Array.isArray(subset) && !subset.length))
+    return true;
   if (superset === true) return true;
-  if (subset === true) return false;
-  if (!Array.isArray(superset) || !Array.isArray(subset)) return false;
+  if (subset === true || !Array.isArray(superset)) return false;
   return subset.every((tool) => superset.includes(tool));
 }
 

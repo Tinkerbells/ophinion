@@ -5,7 +5,18 @@ import type {
   ChatSessionSummary,
   ChatSessionUpdate,
   ChatSessionsSnapshot,
+  ChatTurnTutor,
+  ExerciseAction,
+  ExerciseResult,
+  SetTutorAccessArgs,
+  StudyAction,
+  StudyResult,
+  StudyStep,
   TaskContentSnapshot,
+  TutorAccess,
+  TutorProgram,
+  TutorProgramAction,
+  TutorProgramReview,
 } from '@ophinion/protocol/llm';
 import type {
   ComposerAttachment,
@@ -30,12 +41,18 @@ export interface WorkspaceTurnObserver {
   onStopped?(update: WorkspaceTurnUpdate): void;
 }
 
+export type WorkspaceTutorTurn = Readonly<ChatTurnTutor>;
+
 export interface WorkspaceSession {
   readonly id: string;
   readonly title: string;
   readonly messages: readonly ShellMessage[];
   readonly contextUsedTokens?: number;
   readonly summary?: ChatSessionSummary;
+  /** Authoritative unfinished study step projected with the transcript snapshot. */
+  readonly activeStep?: StudyStep;
+  /** Latest program generation linked to a committed tutor offer. */
+  readonly program?: TutorProgram;
   readonly hasOlder?: boolean;
 }
 
@@ -45,6 +62,7 @@ export interface WorkspaceSendTurn {
   readonly learnerMessageId: string;
   readonly assistantMessageId: string;
   readonly goal?: string;
+  readonly tutor?: WorkspaceTutorTurn;
 }
 
 /** Assistant reply returned by a source that completes a turn; omitted by sources that do not. */
@@ -54,10 +72,14 @@ export interface WorkspaceReply {
   readonly assistantMessageId?: string;
   readonly contextUsedTokens?: number;
   readonly stopped?: boolean;
+  /** False when the reply was produced without creating or updating a daemon chat session. */
+  readonly persisted?: boolean;
+  /** True when `/program apply` confirmed a program; the workspace refreshes learning data. */
+  readonly programApplied?: boolean;
 }
 
 export type WorkspaceSendFailureKind =
-  'provider' | 'grant' | 'route' | 'timeout' | 'budget' | 'busy' | 'cancelled';
+  'provider' | 'grant' | 'route' | 'timeout' | 'budget' | 'busy' | 'cancelled' | 'tutor';
 
 export const WORKSPACE_PROVIDER_REASON =
   'The provider could not complete the reply. Check it in Models and try again.';
@@ -71,6 +93,8 @@ export const WORKSPACE_BUDGET_REASON =
 export const WORKSPACE_BUSY_REASON =
   'Wait for the current response to finish or stop it before sending.';
 export const WORKSPACE_CANCELLED_REASON = 'The reply was stopped.';
+export const WORKSPACE_TUTOR_REASON =
+  'Tutor access is not available for this model. Check Models or continue manually.';
 
 const SAFE_SEND_KINDS: ReadonlySet<WorkspaceSendFailureKind> = new Set([
   'provider',
@@ -80,6 +104,7 @@ const SAFE_SEND_KINDS: ReadonlySet<WorkspaceSendFailureKind> = new Set([
   'budget',
   'busy',
   'cancelled',
+  'tutor',
 ]);
 
 const SAFE_REASON_BY_KIND: Readonly<Record<WorkspaceSendFailureKind, string>> = {
@@ -90,6 +115,7 @@ const SAFE_REASON_BY_KIND: Readonly<Record<WorkspaceSendFailureKind, string>> = 
   budget: WORKSPACE_BUDGET_REASON,
   busy: WORKSPACE_BUSY_REASON,
   cancelled: WORKSPACE_CANCELLED_REASON,
+  tutor: WORKSPACE_TUTOR_REASON,
 };
 
 /**
@@ -136,6 +162,18 @@ export interface WorkspaceSource {
   updateSession?(args: ChatSessionUpdate): Promise<ChatSessionSummary>;
   forkSession?(args: ChatSessionFork): Promise<ChatSessionSummary>;
   deleteSession?(id: string): Promise<void>;
+  /** Study actions are available while the daemon settings client is connected. */
+  readonly studyConnected?: boolean;
+  studyAction?(args: StudyAction): Promise<StudyResult>;
+  getActiveStudyStep?(args: { sessionId?: string }): Promise<StudyResult>;
+  /** Exercise actions are available while the daemon settings client is connected. */
+  readonly exerciseConnected?: boolean;
+  exerciseAction?(args: ExerciseAction): Promise<ExerciseResult>;
+  /** Tutor access and program actions are available while the daemon is connected. */
+  readonly tutorConnected?: boolean;
+  getTutorAccess?(args: { modelId: string }): Promise<TutorAccess>;
+  setTutorAccess?(args: SetTutorAccessArgs): Promise<TutorAccess>;
+  tutorProgramAction?(args: TutorProgramAction): Promise<TutorProgramReview>;
   /**
    * Sends one learner turn. `history` is the session transcript before this turn. Returning a
    * `WorkspaceReply` appends the learner turn and the assistant reply to the transcript; sources

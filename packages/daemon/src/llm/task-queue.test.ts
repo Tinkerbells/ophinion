@@ -839,6 +839,29 @@ describe('TaskQueue', () => {
     queue.shutdown();
   });
 
+  test('never automatically resends a running answer review with uncertain delivery', async () => {
+    const harness = createHarness();
+    const queue = createQueue(harness, { concurrency: 1, maxAttempts: 3 });
+    const task = makeTask('review', { status: 'running', attempts: 1, startedAt: iso(BASE_TIME) });
+    task.request.chat = {
+      sessionId: 'lesson',
+      turnId: 'review',
+      create: false,
+      modelId: 'config-1/model-1',
+      learnerMessageId: 'submitted',
+      assistantMessageId: 'feedback',
+      tutor: { intent: 'response', stepId: 'current', revision: 2, operationId: 'submission' },
+    };
+    harness.state.tasks.set(task.id, task);
+    expect(await queue.recover()).toMatchObject({ failed: 1, retried: 0 });
+    expect(harness.state.get(task.id)?.error).toMatchObject({
+      code: 'llm_interrupted',
+      retryable: false,
+    });
+    expect(harness.started).toEqual([]);
+    queue.shutdown();
+  });
+
   test('permission waits count against concurrency and resolve back to running', async () => {
     const harness = createHarness();
     const marked = deferred<void>();

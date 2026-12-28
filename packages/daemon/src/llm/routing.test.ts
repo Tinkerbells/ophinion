@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import type {
   CatalogModel,
+  ChatTurn,
   McpServerSnapshot,
   ProviderCapabilities,
   ProviderConfigSnapshot,
@@ -13,7 +14,11 @@ import type {
   ToolRef,
   WebConfigSnapshot,
 } from '@ophinion/protocol/llm';
-import type { ConsentSettings } from './grants.js';
+import {
+  TUTOR_DISCOVERY_TOOL_NAMES,
+  TUTOR_TOOL_NAMES as TUTOR_TOOLS,
+  type ConsentSettings,
+} from './grants.js';
 import {
   intersectToolPolicies,
   resolveTaskRoute,
@@ -1536,5 +1541,474 @@ describe('tool grants, policies and permission boundaries in routing', () => {
     expect(resolved.ok).toBe(true);
     state.config = undefined;
     expect(service.resolve(task())).toMatchObject({ ok: false, code: 'provider_not_configured' });
+  });
+
+  test('ordinary chat ignores route tool policy and route grants', () => {
+    const state = makeState({
+      groups: { enabled: false, groups: { web: false, core: false, plugin: false, mcp: false } },
+      routeGrants: new Map([['default', { coreTools: true, web: true }]]),
+      config: {
+        defaultRoute: {
+          configId: 'openai',
+          model: 'model-a',
+          toolPolicy: policy({ coreTools: true, web: true }),
+        },
+        purposes: {},
+      },
+    });
+    const env = makeEnv(state);
+    const chat = {
+      sessionId: 'session-1',
+      turnId: 'turn-1',
+      learnerMessageId: 'learner-1',
+      assistantMessageId: 'assistant-1',
+      modelId: 'openai/model-a',
+      create: true,
+    };
+    const resolved = resolveTaskRoute(
+      task({
+        chat,
+        route: { configId: 'openai', model: 'model-a' },
+      }),
+      { callerGrants: ['llm.generate'] },
+      env,
+    );
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) {
+      expect(resolved.grants).toEqual({});
+      expect(resolved.snapshot.toolPolicy).toEqual({ preapproved: [], unmatched: 'deny' });
+      expect(resolved.policy).toEqual({ preapproved: [], unmatched: 'deny' });
+    }
+  });
+
+  test('program generation does not inherit route tool policy', () => {
+    const state = makeState({
+      routeGrants: new Map([['default', { coreTools: true }]]),
+      config: {
+        defaultRoute: {
+          configId: 'openai',
+          model: 'model-a',
+          toolPolicy: policy({ coreTools: true }),
+        },
+        purposes: {},
+      },
+    });
+    const resolved = resolveTaskRoute(
+      task({ purpose: 'program-generation' }),
+      { callerGrants: ['llm.generate'] },
+      makeEnv(state),
+    );
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) {
+      expect(resolved.grants).toEqual({});
+      expect(resolved.snapshot.toolPolicy).toEqual({ preapproved: [], unmatched: 'deny' });
+    }
+  });
+
+  test('exercise generation does not inherit route tool policy or harness tools', () => {
+    const state = makeState({
+      routeGrants: new Map([['default', { coreTools: true, harnessTier: 'host' }]]),
+      config: {
+        defaultRoute: {
+          configId: 'openai',
+          model: 'model-a',
+          toolPolicy: policy({ coreTools: true, harnessTier: 'host' }),
+        },
+        purposes: {},
+      },
+    });
+    const resolved = resolveTaskRoute(
+      task({ purpose: 'exercise-generation' }),
+      { callerGrants: ['llm.generate'] },
+      makeEnv(state),
+    );
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) {
+      expect(resolved.grants).toEqual({});
+      expect(resolved.snapshot.toolPolicy).toEqual({ preapproved: [], unmatched: 'deny' });
+      expect(resolved.policy).toEqual({ preapproved: [], unmatched: 'deny' });
+    }
+  });
+
+  test('exercise generation requires llm.generate', () => {
+    const state = makeState({});
+    const denied = resolveTaskRoute(
+      task({ purpose: 'exercise-generation' }),
+      { callerGrants: [] },
+      makeEnv(state),
+    );
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) expect(denied.code).toBe('unauthorized');
+  });
+
+  test('tutor resolves only the exact allowlist intersected with explicit core limits and provider exclusions', () => {
+    const state = makeState({
+      groups: { enabled: false, groups: { web: false, core: false, plugin: false, mcp: false } },
+      providers: new Map([
+        [
+          'openai',
+          provider('openai', {
+            tools: { enabled: true, disabledTools: ['learning.get_progress'] },
+          }),
+        ],
+      ]),
+      routeGrants: new Map([
+        ['default', { coreTools: ['learning.get_plan', 'learning.get_progress'] }],
+      ]),
+      config: {
+        defaultRoute: {
+          configId: 'openai',
+          model: 'model-a',
+          toolPolicy: policy({
+            coreTools: ['learning.get_plan', 'learning.get_progress', 'program.apply'],
+            web: true,
+          }),
+          fallback: [{ configId: 'fallback', model: 'model-a' }],
+        },
+        purposes: {},
+      },
+    });
+    state.providers.set('fallback', provider('fallback'));
+    const chat = {
+      sessionId: 'session-1',
+      turnId: 'turn-1',
+      learnerMessageId: 'learner-1',
+      assistantMessageId: 'assistant-1',
+      modelId: 'openai/model-a',
+      create: true,
+      tutor: { intent: 'conversation' as const },
+    };
+    const resolved = resolveTaskRoute(
+      task({ chat, route: { configId: 'openai', model: 'model-a' } }),
+      { callerGrants: ['llm.generate'] },
+      makeEnv(state),
+    );
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    expect(resolved.policy).toEqual({
+      coreTools: ['learning.get_plan'],
+      preapproved: [{ kind: 'tool', name: 'learning.get_plan' }],
+      unmatched: 'deny',
+    });
+    expect(resolved.grants).toEqual({ coreTools: ['learning.get_plan'] });
+    expect(resolved.snapshot.fallbacks).toEqual([]);
+  });
+
+  test('tutor snapshot exposes discovery only for widget conversations under an explicitly extended route', () => {
+    const extended = [...TUTOR_TOOLS, ...TUTOR_DISCOVERY_TOOL_NAMES];
+    const widgets = ['ai-tutor/Ordering@1'];
+    type TutorOverrides = Partial<NonNullable<ChatTurn['tutor']>>;
+    const chat = (overrides: TutorOverrides = {}): ChatTurn => ({
+      sessionId: 'session-1',
+      turnId: 'turn-1',
+      learnerMessageId: 'learner-1',
+      assistantMessageId: 'assistant-1',
+      modelId: 'openai/model-a',
+      create: true,
+      tutor: { intent: 'conversation', widgets, ...overrides },
+    });
+    const baseState = () =>
+      makeState({
+        routeGrants: new Map([['default', { coreTools: extended }]]),
+        config: {
+          defaultRoute: {
+            configId: 'openai',
+            model: 'model-a',
+            toolPolicy: policy({ coreTools: true }),
+          },
+          purposes: {},
+        },
+      });
+    const resolve = (
+      state: EnvState,
+      tutor: TutorOverrides,
+      options: { taskGrantsCap?: ToolGrants; discoveryGranted?: boolean } = {},
+    ) =>
+      resolveTaskRoute(
+        task({ chat: chat(tutor), route: { configId: 'openai', model: 'model-a' } }),
+        { callerGrants: ['llm.generate'], ...options },
+        makeEnv(state),
+      );
+
+    const allowed = resolve(baseState(), {});
+    expect(allowed.ok).toBe(true);
+    if (!allowed.ok) return;
+    expect(allowed.policy).toEqual({
+      coreTools: extended,
+      preapproved: extended.map((name) => ({ kind: 'tool', name })),
+      unmatched: 'deny',
+    });
+    expect(allowed.grants).toEqual({ coreTools: extended });
+
+    const limitedTurns: TutorOverrides[] = [
+      { widgets: [] },
+      { widgets: undefined },
+      { widgets: [''] },
+      { widgets, stepId: 'step-1', revision: 1 },
+      { widgets, intent: 'response', stepId: 'step-1', revision: 1, operationId: 'op-1' },
+    ];
+    for (const tutor of limitedTurns) {
+      const narrowed = resolve(baseState(), tutor);
+      expect(narrowed.ok).toBe(true);
+      if (narrowed.ok) expect(narrowed.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+    }
+
+    const legacyGrant = baseState();
+    legacyGrant.routeGrants.set('default', { coreTools: true });
+    const legacy = resolve(legacyGrant, {});
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) expect(legacy.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+
+    const perModelGranted = resolve(legacyGrant, {}, { discoveryGranted: true });
+    expect(perModelGranted.ok).toBe(true);
+    if (perModelGranted.ok) expect(perModelGranted.grants).toEqual({ coreTools: extended });
+    const perModelDenied = resolve(legacyGrant, {}, { discoveryGranted: false });
+    expect(perModelDenied.ok).toBe(true);
+    if (perModelDenied.ok) expect(perModelDenied.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+    const routeNamedVeto = resolve(baseState(), {}, { discoveryGranted: false });
+    expect(routeNamedVeto.ok).toBe(true);
+    if (routeNamedVeto.ok) expect(routeNamedVeto.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+    const routeNamedDefault = resolve(baseState(), {}, { discoveryGranted: undefined });
+    expect(routeNamedDefault.ok).toBe(true);
+    if (routeNamedDefault.ok) expect(routeNamedDefault.grants).toEqual({ coreTools: extended });
+    const perModelWithoutWidgets = resolve(
+      legacyGrant,
+      { widgets: [] },
+      { discoveryGranted: true },
+    );
+    expect(perModelWithoutWidgets.ok).toBe(true);
+    if (perModelWithoutWidgets.ok) {
+      expect(perModelWithoutWidgets.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+    }
+
+    const singleName = baseState();
+    singleName.routeGrants.set('default', { coreTools: [...TUTOR_TOOLS, 'ui.search'] });
+    const single = resolve(singleName, {});
+    expect(single.ok).toBe(true);
+    if (single.ok) expect(single.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+
+    const inherited = baseState();
+    inherited.routeGrants.set('default', { coreTools: true });
+    inherited.config = {
+      defaultRoute: {
+        configId: 'openai',
+        model: 'model-a',
+        toolPolicy: policy({ coreTools: ['learning.present', 'ui.search', 'ui.describe'] }),
+      },
+      purposes: {},
+    };
+    const inheritedResult = resolve(inherited, {});
+    expect(inheritedResult.ok).toBe(true);
+    if (inheritedResult.ok)
+      expect(inheritedResult.grants).toEqual({ coreTools: ['learning.present'] });
+
+    const taskOnly = baseState();
+    taskOnly.routeGrants.set('default', { coreTools: true });
+    const taskOnlyResult = resolve(taskOnly, {}, { taskGrantsCap: { coreTools: extended } });
+    expect(taskOnlyResult.ok).toBe(true);
+    if (taskOnlyResult.ok) expect(taskOnlyResult.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+
+    const filtered = baseState();
+    filtered.providers.set(
+      'openai',
+      provider('openai', {
+        tools: { enabled: true, disabledTools: ['ui.describe', 'core_ui_search'] },
+      }),
+    );
+    const filteredResult = resolve(filtered, {});
+    expect(filteredResult.ok).toBe(true);
+    if (filteredResult.ok) expect(filteredResult.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+
+    const isolated = baseState();
+    isolated.providers.set(
+      'omp',
+      provider('omp', {
+        type: 'omp',
+        capabilities: {
+          toolCalling: false,
+          harnessTools: true,
+          coreMcpTools: true,
+          isolatedMcpTools: true,
+          permissionTiers: ['no_tools'],
+        },
+        models: [baseModel({ supportsTools: false })],
+      }),
+    );
+    isolated.providers.set('claude', harnessProvider('claude'));
+    const isolatedChat = { ...chat(), modelId: 'omp/model-a' };
+    const omp = resolveTaskRoute(
+      task({ chat: isolatedChat, route: { configId: 'omp', model: 'model-a' } }),
+      { callerGrants: ['llm.generate'] },
+      makeEnv(isolated),
+    );
+    expect(omp.ok).toBe(true);
+    if (omp.ok) {
+      expect(omp.grants).toEqual({ coreTools: extended });
+      expect(omp.snapshot.toolPolicy.coreTools).toEqual(extended);
+    }
+    const legacyHarness = resolveTaskRoute(
+      task({
+        chat: { ...chat(), modelId: 'claude/model-a' },
+        route: { configId: 'claude', model: 'model-a' },
+      }),
+      { callerGrants: ['llm.generate'] },
+      makeEnv(isolated),
+    );
+    expect(legacyHarness).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    const legacyOmp = baseState();
+    legacyOmp.providers.set(
+      'omp',
+      provider('omp', {
+        type: 'omp',
+        capabilities: {
+          toolCalling: false,
+          harnessTools: true,
+          coreMcpTools: true,
+          isolatedMcpTools: false,
+          permissionTiers: ['no_tools'],
+        },
+        models: [baseModel({ supportsTools: false })],
+      }),
+    );
+    expect(
+      resolveTaskRoute(
+        task({
+          chat: { ...chat(), modelId: 'omp/model-a' },
+          route: { configId: 'omp', model: 'model-a' },
+        }),
+        { callerGrants: ['llm.generate'] },
+        makeEnv(legacyOmp),
+      ),
+    ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+  });
+
+  test('tutor fails closed for unavailable tools, unsupported providers and illegal chat fields', () => {
+    const tutor = {
+      intent: 'conversation' as const,
+      stepId: 'step-1',
+      revision: 1,
+    };
+    const chat = {
+      sessionId: 'session-1',
+      turnId: 'turn-1',
+      learnerMessageId: 'learner-1',
+      assistantMessageId: 'assistant-1',
+      modelId: 'openai/model-a',
+      create: true,
+      tutor,
+    };
+    const baseState = () =>
+      makeState({
+        config: {
+          defaultRoute: { configId: 'openai', model: 'model-a' },
+          purposes: {},
+        },
+      });
+    expect(
+      resolveTaskRoute(
+        task({ chat, route: { configId: 'openai', model: 'model-a' } }),
+        { callerGrants: ['llm.generate'] },
+        makeEnv(baseState()),
+      ).ok,
+    ).toBe(true);
+    {
+      const state = baseState();
+      state.providers.set(
+        'openai',
+        provider('openai', { tools: { enabled: false, disabledTools: [] } }),
+      );
+      expect(
+        resolveTaskRoute(
+          task({ chat, route: { configId: 'openai', model: 'model-a' } }),
+          { callerGrants: ['llm.generate'] },
+          makeEnv(state),
+        ),
+      ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    }
+    {
+      const state = baseState();
+      state.providers.set(
+        'openai',
+        provider('openai', { models: [baseModel({ supportsTools: false })] }),
+      );
+      expect(
+        resolveTaskRoute(
+          task({ chat, route: { configId: 'openai', model: 'model-a' } }),
+          { callerGrants: ['llm.generate'] },
+          makeEnv(state),
+        ),
+      ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    }
+    {
+      const state = baseState();
+      state.providers.set(
+        'openai',
+        provider('openai', {
+          tools: { enabled: true, disabledTools: ['learning.get_plan'] },
+        }),
+      );
+      state.config = {
+        defaultRoute: {
+          configId: 'openai',
+          model: 'model-a',
+          toolPolicy: policy({ coreTools: ['learning.get_plan'] }),
+        },
+        purposes: {},
+      };
+      expect(
+        resolveTaskRoute(
+          task({ chat, route: { configId: 'openai', model: 'model-a' } }),
+          { callerGrants: ['llm.generate'] },
+          makeEnv(state),
+        ),
+      ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+    }
+    {
+      const state = baseState();
+      const ompProvider = provider('omp', {
+        type: 'omp',
+        capabilities: {
+          toolCalling: false,
+          harnessTools: true,
+          coreMcpTools: true,
+          isolatedMcpTools: true,
+          permissionTiers: ['no_tools'],
+        },
+        models: [baseModel({ supportsTools: false })],
+      });
+      state.providers.set('omp', ompProvider);
+      state.providers.set(
+        'claude',
+        harnessProvider('claude', { capabilities: { modelDiscovery: false } }),
+      );
+      expect(
+        resolveTaskRoute(
+          task({ chat, route: { configId: 'claude', model: 'model-a' } }),
+          { callerGrants: ['llm.generate'] },
+          makeEnv(state),
+        ),
+      ).toMatchObject({ ok: false, code: 'no_compatible_provider' });
+      const omp = resolveTaskRoute(
+        task({ chat, route: { configId: 'omp', model: 'model-a' } }),
+        { callerGrants: ['llm.generate'] },
+        makeEnv(state),
+      );
+      expect(omp.ok).toBe(true);
+      if (omp.ok) expect(omp.grants).toEqual({ coreTools: [...TUTOR_TOOLS] });
+    }
+    expect(
+      resolveTaskRoute(
+        task({ chat, route: { configId: 'openai', model: 'model-a' }, toolPolicy: policy() }),
+        { callerGrants: ['llm.generate'] },
+        makeEnv(baseState()),
+      ),
+    ).toMatchObject({ ok: false, code: 'invalid_request' });
+    expect(
+      resolveTaskRoute(
+        task({ chat, route: { configId: 'openai', model: 'model-a' } }),
+        { callerGrants: [] },
+        makeEnv(baseState()),
+      ),
+    ).toMatchObject({ ok: false, code: 'unauthorized' });
   });
 });

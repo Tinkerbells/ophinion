@@ -35,7 +35,7 @@ const pressRowVariants = cva('flex-row items-center gap-3 rounded-md border-b bo
 const navigationRow = cva('flex-row items-center gap-2 rounded-md px-2 py-1', {
   variants: { selected: { true: 'bg-accentSoft', false: 'bg-transparent' } },
 });
-const pressRowTextVariants = cva('flex-1 text-label text-foreground', {
+const pressRowTextVariants = cva('min-w-0 flex-1 break-words text-label text-foreground', {
   variants: {
     selected: {
       true: 'font-semibold',

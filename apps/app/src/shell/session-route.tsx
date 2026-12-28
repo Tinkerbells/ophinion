@@ -1,8 +1,8 @@
 // New file (not derived from Paseo): shared route for the session workspace and session links.
 
-import { useCallback, useEffect, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { observer } from 'mobx-react-lite';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, usePathname, useRouter } from 'expo-router';
 import PanelRight from 'lucide-react-native/icons/panel-right';
 import {
   Alert,
@@ -17,11 +17,15 @@ import {
   Stack,
   useShellOpeners,
   useTheme,
+  type ComposerTutorProps,
+  type TutorWorkspaceActions,
 } from '@ophinion/ui';
 import { metrics } from '@ophinion/ui/tokens';
 import { SHELL_SESSION_ERROR, SHELL_SESSIONS_ERROR } from './model';
 import { useLlmModel } from '../llm/provider';
 import { useShellModel } from './context';
+import { useLearningConnection } from '../learning/connection-provider';
+import { StudyPanel, StudySessionActions, StudySessionNotice, useCardActions } from './study-panel';
 
 export interface SessionRouteProps {
   sessionId?: string;
@@ -56,19 +60,34 @@ const HomeWorkspace = observer(function HomeWorkspace() {
   const router = useRouter();
   const openers = useShellOpeners();
   const colors = useTheme();
+  const modelId = model.activeModelSelection.modelId;
+  useEffect(() => {
+    if (modelId !== undefined) void model.ensureTutorAccess(modelId);
+  }, [model, modelId]);
+  const composerTutor: ComposerTutorProps = {
+    access: model.tutorAccessFor(modelId),
+    loading: model.tutorAccessLoadingFor(modelId),
+    error: model.tutorAccessErrorFor(modelId),
+    onConfigure: () => router.push('/settings/models'),
+    ...(modelId !== undefined ? { onRetry: () => void model.refreshTutorAccess(modelId) } : {}),
+  };
 
   async function submit(): Promise<void> {
     if (model.activeSessionId !== null) return;
     const pending = model.send();
-    const id = model.activeSessionId;
-    if (id !== null) router.replace(`/sessions/${id}`);
+    const opened = model.activeSessionId;
+    if (opened !== null) router.replace(`/sessions/${opened}`);
     await pending;
+    if (opened === null && model.activeSessionId !== null) {
+      router.replace(`/sessions/${model.activeSessionId}`);
+    }
   }
 
   return (
     <SessionWorkspace
       title="Session workspace"
       messages={[]}
+      emptyActions={<StudyPanel />}
       actions={
         <IconButton
           ref={openers?.context}
@@ -84,11 +103,13 @@ const HomeWorkspace = observer(function HomeWorkspace() {
       onDraftChange={model.setHomeDraft}
       attachments={model.activeAttachments}
       onAttachmentsChange={model.setHomeAttachments}
+      composerTutor={composerTutor}
       onSend={submit}
       onStop={() => model.stop()}
       busy={false}
       canSend={model.canSend}
       disabledReason={model.usableModel ? model.sendDisabledReason : null}
+      failureMessage={model.homeCommandError}
     />
   );
 });
@@ -99,7 +120,63 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
   const openers = useShellOpeners();
   const colors = useTheme();
   const messages = model.activeSessionMessages;
+  const intent = model.composerIntentFor(id);
+  const study = useCardActions(id, messages);
+  const modelId = model.modelSelectionFor(id).modelId;
+  const activeStep = model.study.activeStepFor(id);
   const streamingMessage = model.activeStreamingMessage;
+  const learning = model.learningInteractionFor(id) ?? undefined;
+  useEffect(() => {
+    if (modelId !== undefined) void model.ensureTutorAccess(modelId);
+  }, [model, modelId]);
+  const tutor: TutorWorkspaceActions = {
+    busyMessageId: model.tutorBusyMessageIdFor(id),
+    disabledReason: model.tutorWorkspaceDisabledReason(id),
+    error: model.tutorErrorFor(id),
+    notice: model.tutorProgramNoticeFor(id),
+    activeStep: activeStep ? { id: activeStep.id, revision: activeStep.revision } : null,
+    onGenerateProgram: (messageId) => {
+      void model.tutorPrograms.generateProgram(id, messageId);
+    },
+    onRetryProgram: (input) => {
+      void model.tutorPrograms.retryProgram(id, input);
+    },
+    onCancelProgram: (input) => {
+      void model.tutorPrograms.cancelProgram(id, input);
+    },
+    onRejectProgram: (input) => {
+      void model.tutorPrograms.rejectProgram(id, input);
+    },
+    onReviseProgram: (input) => {
+      void model.tutorPrograms.reviseProgram(id, input);
+    },
+    onApplyProgram: (input) => {
+      void model.tutorPrograms.applyProgram(id, input);
+    },
+    onStartLearning: () => {
+      void model.startStudy('learn', { sessionId: id });
+    },
+    onCheckLevel: () => model.openPlacement(id),
+    onOpenGraph: () => router.push('/graph'),
+    onConfirmAssessment: (input) => {
+      void model.confirmTutorAssessment(id, input);
+    },
+    onDismissEffect: (messageId) => {
+      model.dismissTutorEffect(id, messageId);
+    },
+  };
+  const composerTutor: ComposerTutorProps = {
+    access: model.tutorAccessFor(modelId),
+    loading: model.tutorAccessLoadingFor(modelId),
+    busy: model.activeBusy,
+    error: model.tutorAccessErrorFor(modelId),
+    onConfigure: () => router.push('/settings/models'),
+    ...(modelId !== undefined ? { onRetry: () => void model.refreshTutorAccess(modelId) } : {}),
+  };
+  const reviewModelId = model.reviewModelIdFor(id);
+  const onSubmitManually = () => {
+    if (model.activeSessionId === id) void model.sendStudyAnswer(true);
+  };
   // Read expansion entries during the observer render so toggling a disclosure re-renders.
   for (const message of messages) {
     if (message.reasoning !== undefined) model.isReasoningExpanded(message.id);
@@ -108,7 +185,14 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
     model.isReasoningExpanded(streamingMessage.id);
   }
   const send = () => {
-    if (model.activeSessionId === id) void model.send();
+    if (model.activeSessionId !== id) return;
+    if (intent === 'answer') {
+      const wantsFeedback =
+        reviewModelId !== undefined && model.reviewModelIdFor(id) === reviewModelId;
+      void model.sendStudyAnswer(!wantsFeedback);
+    } else {
+      void model.send();
+    }
   };
   const forkFromMessage = useCallback(
     (messageId: string) => {
@@ -147,8 +231,20 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
         sidebarOpen={model.sidebarOpen}
         onToggleSidebar={model.toggleSidebar}
         modelSelector={<WorkspaceModelSelector sessionId={id} />}
-        draft={model.draftFor(id)}
-        onDraftChange={(value) => model.setDraft(id, value)}
+        study={study}
+        studyActions={<StudySessionActions id={id} />}
+        studyNotice={<StudySessionNotice id={id} />}
+        tutor={tutor}
+        learning={learning}
+        composerTutor={composerTutor}
+        intent={intent}
+        onIntentChange={(value) => model.setComposerIntent(id, value)}
+        answerIntent={model.answerIntentFor(id)}
+        sending={model.sendingAnswerFor(id)}
+        reviewModelId={reviewModelId}
+        onSubmitManually={onSubmitManually}
+        draft={model.composerDraftFor(id)}
+        onDraftChange={model.updateComposerDraft}
         attachments={model.attachmentsFor(id)}
         onAttachmentsChange={(items) => model.setAttachments(id, items)}
         onSend={send}
@@ -275,6 +371,24 @@ const MissingSession = observer(function MissingSession() {
 
 export const SessionRoute = observer(function SessionRoute({ sessionId }: SessionRouteProps) {
   const model = useShellModel();
+  const router = useRouter();
+  const { study } = useLocalSearchParams<{ study?: string }>();
+  const handled = useRef<string | undefined>(undefined);
+  // On wide screens the origin stays mounted under Settings. Never navigate out of the dialog.
+  const pathname = usePathname();
+  const ready = useLearningConnection().status === 'ready' && pathname === '/';
+  useEffect(() => {
+    if (!study) {
+      handled.current = undefined;
+      return;
+    }
+    if (sessionId || !ready || handled.current === study) return;
+    handled.current = study;
+    void model.handleLegacyStudyEntry(study).then((result) => {
+      if (handled.current !== study) return;
+      router.replace(result.sessionId ? `/sessions/${result.sessionId}` : '/');
+    });
+  }, [model, router, ready, sessionId, study]);
 
   const id = sessionId ?? model.activeSessionId;
   useEffect(() => {

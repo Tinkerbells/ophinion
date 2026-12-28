@@ -1,1 +1,5 @@
-export { PracticeScreen as default } from '../src/practice/practice-screen';
+import { Redirect } from 'expo-router';
+
+export default function PracticeLink() {
+  return <Redirect href="/?study=learn" />;
+}

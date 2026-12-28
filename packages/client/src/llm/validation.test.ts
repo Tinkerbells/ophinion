@@ -84,6 +84,88 @@ describe('client provider snapshot capability validation', () => {
     );
   });
 
+  test('preserves isolatedMcpTools and leaves absent snapshots unverified', () => {
+    const withIsolated = snapshot({
+      capabilities: { ...snapshot().capabilities, isolatedMcpTools: true },
+    });
+    const absent = snapshot();
+    const withFalse = snapshot({
+      capabilities: { ...snapshot().capabilities, isolatedMcpTools: false },
+    });
+
+    expect(parseProviderConfigSnapshot(withIsolated).capabilities.isolatedMcpTools).toBe(true);
+    expect(parseProviderConfigSnapshot(absent).capabilities).not.toHaveProperty('isolatedMcpTools');
+    expect(parseProviderConfigSnapshot(withFalse).capabilities.isolatedMcpTools).toBe(false);
+    expect(
+      parseProviderSnapshotResult({ snapshot: withIsolated }).snapshot.capabilities
+        .isolatedMcpTools,
+    ).toBe(true);
+    expect(sanitizeProviderSnapshotForCache(withIsolated).capabilities.isolatedMcpTools).toBe(true);
+    expect(sanitizeProviderSnapshotForCache(withFalse).capabilities.isolatedMcpTools).toBe(false);
+  });
+
+  test('rejects malformed isolatedMcpTools values in snapshots and cache sanitization', () => {
+    for (const isolatedMcpTools of ['yes', 1, null, {}]) {
+      const malformed = snapshot({
+        capabilities: {
+          ...snapshot().capabilities,
+          isolatedMcpTools,
+        } as ProviderConfigSnapshot['capabilities'],
+      });
+      expect(() => parseProviderConfigSnapshot(malformed)).toThrow();
+      expect(() => parseProviderSnapshotResult({ snapshot: malformed })).toThrow();
+      expect(() => sanitizeProviderSnapshotForCache(malformed)).toThrow();
+    }
+  });
+
+  test('round-trips isolatedMcpTools through provider cache persistence and hydration', async () => {
+    const storage = new MemoryKeyValueStorage();
+    const withIsolated = snapshot({
+      capabilities: { ...snapshot().capabilities, isolatedMcpTools: true },
+    });
+    const writer = createLlmProviderSyncPersistence({
+      storage,
+      daemonId: DAEMON_ID,
+      now: () => Date.parse('2026-12-25T00:10:00.000Z'),
+    });
+    await writer.save(PROVIDER_KEY, {
+      cursor: { epoch: 'e1', afterSyncId: 1 },
+      state: {
+        items: [withIsolated],
+        byId: new Map([[withIsolated.id, withIsolated]]),
+        meta: null,
+      },
+      hasOlder: false,
+    });
+    await writer.flush();
+
+    const loaded = await createLlmProviderSyncPersistence({
+      storage,
+      daemonId: DAEMON_ID,
+    }).load(PROVIDER_KEY);
+    const state = loaded?.state;
+    if (!state || typeof state !== 'object' || !('items' in state) || !Array.isArray(state.items)) {
+      throw new Error('Expected provider items in cache state');
+    }
+    const items = state.items as ProviderConfigSnapshot[];
+    expect(items[0]?.capabilities.isolatedMcpTools).toBe(true);
+
+    const host = new FakeHost();
+    const persistence = createLlmProviderSyncPersistence({
+      storage,
+      daemonId: DAEMON_ID,
+      now: () => Date.parse('2026-12-25T00:10:00.000Z'),
+    });
+    const registry = new SyncedStoreRegistry({ host, persistence });
+    const stores = openLlmSyncStores(registry);
+    const unsubscribe = stores.providers.subscribe(() => {});
+    await flush();
+    expect(stores.providers.getSnapshot().status).toBe('stale');
+    expect(stores.providers.getSnapshot().data?.items[0]?.capabilities.isolatedMcpTools).toBe(true);
+    unsubscribe();
+    registry.clear();
+  });
+
   test('rejects malformed reasoningStream values in snapshots and cache sanitization', () => {
     for (const reasoningStream of ['yes', 1, null, {}]) {
       const malformed = snapshot({

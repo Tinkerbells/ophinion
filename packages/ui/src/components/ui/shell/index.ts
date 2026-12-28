@@ -11,5 +11,6 @@ export * from './registry';
 export * from './safe-reason';
 export * from './shell-frame';
 export * from './sidebar';
+export * from './slash-commands';
 export * from './types';
 export * from './workspace';

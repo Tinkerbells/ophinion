@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type {
   HarnessCanonicalEvent,
@@ -9,7 +12,7 @@ import type {
   ProcessSpawnOptions,
 } from './harness-process.js';
 import { HarnessInvocationError } from './harness-process.js';
-import { createOmpAdapter } from './omp.js';
+import { createOmpAdapter, OMP_ISOLATED_MCP_FLAGS } from './omp.js';
 
 class FakeWritable implements HarnessWritable {
   readonly writes: string[] = [];
@@ -101,6 +104,34 @@ function emitLine(child: FakeChild, value: unknown): void {
   child.stdout.emit(`${JSON.stringify(value)}\n`);
 }
 
+const OMP_COMPATIBLE_HELP = [
+  'omp v19.8.14',
+  ...OMP_ISOLATED_MCP_FLAGS.map((flag) => `      ${flag}`),
+].join('\n');
+
+function compatibleOmpPort(
+  options: { version?: string; help?: string; auth?: string } = {},
+): FakePort {
+  const port = new FakePort();
+  port.onSpawn = (record) => {
+    queueMicrotask(() => {
+      if (record.args.includes('--version')) {
+        record.child.stdout.emit(`${options.version ?? '19.8.14'}\n`);
+        record.child.exit(0, null);
+        return;
+      }
+      if (record.args.includes('--help')) {
+        record.child.stdout.emit(`${options.help ?? OMP_COMPATIBLE_HELP}\n`);
+        record.child.exit(0, null);
+        return;
+      }
+      record.child.stdout.emit(`${options.auth ?? '{"models":[{"provider":"x","id":"y"}]}'}\n`);
+      record.child.exit(0, null);
+    });
+  };
+  return port;
+}
+
 const baseTask: HarnessRunTask = {
   prompt: 'Check my understanding',
   cwd: '/workspace',
@@ -179,13 +210,23 @@ describe('omp adapter', () => {
     expect(createOmpAdapter().capabilities().reasoningStream).toBe(true);
   });
 
-  test('probes status/auth and gates MCP capability on version', async () => {
-    const makePort = (version: string, authCode: number, authText: string): FakePort => {
+  test('probes status/auth and gates isolated MCP capability on exact version and help contract', async () => {
+    const makePort = (
+      version: string,
+      authCode: number,
+      authText: string,
+      helpText = '',
+    ): FakePort => {
       const port = new FakePort();
       port.onSpawn = (record) => {
         queueMicrotask(() => {
           if (record.args.includes('--version')) {
             record.child.stdout.emit(`${version}\n`);
+            record.child.exit(0, null);
+            return;
+          }
+          if (record.args.includes('--help')) {
+            record.child.stdout.emit(`${helpText}\n`);
             record.child.exit(0, null);
             return;
           }
@@ -196,13 +237,29 @@ describe('omp adapter', () => {
       return port;
     };
     const adapter = createOmpAdapter();
-    const ready = await adapter.probe({ port: makePort('0.5.0', 0, 'Logged in') });
+    expect(createOmpAdapter().capabilities().coreMcpTools).toBe(false);
+    expect(createOmpAdapter().capabilities().isolatedMcpTools).toBe(false);
+    const ready = await adapter.probe({
+      port: makePort('19.8.14', 0, 'Logged in', OMP_COMPATIBLE_HELP),
+    });
     expect(ready.status.state).toBe('ready');
-    expect(ready.version).toBe('0.5.0');
+    expect(ready.version).toBe('19.8.14');
     expect(ready.capabilities.coreMcpTools).toBe(true);
+    expect(ready.capabilities.isolatedMcpTools).toBe(true);
 
-    const old = await adapter.probe({ port: makePort('0.0.1', 0, 'Logged in') });
+    const old = await adapter.probe({
+      port: makePort('18.18.8', 0, 'Logged in', OMP_COMPATIBLE_HELP),
+    });
     expect(old.capabilities.coreMcpTools).toBe(false);
+    expect(old.capabilities.isolatedMcpTools).toBe(false);
+    const unverifiedHelp = await adapter.probe({ port: makePort('19.8.14', 0, 'Logged in') });
+    expect(unverifiedHelp.capabilities.coreMcpTools).toBe(false);
+    expect(unverifiedHelp.capabilities.isolatedMcpTools).toBe(false);
+    const future = await adapter.probe({
+      port: makePort('19.8.15', 0, 'Logged in', OMP_COMPATIBLE_HELP),
+    });
+    expect(future.capabilities.coreMcpTools).toBe(false);
+    expect(future.capabilities.isolatedMcpTools).toBe(false);
 
     const missingPort = new FakePort();
     missingPort.onSpawn = () => {
@@ -212,9 +269,204 @@ describe('omp adapter', () => {
     expect(missing.status.state).toBe('not_installed');
 
     const unauthenticated = await adapter.probe({
-      port: makePort('0.5.0', 1, 'Not authenticated'),
+      port: makePort('19.8.14', 1, 'Not authenticated', OMP_COMPATIBLE_HELP),
     });
     expect(unauthenticated.status.state).toBe('unauthenticated');
+  });
+
+  test('isolated task-MCP invocation uses only verified flags and keeps the token in task config', async () => {
+    const adapter = createOmpAdapter({ command: 'omp-test', model: 'omp-model' });
+    const isolatedTask: HarnessRunTask = {
+      ...baseTask,
+      tier: 'no_tools',
+      network: false,
+      preapproved: [],
+      isolatedMcp: true,
+      mcpToolNames: ['core_learning_get_plan', 'core_learning_present'],
+    };
+    expect(() => adapter.buildInvocation(isolatedTask)).toThrow(HarnessInvocationError);
+    const probed = await adapter.probe({ port: compatibleOmpPort() });
+    expect(probed.capabilities.isolatedMcpTools).toBe(true);
+    const invocation = adapter.buildInvocation(isolatedTask);
+    expect(invocation.args).toEqual([
+      '--mode',
+      'rpc',
+      '--no-session',
+      '--no-title',
+      '--model',
+      'omp-model',
+      '--system-prompt',
+      'You are a careful tutor. Follow the task instructions and use only the provided tools.',
+      '--tools',
+      'mcp__ophinion_core_learning_get_plan,mcp__ophinion_core_learning_present',
+      '--only-mcp',
+      'ophinion',
+      '--no-extensions',
+      '--no-skills',
+      '--no-rules',
+      '--no-context-files',
+      '--no-lsp',
+      '--no-pty',
+      '--no-judge',
+      '--no-spotlight',
+    ]);
+    for (const forbidden of [
+      '--no-tools',
+      '--headless',
+      '--rpc',
+      '--output-format',
+      '--permission-mode',
+      '--allowed-tool',
+      '--network',
+      '--no-network',
+    ]) {
+      expect(invocation.args).not.toContain(forbidden);
+    }
+    expect(invocation.args.join(' ')).not.toContain('mcp-token-omp');
+    expect(invocation.envOverrides).toEqual({ PI_AUTO_QA: '0' });
+    expect(invocation.closeStdin).toBe(false);
+    expect(JSON.parse(invocation.stdin ?? '')).toEqual({
+      type: 'prompt',
+      id: 'ophinion-prompt-1',
+      message: 'Check my understanding',
+    });
+    expect(invocation.files).toHaveLength(1);
+    expect(invocation.files?.[0]?.path).toBe('/workspace/.omp/mcp.json');
+    expect(JSON.parse(invocation.files?.[0]?.content ?? '{}')).toEqual({
+      mcpServers: {
+        ophinion: {
+          type: 'http',
+          url: 'http://127.0.0.1:4555/mcp',
+          headers: { Authorization: 'Bearer mcp-token-omp' },
+          enabled: true,
+          instructions: false,
+        },
+      },
+    });
+
+    const extraArgs = createOmpAdapter({
+      command: 'omp-test',
+      extraArgs: ['--auto-approve'],
+    });
+    await extraArgs.probe({ port: compatibleOmpPort() });
+    expect(() => extraArgs.buildInvocation(isolatedTask)).toThrow(HarnessInvocationError);
+  });
+
+  test('runs isolated task MCP over actual rpc events and refuses when re-probe contract is lost', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'ophinion-omp-isolated-'));
+    try {
+      const port = compatibleOmpPort();
+      let promptSpawn: SpawnRecord | undefined;
+      port.onSpawn = (record) => {
+        if (!record.args.includes('--version') && !record.args.includes('--help')) {
+          promptSpawn = record;
+          record.child.stdin.onWrite = (text) => {
+            if (!text.includes('"type":"prompt"')) return;
+            queueMicrotask(() => {
+              emitLine(record.child, {
+                type: 'message_start',
+                message: { role: 'assistant', content: [] },
+              });
+              emitLine(record.child, {
+                type: 'tool_execution_start',
+                toolCallId: 'call-1',
+                toolName: 'mcp__ophinion_core_learning_get_plan',
+                args: {},
+              });
+              emitLine(record.child, {
+                type: 'tool_execution_end',
+                toolCallId: 'call-1',
+                toolName: 'mcp__ophinion_core_learning_get_plan',
+                result: { content: [{ type: 'text', text: 'ok' }] },
+                isError: false,
+              });
+              emitLine(record.child, {
+                type: 'message_end',
+                message: actualAssistantMessage('tutor final'),
+              });
+              emitLine(record.child, {
+                type: 'turn_end',
+                message: actualAssistantMessage('tutor final'),
+              });
+              emitLine(record.child, {
+                type: 'agent_end',
+                messages: [actualAssistantMessage('tutor final')],
+                yielded: true,
+                isTerminal: true,
+              });
+              emitLine(record.child, {
+                type: 'prompt_result',
+                id: 'ophinion-prompt-1',
+                agentInvoked: true,
+                status: 'completed',
+                sessionSettled: true,
+              });
+              record.child.exit(0, null);
+            });
+          };
+          return;
+        }
+        queueMicrotask(() => {
+          if (record.args.includes('--version')) {
+            record.child.stdout.emit('omp/19.8.14\n');
+            record.child.exit(0, null);
+            return;
+          }
+          record.child.stdout.emit(`${OMP_COMPATIBLE_HELP}\n`);
+          record.child.exit(0, null);
+        });
+      };
+      const task: HarnessRunTask = {
+        ...baseTask,
+        prompt: 'tutor prompt',
+        cwd,
+        tier: 'no_tools',
+        network: false,
+        preapproved: [],
+        isolatedMcp: true,
+        mcpToolNames: ['core_learning_get_plan', 'core_learning_present'],
+      };
+      const result = await createOmpAdapter({ command: 'omp-test', model: 'omp-model' }).run(task, {
+        port,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.final?.text).toBe('tutor final');
+      expect(result.toolCallCount).toBe(1);
+      expect(result.events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'tool_call_started',
+            callId: 'call-1',
+            source: { kind: 'mcp', serverId: 'ophinion' },
+            category: 'mcp',
+          }),
+          expect.objectContaining({
+            type: 'tool_call_finished',
+            callId: 'call-1',
+            status: 'succeeded',
+          }),
+          expect.objectContaining({ type: 'final', text: 'tutor final' }),
+        ]),
+      );
+      expect(promptSpawn?.args).toContain('--tools');
+      expect(promptSpawn?.args).toContain(
+        'mcp__ophinion_core_learning_get_plan,mcp__ophinion_core_learning_present',
+      );
+
+      const refusedPort = compatibleOmpPort({
+        help: OMP_COMPATIBLE_HELP.replace('--only-mcp', '--different-flag'),
+      });
+      const refused = await createOmpAdapter({ command: 'omp-test', model: 'omp-model' }).run(
+        task,
+        { port: refusedPort },
+      );
+      expect(refused.ok).toBe(false);
+      expect(refused.error?.code).toBe('unauthorized');
+      expect(refusedPort.spawns).toHaveLength(2);
+      expect(refusedPort.spawns.map((spawn) => spawn.args)).toEqual([['--version'], ['--help']]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 
   test('runs rpc permission flow, writes permission response and maps tool/usage/final events', async () => {
@@ -829,6 +1081,7 @@ describe('omp no_tools CLI compatibility', () => {
     expect(port.spawns.map((record) => record.args)).toEqual([
       ['--version'],
       ['models', '--json', '--no-extensions'],
+      ['--help'],
     ]);
     for (const spawn of port.spawns) expect(spawn.child.stdin.writes).toEqual([]);
   });

@@ -2,6 +2,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { RUNTIME_PROTOCOL_VERSION } from '@ophinion/protocol/runtime/descriptor';
+import { DESKTOP_PROTOCOL_VERSION } from './bridge-protocol.js';
 import {
   DesktopConnectionError,
   createDesktopConnectionProvider,
@@ -10,6 +12,9 @@ import {
 } from './connection.js';
 
 const tempDirs: string[] = [];
+const RETIRED_V2_PROTOCOL_VERSION = 2;
+const RETIRED_V5_PROTOCOL_VERSION = 5;
+const RETIRED_V6_PROTOCOL_VERSION = 6;
 
 function tempDir(): string {
   const directory = mkdtempSync(path.join(tmpdir(), 'ophinion-connection-'));
@@ -40,7 +45,7 @@ function writeRuntime(
     pid: process.pid,
     startedAt: '2026-01-01T00:00:00.000Z',
     endpoint: ENDPOINT,
-    protocolVersion: 2,
+    protocolVersion: DESKTOP_PROTOCOL_VERSION,
     serverVersion: '0.1.0',
     desktopManaged: true,
   };
@@ -58,11 +63,14 @@ describe('desktop connection provider', () => {
       pid: 1234,
       startedAt: 'started',
       endpoint: ENDPOINT,
-      protocolVersion: 2,
+      protocolVersion: DESKTOP_PROTOCOL_VERSION,
       serverVersion: '0.1.0',
       desktopManaged: false,
     };
     expect(parseInstanceRecord(record)).toEqual(record);
+    expect(
+      parseInstanceRecord({ ...record, protocolVersion: RETIRED_V2_PROTOCOL_VERSION }),
+    ).not.toBeNull();
     expect(parseInstanceRecord({ ...record, token: TOKEN })).not.toHaveProperty('token');
     expect(parseInstanceRecord({ ...record, pid: 0 })).toBeNull();
     expect(parseInstanceRecord({ ...record, protocolVersion: 0 })).toBeNull();
@@ -71,6 +79,13 @@ describe('desktop connection provider', () => {
     ).toBeNull();
     expect(parseInstanceRecord({ ...record, desktopManaged: 'yes' })).toBeNull();
     expect(parseInstanceRecord(null)).toBeNull();
+  });
+
+  it('shares the runtime protocol version with the desktop lifecycle owner', () => {
+    expect(DESKTOP_PROTOCOL_VERSION).toBe(RUNTIME_PROTOCOL_VERSION);
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(7);
+    expect(RUNTIME_PROTOCOL_VERSION).toBeGreaterThan(RETIRED_V6_PROTOCOL_VERSION);
+    expect(RUNTIME_PROTOCOL_VERSION).toBeGreaterThan(RETIRED_V5_PROTOCOL_VERSION);
   });
 
   it('treats POSIX permission bits only on non-Windows platforms', () => {
@@ -98,7 +113,7 @@ describe('desktop connection provider', () => {
         pid: process.pid,
         startedAt: 'started',
         endpoint: ENDPOINT,
-        protocolVersion: 1,
+        protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
         serverVersion: '0.1.0',
         desktopManaged: true,
       },
@@ -110,12 +125,34 @@ describe('desktop connection provider', () => {
       code: 'incompatible',
     });
 
+    for (const protocolVersion of [
+      RETIRED_V5_PROTOCOL_VERSION,
+      RETIRED_V6_PROTOCOL_VERSION,
+      RUNTIME_PROTOCOL_VERSION + 1,
+    ]) {
+      writeRuntime(dataDir, {
+        instance: {
+          pid: process.pid,
+          startedAt: 'started',
+          endpoint: ENDPOINT,
+          protocolVersion,
+          serverVersion: '0.1.0',
+          desktopManaged: true,
+        },
+        token: TOKEN,
+      });
+      await expect(provider.getConnection()).rejects.toMatchObject({
+        name: 'DesktopConnectionError',
+        code: 'incompatible',
+      });
+    }
+
     writeRuntime(dataDir, {
       instance: {
         pid: 999_999_999,
         startedAt: 'started',
         endpoint: ENDPOINT,
-        protocolVersion: 2,
+        protocolVersion: DESKTOP_PROTOCOL_VERSION,
         serverVersion: '0.1.0',
         desktopManaged: true,
       },

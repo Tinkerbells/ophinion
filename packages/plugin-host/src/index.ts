@@ -1,2 +1,35 @@
 export { PluginHost, type PluginHostOptions } from './host.js';
 export type { PluginEntryLoader } from './entry-loader.js';
+export {
+  EXERCISE_MODE_CRITERIA_MAX_LENGTH,
+  EXERCISE_MODE_DESCRIPTION_MAX_LENGTH,
+  EXERCISE_MODE_MAX_CONTRACTS,
+  EXERCISE_MODE_OWNER_MAX_LENGTH,
+  EXERCISE_MODE_PLUGIN_ID,
+  EXERCISE_MODE_POINT_NAME,
+  FIRST_PARTY_EXERCISE_MODES,
+  exerciseModeContributionId,
+  exerciseModePoint,
+  exerciseModes,
+  registerFirstPartyExerciseModes,
+  validateExerciseModeContribution,
+  type ExerciseModeContribution,
+  type ExerciseModeValidationOptions,
+} from './exercise-modes.js';
+export {
+  FIRST_PARTY_LEARNING_WIDGETS,
+  LEARNING_WIDGET_EVENT_NAMES,
+  LEARNING_WIDGET_KINDS,
+  LEARNING_WIDGET_MAX_CONTRACTS,
+  LEARNING_WIDGET_POINT_NAME,
+  LEARNING_WIDGET_RESERVED_NAMES,
+  LEARNING_WIDGET_VERSION,
+  learningWidgetPoint,
+  learningWidgetReference,
+  learningWidgets,
+  parseLearningWidgetReference,
+  validateLearningWidgetContribution,
+  type LearningWidgetContribution,
+  type LearningWidgetKind,
+  type LearningWidgetReference,
+} from './learning-widgets.js';

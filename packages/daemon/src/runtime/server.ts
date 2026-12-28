@@ -1,4 +1,9 @@
-import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import {
@@ -11,6 +16,7 @@ import {
 import { RuntimeHelloSchema } from '@ophinion/protocol/runtime/schemas';
 import { createSyncErrorEnvelope } from '@ophinion/protocol/sync/errors';
 import { SyncDomainError, toInternalErrorEnvelope } from '../sync/index.js';
+import type { McpHttpRequest, McpHttpResponse } from '../llm/mcp-server.js';
 import { RuntimeConnection } from './connection.js';
 import {
   cleanupUnixEndpoint,
@@ -31,6 +37,8 @@ const DEFAULT_MAX_CONNECTIONS = 64;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
 const DEFAULT_CLOSE_GRACE_MS = 1_000;
 const MAX_MESSAGE_TYPE_LENGTH = 128;
+const INTERNAL_MCP_PATH = '/internal/mcp';
+const MAX_INTERNAL_MCP_BODY_BYTES = 1024 * 1024;
 
 export interface RuntimeAddress {
   readonly host: string;
@@ -38,6 +46,8 @@ export interface RuntimeAddress {
   readonly url: string;
   /** Bound local IPC endpoint when the IPC listener is enabled. */
   readonly endpoint?: RuntimeEndpoint;
+  /** Task-scoped internal MCP HTTP endpoint when the server exposes one. */
+  readonly mcpUrl?: string;
 }
 
 export interface RuntimeServerOptions {
@@ -62,6 +72,78 @@ export interface RuntimeServerOptions {
   closeGraceMs?: number;
   onError?: (error: unknown, context: string) => void;
   onConnectionClosed?: (connection: RuntimeConnection) => void | Promise<void>;
+  /** Handles authenticated task MCP JSON-RPC requests on `POST /internal/mcp`. */
+  mcpHandler?: (
+    request: McpHttpRequest,
+    options?: { expectedTaskId?: string },
+  ) => Promise<McpHttpResponse>;
+}
+
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super('Request body exceeds size limit');
+    this.name = 'RequestBodyTooLargeError';
+  }
+}
+
+function readBoundedRequestBody(request: IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise<string>((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const cleanup = (): void => {
+      request.off('data', onData);
+      request.off('end', onEnd);
+      request.off('error', onError);
+      request.off('aborted', onAborted);
+    };
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectBody(error);
+    };
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buffer.byteLength;
+      if (total > maxBytes) {
+        fail(new RequestBodyTooLargeError());
+        return;
+      }
+      chunks.push(buffer);
+    };
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveBody(Buffer.concat(chunks).toString('utf8'));
+    };
+    const onError = (error: unknown): void => fail(error);
+    const onAborted = (): void => fail(new Error('Request aborted'));
+    request.on('data', onData);
+    request.once('end', onEnd);
+    request.once('error', onError);
+    request.once('aborted', onAborted);
+  });
+}
+
+function internalMcpErrorBody(code: number, message: string): Record<string, unknown> {
+  return { jsonrpc: '2.0', id: null, error: { code, message } };
+}
+
+function writeJsonResponse(
+  response: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  response.statusCode = status;
+  response.setHeader('content-type', 'application/json');
+  if (extraHeaders) {
+    for (const [name, value] of Object.entries(extraHeaders)) response.setHeader(name, value);
+  }
+  response.end(JSON.stringify(body));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -173,12 +255,14 @@ export class RuntimeServer {
   private readonly onError: (error: unknown, context: string) => void;
   private readonly onConnectionClosed:
     ((connection: RuntimeConnection) => void | Promise<void>) | undefined;
+  private readonly mcpHandler: RuntimeServerOptions['mcpHandler'];
   private readonly wss: WebSocketServer;
   private readonly connections = new Map<WebSocket, RuntimeConnection>();
   private readonly inFlight = new Set<Promise<void>>();
   private readonly pendingCleanups = new Set<Promise<void>>();
   private tcpServer: HttpServer | undefined;
   private ipcServer: HttpServer | undefined;
+  private mcpServer: HttpServer | undefined;
   private boundEndpoint: RuntimeEndpoint | undefined;
   private started = false;
   private closed = false;
@@ -265,6 +349,7 @@ export class RuntimeServer {
       options.onError ??
       ((error) => console.error('[ophinion/daemon] runtime server error', error));
     this.onConnectionClosed = options.onConnectionClosed;
+    this.mcpHandler = options.mcpHandler;
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: hardLimit,
@@ -283,9 +368,8 @@ export class RuntimeServer {
   }
 
   private createListenerServer(): HttpServer {
-    const server = createServer((_request, response) => {
-      response.statusCode = 404;
-      response.end();
+    const server = createServer((request, response) => {
+      void this.handleHttpRequest(request, response);
     });
     server.on('upgrade', this.handleUpgrade);
     server.on('clientError', (error, socket) => {
@@ -295,7 +379,85 @@ export class RuntimeServer {
     return server;
   }
 
-  private listenTcp(server: HttpServer): Promise<void> {
+  private createMcpListenerServer(): HttpServer {
+    const server = createServer((request, response) => {
+      void this.handleHttpRequest(request, response);
+    });
+    server.on('clientError', (error, socket) => {
+      this.report('mcpClientError', error);
+      socket.destroy();
+    });
+    return server;
+  }
+
+  private async handleHttpRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    const pathname = request.url?.split('?', 1)[0];
+    if (pathname !== INTERNAL_MCP_PATH || request.method !== 'POST' || !this.mcpHandler) {
+      response.statusCode = 404;
+      response.end();
+      return;
+    }
+    await this.handleMcpHttpRequest(request, response, this.mcpHandler);
+  }
+
+  private async handleMcpHttpRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+    handler: NonNullable<RuntimeServerOptions['mcpHandler']>,
+  ): Promise<void> {
+    const controller = new AbortController();
+    const abort = (): void => {
+      if (!controller.signal.aborted) controller.abort();
+    };
+    const onResponseClose = (): void => {
+      if (!response.writableEnded) abort();
+    };
+    request.once('aborted', abort);
+    response.once('close', onResponseClose);
+    try {
+      let body: string;
+      try {
+        body = await readBoundedRequestBody(request, MAX_INTERNAL_MCP_BODY_BYTES);
+      } catch (error) {
+        if (error instanceof RequestBodyTooLargeError) {
+          request.resume();
+          writeJsonResponse(response, 413, internalMcpErrorBody(-32600, 'Request too large'));
+          return;
+        }
+        if (!controller.signal.aborted) this.report('internal-mcp-body', error);
+        return;
+      }
+      const rawAuthorization = request.headers.authorization;
+      const authorization = Array.isArray(rawAuthorization)
+        ? rawAuthorization[0]
+        : rawAuthorization;
+      const result = await handler(
+        {
+          ...(authorization !== undefined ? { authorization } : {}),
+          body,
+          signal: controller.signal,
+        },
+        {},
+      );
+      if (response.writableEnded || response.destroyed) return;
+      writeJsonResponse(response, result.status, result.body);
+    } catch (error) {
+      if (!controller.signal.aborted) this.report('internal-mcp', error);
+      if (!response.headersSent && !response.writableEnded) {
+        writeJsonResponse(response, 500, internalMcpErrorBody(-32603, 'Internal error'));
+      } else if (!response.writableEnded) {
+        response.end();
+      }
+    } finally {
+      request.off('aborted', abort);
+      response.off('close', onResponseClose);
+    }
+  }
+
+  private listenOn(server: HttpServer, host: string, port: number): Promise<void> {
     return new Promise<void>((resolveListen, rejectListen) => {
       const onError = (error: Error): void => {
         server.off('listening', onListening);
@@ -307,8 +469,12 @@ export class RuntimeServer {
       };
       server.once('error', onError);
       server.once('listening', onListening);
-      server.listen(this.port, this.host);
+      server.listen(port, host);
     });
+  }
+
+  private listenTcp(server: HttpServer): Promise<void> {
+    return this.listenOn(server, this.host, this.port);
   }
 
   private listenEndpoint(server: HttpServer, endpoint: RuntimeEndpoint): Promise<string> {
@@ -344,14 +510,25 @@ export class RuntimeServer {
         port: tcpBound.port,
         url: `ws://${bracketHost(tcpBound.address)}:${tcpBound.port}`,
         ...(this.boundEndpoint !== undefined ? { endpoint: this.boundEndpoint } : {}),
+        ...(this.mcpHandler !== undefined
+          ? {
+              mcpUrl: `http://${bracketHost(tcpBound.address)}:${tcpBound.port}${INTERNAL_MCP_PATH}`,
+            }
+          : {}),
       };
     }
     if (this.boundEndpoint !== undefined) {
+      const mcpBound = this.mcpServer?.address();
+      const mcpUrl =
+        mcpBound !== null && typeof mcpBound === 'object'
+          ? `http://${bracketHost(mcpBound.address)}:${mcpBound.port}${INTERNAL_MCP_PATH}`
+          : undefined;
       return {
         host: '127.0.0.1',
         port: 0,
         url: runtimeEndpointWebSocketUrl(this.boundEndpoint),
         endpoint: this.boundEndpoint,
+        ...(mcpUrl !== undefined ? { mcpUrl } : {}),
       };
     }
     throw new Error('Runtime server did not expose a listening address');
@@ -372,41 +549,50 @@ export class RuntimeServer {
     return this.startPromise;
   }
 
-  private async doStart(): Promise<RuntimeAddress> {
+  private ensureOpen(): void {
     if (this.closed) {
       throw new SyncDomainError({ code: 'unavailable', message: 'Runtime server is shut down' });
     }
+  }
+
+  private async startIpcListener(servers: HttpServer[]): Promise<void> {
+    const endpoint = this.endpoint;
+    if (endpoint === undefined) return;
+    if (endpoint.kind === 'unix') await prepareUnixEndpoint(endpoint);
+    const server = this.createListenerServer();
+    this.ipcServer = server;
+    servers.push(server);
+    const boundPath = await this.listenEndpoint(server, endpoint);
+    this.boundEndpoint = { kind: endpoint.kind, path: boundPath };
+    if (endpoint.kind === 'unix') await secureUnixSocket(boundPath);
+    this.ensureOpen();
+  }
+
+  private async startTcpListener(servers: HttpServer[]): Promise<void> {
+    if (!this.tcpEnabled) return;
+    const server = this.createListenerServer();
+    this.tcpServer = server;
+    servers.push(server);
+    await this.listenTcp(server);
+    this.ensureOpen();
+  }
+
+  private async startMcpListener(servers: HttpServer[]): Promise<void> {
+    if (this.mcpHandler === undefined || this.tcpEnabled) return;
+    const server = this.createMcpListenerServer();
+    this.mcpServer = server;
+    servers.push(server);
+    await this.listenOn(server, DEFAULT_HOST, 0);
+    this.ensureOpen();
+  }
+
+  private async doStart(): Promise<RuntimeAddress> {
+    this.ensureOpen();
     const servers: HttpServer[] = [];
-    let endpointBound = false;
     try {
-      if (this.endpoint !== undefined) {
-        if (this.endpoint.kind === 'unix') await prepareUnixEndpoint(this.endpoint);
-        const server = this.createListenerServer();
-        this.ipcServer = server;
-        servers.push(server);
-        const boundPath = await this.listenEndpoint(server, this.endpoint);
-        endpointBound = true;
-        this.boundEndpoint = { kind: this.endpoint.kind, path: boundPath };
-        if (this.endpoint.kind === 'unix') await secureUnixSocket(boundPath);
-        if (this.closed) {
-          throw new SyncDomainError({
-            code: 'unavailable',
-            message: 'Runtime server is shut down',
-          });
-        }
-      }
-      if (this.tcpEnabled) {
-        const server = this.createListenerServer();
-        this.tcpServer = server;
-        servers.push(server);
-        await this.listenTcp(server);
-        if (this.closed) {
-          throw new SyncDomainError({
-            code: 'unavailable',
-            message: 'Runtime server is shut down',
-          });
-        }
-      }
+      await this.startIpcListener(servers);
+      await this.startTcpListener(servers);
+      await this.startMcpListener(servers);
       const address = this.buildAddress();
       this.started = true;
       this.currentAddress = address;
@@ -414,12 +600,13 @@ export class RuntimeServer {
       return address;
     } catch (error) {
       await Promise.all(servers.map((server) => this.closeListener(server).catch(() => undefined)));
-      if (endpointBound && this.boundEndpoint?.kind === 'unix') {
+      if (this.boundEndpoint?.kind === 'unix') {
         await cleanupUnixEndpoint(this.boundEndpoint).catch(() => undefined);
       }
       this.boundEndpoint = undefined;
       this.ipcServer = undefined;
       this.tcpServer = undefined;
+      this.mcpServer = undefined;
       throw error;
     }
   }
@@ -712,7 +899,7 @@ export class RuntimeServer {
 
   private async doStop(): Promise<void> {
     this.stopHeartbeat();
-    const listenerServers = [this.tcpServer, this.ipcServer].filter(
+    const listenerServers = [this.tcpServer, this.ipcServer, this.mcpServer].filter(
       (server): server is HttpServer => server !== undefined,
     );
     const listenerClosed = Promise.all(
@@ -749,6 +936,7 @@ export class RuntimeServer {
     this.boundEndpoint = undefined;
     this.tcpServer = undefined;
     this.ipcServer = undefined;
+    this.mcpServer = undefined;
   }
 
   private async settleWithin(work: Promise<unknown>, timeoutMs: number): Promise<void> {

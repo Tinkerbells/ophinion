@@ -1,7 +1,14 @@
+import { createServer } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { WebSocketServer } from 'ws';
+import { DESKTOP_PROTOCOL_VERSION } from '../bridge-protocol.js';
 import type { InstanceRecord } from '../connection.js';
 import {
   DaemonIdentityChangedError,
+  requestDaemonShutdown,
   stopExternalDaemonInstance,
   stopOwnedDaemonProcess,
   type DaemonShutdownTarget,
@@ -10,11 +17,12 @@ import {
 
 const ENDPOINT = { kind: 'unix' as const, path: '/data/runtime/daemon.sock' };
 const TARGET: DaemonShutdownTarget = { endpoint: ENDPOINT, token: 'runtime-token' };
+const RETIRED_V2_PROTOCOL_VERSION = 2;
 const RECORD: InstanceRecord = {
   pid: 4242,
   startedAt: '2026-01-01T00:00:00.000Z',
   endpoint: ENDPOINT,
-  protocolVersion: 2,
+  protocolVersion: DESKTOP_PROTOCOL_VERSION,
   serverVersion: '0.0.0',
   desktopManaged: true,
 };
@@ -216,6 +224,89 @@ describe('external desktop-managed daemon stop', () => {
     expect(result).toEqual({ graceful: false, forced: true, exited: true });
     expect(kills).toEqual(['SIGKILL']);
   });
+
+  it('falls back to a forced stop when a retired v2 daemon refuses the shutdown handshake', async () => {
+    const oldRecord: InstanceRecord = {
+      ...RECORD,
+      protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
+    };
+    let alive = true;
+    const kills: Array<NodeJS.Signals> = [];
+    const result = await stopExternalDaemonInstance({
+      record: oldRecord,
+      token: 'runtime-token',
+      deadlineMs: 10,
+      forceExitTimeoutMs: 100,
+      platform: 'linux',
+      readRecord: async () => oldRecord,
+      isAlive: () => alive,
+      killProcess: (_pid, signal) => {
+        kills.push(signal);
+        alive = false;
+      },
+      requestShutdown: async () => {
+        throw new Error(`Unsupported runtime protocol version ${DESKTOP_PROTOCOL_VERSION}`);
+      },
+      pollIntervalMs: 1,
+    });
+    expect(result).toEqual({ graceful: false, forced: true, exited: true });
+    expect(kills).toEqual(['SIGKILL']);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects a retired v2 welcome while authenticating the shutdown handshake',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'ophinion-shutdown-'));
+      const socketPath = join(dir, 'daemon.sock');
+      const server = createServer();
+      const wss = new WebSocketServer({ noServer: true });
+      server.on('upgrade', (request, socket, head) => {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          ws.on('message', (data) => {
+            const parsed = JSON.parse(String(data)) as { type?: string; requestId?: string };
+            if (parsed.type !== 'runtime.hello' || typeof parsed.requestId !== 'string') return;
+            ws.send(
+              JSON.stringify({
+                type: 'runtime.welcome',
+                payload: {
+                  requestId: parsed.requestId,
+                  protocolVersion: RETIRED_V2_PROTOCOL_VERSION,
+                  serverVersion: '0.0.0',
+                  connectionId: 'legacy-connection',
+                },
+              }),
+            );
+          });
+        });
+      });
+      const listening = Promise.withResolvers<void>();
+      server.once('error', listening.reject);
+      server.listen(socketPath, listening.resolve);
+      await listening.promise;
+      try {
+        await expect(
+          requestDaemonShutdown(
+            { endpoint: { kind: 'unix', path: socketPath }, token: 'runtime-token' },
+            { timeoutMs: 1_000 },
+          ),
+        ).rejects.toMatchObject({
+          name: 'DaemonControlError',
+          code: 'rejected',
+          safeReason: 'The local daemon returned an invalid handshake.',
+        });
+      } finally {
+        for (const client of wss.clients) client.terminate();
+        const wssClosed = Promise.withResolvers<void>();
+        wss.close(() => wssClosed.resolve());
+        await wssClosed.promise;
+        const serverClosed = Promise.withResolvers<void>();
+        server.close(() => serverClosed.resolve());
+        server.closeAllConnections?.();
+        await serverClosed.promise;
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('treats an already dead process as exited', async () => {
     let requested = false;

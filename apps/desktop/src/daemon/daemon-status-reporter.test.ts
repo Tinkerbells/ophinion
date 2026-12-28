@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DesktopStatus } from '../bridge-protocol.js';
+import { DESKTOP_PROTOCOL_VERSION, type DesktopStatus } from '../bridge-protocol.js';
 import { DesktopConnectionError, type InstanceRecord } from '../connection.js';
 import { createDesktopIpcRegistry } from '../desktop-ipc.js';
 import { createDesktopStatusStore } from '../desktop-status.js';
@@ -91,7 +91,7 @@ function ownedRecord(pid: number): InstanceRecord {
     pid,
     startedAt: `2026-01-01T00:00:0${pid % 10}.000Z`,
     endpoint: ENDPOINT,
-    protocolVersion: 2,
+    protocolVersion: DESKTOP_PROTOCOL_VERSION,
     serverVersion: '0.0.0',
     desktopManaged: true,
   };

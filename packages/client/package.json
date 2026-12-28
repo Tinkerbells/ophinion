@@ -35,6 +35,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@ophinion/program": "workspace:*",
     "@ophinion/protocol": "workspace:*",
     "mobx": "7.1.8"
   },

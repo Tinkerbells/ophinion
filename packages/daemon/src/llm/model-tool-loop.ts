@@ -66,6 +66,11 @@ function messageForToolCall(
   };
 }
 
+function isTutorEffect(toolkit: TaskToolkit | null, call: ToolCall): boolean {
+  const name = toolkit?.entryFor(call.name)?.tool.name;
+  return name === 'learning.present' || name === 'learning.propose_assessment';
+}
+
 function toolResultStatus(result: ToolResult): 'succeeded' | 'denied' | 'failed' {
   if (!result.isError) return 'succeeded';
   if (result.errorCode === 'permission_denied' || result.errorCode === 'unauthorized')
@@ -122,6 +127,8 @@ export interface ModelToolLoopOptions {
   authorizePermission: AttemptPermissionAuthorizer;
   ensureWorkspaceQuota: () => Promise<void>;
   toGatewayError: (error: unknown) => GatewayError;
+  /** Optional live authorization checked before each continuation and tool execution. */
+  authorizationCheck?: () => boolean;
 }
 
 export class ModelToolLoop {
@@ -148,7 +155,8 @@ export class ModelToolLoop {
     let lastResponse: ProviderResponse | null = null;
     const maxTurns = this.options.maxToolCalls + 1;
     const signal = execution.signal;
-    for (let turn = 0; turn < maxTurns; turn += 1) {
+    providerLoop: for (let turn = 0; turn < maxTurns; turn += 1) {
+      this.assertAuthorized();
       const callId = await execution.beginDispatch(tracker, messages, 'turn');
       const maxOutputTokens = outputTokenAllowance(tracker, model.maxOutputTokens);
       const request: ProviderRequest = {
@@ -173,13 +181,24 @@ export class ModelToolLoop {
         execution.markOutputEmitted();
       }
       await execution.recordProviderUsage(tracker, response.usage, pricing, callId);
+      this.assertAuthorized();
       if (response.toolCalls.length === 0) break;
+      const terminal =
+        record.request.chat?.tutor !== undefined &&
+        response.toolCalls.some((call) => isTutorEffect(toolkit, call));
+      if (terminal && response.toolCalls.length !== 1) {
+        throw new GatewayError({
+          code: 'provider_protocol_error',
+          message: 'A tutor presentation or assessment must be the only call in its response.',
+        });
+      }
       messages.push({
         role: 'assistant',
         content: response.text,
         toolCalls: response.toolCalls,
       });
       for (const call of response.toolCalls) {
+        this.assertAuthorized();
         if (execution.toolCalls.total >= this.options.maxToolCalls) {
           throw new GatewayError({
             code: 'llm_tool_limit',
@@ -193,9 +212,23 @@ export class ModelToolLoop {
           policy,
           tracker,
         );
+        if (
+          toolResult.isError &&
+          toolResult.errorCode === 'unauthorized' &&
+          this.options.authorizationCheck !== undefined &&
+          !this.options.authorizationCheck()
+        ) {
+          this.assertAuthorized();
+        }
         execution.markToolCalled();
-        messages.push(messageForToolCall(call, toolResult));
         await this.options.ensureWorkspaceQuota();
+        if (terminal && !toolResult.isError) {
+          // The committed effect is the reply. A learner response starts a new bounded task.
+          this.assertAuthorized();
+          outputText = response.text;
+          break providerLoop;
+        }
+        messages.push(messageForToolCall(call, toolResult));
       }
     }
     if (!lastResponse) {
@@ -215,6 +248,7 @@ export class ModelToolLoop {
         toGatewayError: this.options.toGatewayError,
         repairBudgetError: () => tracker.checkRemainingOutput() ?? tracker.checkRemainingCost(),
         generateRepair: async (prompt) => {
+          this.assertAuthorized();
           const repairMessages = [...messages, { role: 'user' as const, content: prompt }];
           const callId = await execution.beginDispatch(tracker, repairMessages, 'repair');
           const repairMaxOutputTokens = outputTokenAllowance(tracker, model.maxOutputTokens);
@@ -250,6 +284,15 @@ export class ModelToolLoop {
       usage: tracker.totals(),
     };
     return { result, usage: result.usage };
+  }
+
+  private assertAuthorized(): void {
+    if (this.options.authorizationCheck !== undefined && !this.options.authorizationCheck()) {
+      throw new GatewayError({
+        code: 'unauthorized',
+        message: 'Tutor access is no longer authorized',
+      });
+    }
   }
 
   private generateOptions(signal: AbortSignal): GenerateOptions {

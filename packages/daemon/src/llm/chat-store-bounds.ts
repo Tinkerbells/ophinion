@@ -6,8 +6,15 @@ import {
 
 // Desktop transport counts the entire sync envelope, not just the snapshot.
 export const PAGE_BYTES = CHAT_PAGE_MAX_BYTES - 4096;
-// Leave room for both messages, identifiers and a maximally escaped session summary on append.
-const TEXT_JSON_BYTES = (PAGE_BYTES - 32 * 1024) / 2;
+// An active exercise appears in both `activeStep` and its study message. Keep its serialized
+// step far enough below half a page that the duplicated active projection plus a maximally
+// escaped session summary still fits one bounded transcript page.
+export const EXERCISE_STEP_JSON_MAX_BYTES = Math.floor(PAGE_BYTES / 2) - 48 * 1024;
+// Leave room for both messages, identifiers, a maximally escaped session summary and one tutor
+// effect (three 4096-character fields can escape to roughly 74 KiB) on an append event.
+// Learning documents ride the separate single-message study event, never the append event.
+const TUTOR_EFFECT_JSON_HEADROOM = 80 * 1024;
+const TEXT_JSON_BYTES = (PAGE_BYTES - 32 * 1024 - TUTOR_EFFECT_JSON_HEADROOM) / 2;
 const MARKER = '\n[truncated]';
 
 export function jsonBytes(value: unknown): number {

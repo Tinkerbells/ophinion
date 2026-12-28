@@ -18,6 +18,7 @@ import {
   firstNumber,
   firstString,
   handleHarnessPermission,
+  harnessTaskSecrets,
   isRecord,
   mapHarnessErrorText,
   parseHarnessToolIdentity,
@@ -248,7 +249,7 @@ export function createClaudeCodeAdapter(config: ClaudeCodeAdapterConfig = {}): H
           ...(deps.permissionHandler !== undefined ? { handler: deps.permissionHandler } : {}),
           collector,
           ...(deps.reporter !== undefined ? { reporter: deps.reporter } : {}),
-          secrets: task.mcpEndpoint ? [task.mcpEndpoint.token] : [],
+          secrets: harnessTaskSecrets(task),
           nextRequestId: nextPermissionId,
         },
       );
@@ -464,7 +465,7 @@ export function createClaudeCodeAdapter(config: ClaudeCodeAdapterConfig = {}): H
       usage,
       explicitError,
       fallbackText: outputParts.join(''),
-      redactSecrets: task.mcpEndpoint ? [task.mcpEndpoint.token] : [],
+      redactSecrets: harnessTaskSecrets(task),
     });
   };
 

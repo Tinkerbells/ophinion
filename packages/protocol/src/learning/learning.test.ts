@@ -3,21 +3,26 @@ import { describe, expect, expectTypeOf, test } from 'vitest';
 import type { SyncTransactionIntentOf } from '../sync/transaction.js';
 import * as descriptor from './descriptor.js';
 import type {
+  ApplyProgramIntent,
   AttemptInput,
   AttemptMode,
   AttemptOutcome,
   AttemptRecordedPayload,
   AttemptRecordedEvent,
   ConceptInput,
+  ExerciseEvidence,
   LearningAttemptsIntent,
   LearningConceptView,
   LearningGraphIntent,
   LearningJournalRecord,
+  LearningProgramIntent,
   LearningPlanItem,
   LearningPlanMeta,
   LearningSyncArgs,
   MasteryState,
   PlanReason,
+  ProgramAppliedEvent,
+  ProgramAppliedPayload,
   RecordAttemptIntent,
   RemoveConceptIntent,
   SetPrerequisitesIntent,
@@ -82,6 +87,13 @@ const attemptInput: AttemptInput = {
   answeredAt: now,
 };
 
+const exerciseEvidence: ExerciseEvidence = {
+  questionId: 'question-1',
+  questionRevision: 2,
+  format: 'multiChoice',
+  assistance: 'scaffold',
+};
+
 const upsertIntent: UpsertConceptIntent = { kind: 'upsertConcept', concept: conceptInput };
 const prerequisitesIntent: SetPrerequisitesIntent = {
   kind: 'setPrerequisites',
@@ -137,9 +149,12 @@ describe('learning descriptor constants and types', () => {
       'concept.prerequisites_set',
       'concept.removed',
       'attempt.recorded',
+      'program.applied',
     ]);
     expect(descriptor.MASTERY_STATES).toEqual(['unseen', 'learning', 'reviewing', 'mastered']);
     expect(descriptor.ATTEMPT_MODES).toEqual(['diagnostic', 'recall', 'explain', 'code_reading']);
+    expect(descriptor.EXERCISE_FORMATS).toEqual(['answer', 'choice', 'multiChoice', 'ordering']);
+    expect(descriptor.EXERCISE_ASSISTANCE_LEVELS).toEqual(['none', 'hint', 'scaffold', 'revealed']);
     expect(descriptor.ATTEMPT_OUTCOMES).toEqual(['correct', 'partial', 'incorrect']);
     expect(descriptor.PLAN_REASONS).toEqual(['relearn', 'review', 'new']);
     expect(descriptor.MASTERY_SOURCES).toEqual(['diagnostic', 'reviews']);
@@ -163,6 +178,15 @@ describe('learning descriptor constants and types', () => {
       'diagnostic' | 'recall' | 'explain' | 'code_reading'
     >();
     expectTypeOf<AttemptOutcome>().toEqualTypeOf<'correct' | 'partial' | 'incorrect'>();
+    expectTypeOf<ExerciseEvidence>().toEqualTypeOf<{
+      questionId: string;
+      questionRevision: number;
+      format: 'answer' | 'choice' | 'multiChoice' | 'ordering';
+      assistance: 'none' | 'hint' | 'scaffold' | 'revealed';
+    }>();
+    expectTypeOf<AttemptRecordedPayload['exercise']>().toEqualTypeOf<
+      ExerciseEvidence | undefined
+    >();
     expectTypeOf<PlanReason>().toEqualTypeOf<'relearn' | 'review' | 'new'>();
     expectTypeOf<LearningGraphIntent>().toEqualTypeOf<
       UpsertConceptIntent | SetPrerequisitesIntent | RemoveConceptIntent
@@ -180,6 +204,13 @@ describe('learning descriptor constants and types', () => {
     expectTypeOf<
       SyncTransactionIntentOf<typeof descriptor.learningAttemptsTransaction>
     >().toEqualTypeOf<LearningAttemptsIntent>();
+    expectTypeOf<ProgramAppliedEvent['payload']>().toEqualTypeOf<ProgramAppliedPayload>();
+    expectTypeOf<ApplyProgramIntent['document']>().toEqualTypeOf<
+      LearningProgramIntent['document']
+    >();
+    expectTypeOf<
+      SyncTransactionIntentOf<typeof descriptor.learningProgramTransaction>
+    >().toEqualTypeOf<LearningProgramIntent>();
     expectTypeOf<LearningSyncArgs>().toEqualTypeOf<Record<never, never>>();
 
     const record: LearningJournalRecord = journalRecords[3]!;
@@ -238,6 +269,12 @@ describe('learning descriptor constants and types', () => {
       responseType: 'learning.attempts.transaction.response',
     });
     expect(descriptor.learningAttemptsTransaction.key({})).toBe('main');
+    expect(descriptor.learningProgramTransaction).toMatchObject({
+      prefix: 'learning.program',
+      requestType: 'learning.program.transaction.request',
+      responseType: 'learning.program.transaction.response',
+    });
+    expect(descriptor.learningProgramTransaction.key({})).toBe('main');
 
     expect(descriptor.learningSyncResources.resources.graph).toBe(descriptor.learningGraph);
     expect(descriptor.learningSyncResources.resources.plan).toBe(descriptor.learningPlan);
@@ -246,6 +283,9 @@ describe('learning descriptor constants and types', () => {
     );
     expect(descriptor.learningSyncResources.transactions.attempts).toBe(
       descriptor.learningAttemptsTransaction,
+    );
+    expect(descriptor.learningSyncResources.transactions.program).toBe(
+      descriptor.learningProgramTransaction,
     );
   });
 
@@ -316,6 +356,73 @@ describe('learning structural schemas', () => {
       payload: journalRecords[3]!.payload,
     };
     expect(schemas.LearningJournalEventSchema.parse(event)).toEqual(event);
+  });
+
+  test('exercise evidence is bounded and never enters plain attempt intents', () => {
+    expect(schemas.ExerciseEvidenceSchema.parse(exerciseEvidence)).toEqual(exerciseEvidence);
+    for (const format of descriptor.EXERCISE_FORMATS) {
+      expect(
+        schemas.ExerciseEvidenceSchema.safeParse({ ...exerciseEvidence, format }).success,
+      ).toBe(true);
+    }
+    for (const assistance of descriptor.EXERCISE_ASSISTANCE_LEVELS) {
+      expect(
+        schemas.ExerciseEvidenceSchema.safeParse({ ...exerciseEvidence, assistance }).success,
+      ).toBe(true);
+    }
+    const recorded = {
+      schemaVersion: 1,
+      seq: 5,
+      recordedAt: now,
+      type: descriptor.ATTEMPT_RECORDED_EVENT_TYPE,
+      payload: {
+        attemptId: 'attempt-exercise',
+        conceptId: 'concept-1',
+        mode: 'recall',
+        outcome: 'correct',
+        stepId: 'step-1',
+        stepRevision: 2,
+        conceptVersion: 'v1:2',
+        exercise: exerciseEvidence,
+      },
+    };
+    expect(schemas.LearningJournalRecordSchema.parse(recorded)).toEqual(recorded);
+    expect(
+      schemas.AttemptRecordedPayloadSchema.safeParse({
+        ...recorded.payload,
+        exercise: { ...exerciseEvidence, questionId: '' },
+      }).success,
+    ).toBe(false);
+    for (const patch of [
+      { questionId: '   ' },
+      { questionId: 'bad\nid' },
+      { questionId: 'x'.repeat(descriptor.LEARNING_QUESTION_ID_MAX_LENGTH + 1) },
+      { questionRevision: 0 },
+      { questionRevision: -1 },
+      { questionRevision: 1.5 },
+      { questionRevision: Number.MAX_SAFE_INTEGER + 1 },
+      { format: 'essay' },
+      { assistance: 'worked' },
+    ]) {
+      expect(
+        schemas.ExerciseEvidenceSchema.safeParse({ ...exerciseEvidence, ...patch }).success,
+      ).toBe(false);
+    }
+    expect(schemas.AttemptRecordedPayloadSchema.safeParse(recorded.payload).success).toBe(true);
+    expect(
+      schemas.LearningJournalRecordSchema.safeParse({
+        ...recorded,
+        payload: { ...recorded.payload, exercise: { questionId: 'q' } },
+      }).success,
+    ).toBe(false);
+
+    // Plain sync attempts ignore unknown keys, so forged evidence cannot become attempt data.
+    const parsedIntent = schemas.RecordAttemptIntentSchema.parse({
+      kind: 'recordAttempt',
+      attempt: { ...attemptInput, exercise: exerciseEvidence },
+    });
+    expect(parsedIntent).toEqual(recordAttemptIntent);
+    expect(parsedIntent.attempt).not.toHaveProperty('exercise');
   });
 
   test('sync requests, responses, updates and transaction wires round-trip', () => {
@@ -441,6 +548,127 @@ describe('learning structural schemas', () => {
       },
     };
     expect(schemas.LearningAttemptsTransactionResponseSchema.parse(rejected)).toEqual(rejected);
+  });
+
+  test('program.applied events and learning.program transactions round-trip and validate', () => {
+    const document = {
+      schemaVersion: 1,
+      program: 'frontend-interview',
+      concepts: [
+        {
+          id: 'javascript-scope',
+          title: 'Lexical scope',
+          description: 'Explain how closures capture bindings.',
+          topic: 'javascript',
+          prerequisites: [],
+        },
+        {
+          id: 'javascript-closures',
+          title: 'Closures',
+          topic: 'general',
+          prerequisites: ['javascript-scope'],
+        },
+      ],
+    };
+    const applyIntent = { kind: 'applyProgram', document };
+    expect(schemas.LearningProgramIntentSchema.parse(applyIntent)).toEqual(applyIntent);
+
+    const programEvent = {
+      type: 'program.applied',
+      payload: {
+        program: 'frontend-interview',
+        digest: 'a'.repeat(64),
+        concepts: [
+          {
+            id: 'javascript-scope',
+            title: 'Lexical scope',
+            description: 'Explain how closures capture bindings.',
+            topic: 'javascript',
+            prerequisites: [],
+          },
+          {
+            id: 'javascript-closures',
+            title: 'Closures',
+            topic: 'general',
+            prerequisites: ['javascript-scope'],
+          },
+        ],
+      },
+    };
+    expect(schemas.ProgramAppliedPayloadSchema.parse(programEvent.payload)).toEqual(
+      programEvent.payload,
+    );
+    expect(schemas.LearningJournalEventSchema.parse(programEvent)).toEqual(programEvent);
+    expect(
+      schemas.LearningJournalRecordSchema.parse({
+        schemaVersion: 1,
+        seq: 1,
+        recordedAt: now,
+        ...programEvent,
+      }),
+    ).toMatchObject(programEvent);
+
+    const request = {
+      type: 'learning.program.transaction.request',
+      requestId: 'req-program',
+      clientId: 'client-a',
+      transactionId: 7,
+      args: {},
+      intent: applyIntent,
+    };
+    expect(schemas.LearningProgramTransactionRequestSchema.parse(request)).toEqual(request);
+    const accepted = {
+      type: 'learning.program.transaction.response',
+      payload: {
+        requestId: 'req-program',
+        transactionId: 7,
+        status: 'accepted',
+        syncId: 8,
+        error: null,
+      },
+    };
+    expect(schemas.LearningProgramTransactionResponseSchema.parse(accepted)).toEqual(accepted);
+
+    expect(
+      schemas.LearningJournalEventSchema.safeParse({
+        ...programEvent,
+        payload: { ...programEvent.payload, digest: 'not-a-digest' },
+      }).success,
+    ).toBe(false);
+    expect(
+      schemas.LearningJournalEventSchema.safeParse({
+        ...programEvent,
+        payload: { ...programEvent.payload, program: 'Invalid Program' },
+      }).success,
+    ).toBe(false);
+    expect(
+      schemas.LearningJournalEventSchema.safeParse({
+        ...programEvent,
+        payload: { ...programEvent.payload, concepts: [{ id: 'a' }] },
+      }).success,
+    ).toBe(false);
+    expect(
+      schemas.LearningProgramIntentSchema.safeParse({ kind: 'deleteProgram', document }).success,
+    ).toBe(false);
+    expect(
+      schemas.LearningProgramIntentSchema.safeParse({
+        kind: 'applyProgram',
+        document: { ...document, schemaVersion: 2 },
+      }).success,
+    ).toBe(false);
+    expect(
+      schemas.LearningProgramIntentSchema.safeParse({
+        kind: 'applyProgram',
+        document: { ...document, concepts: [{ id: 'a', title: '' }] },
+      }).success,
+    ).toBe(false);
+
+    const evidenceDocument = {
+      ...document,
+      concepts: [{ ...document.concepts[0], attempts: [] }],
+    };
+    const preserved = schemas.ProgramDocumentInputSchema.parse(evidenceDocument);
+    expect(preserved.concepts[0]).toHaveProperty('attempts');
   });
 
   test('unknown keys are stripped while unknown variants and malformed fields are rejected', () => {

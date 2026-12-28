@@ -25,6 +25,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -50,10 +51,30 @@ import { Inline, Stack, Text } from '../layout';
 import { MarkdownRenderer } from '../markdown';
 import { AssistantSelectionCopySurface } from '../markdown/selection-copy/surface';
 import { Composer } from './composer';
+import { answerSubmitEnabled, manualAnswerEnabled } from './composer-answer';
 import type { ComposerAttachment } from './composer-attachments';
-import type { ComposerRetryTarget } from './composer';
+import type { ComposerAnswerIntent, ComposerIntent, ComposerRetryTarget } from './composer';
+import {
+  ASK_QUESTION_LABEL,
+  BACK_TO_ANSWER_LABEL,
+  feedbackDisclosure,
+  SUBMIT_FEEDBACK_LABEL,
+  SUBMIT_MANUALLY_LABEL,
+} from '../study/copy';
+import { isActiveExerciseStage } from '../study/exercise-logic';
+import { StudyStepCard } from '../study/study-step-card';
+import type {
+  LearningInteraction,
+  StudyNotice,
+  StudyStep,
+  StudyWorkspaceActions,
+} from '../study/types';
+import { TutorAccessNotice } from '../tutor/composer-tutor';
+import { TUTOR_PRESENT_TITLES } from '../tutor/copy';
+import { TutorEffectCard } from '../tutor/tutor-effect-card';
+import type { ComposerTutorProps, TutorEffect, TutorWorkspaceActions } from '../tutor/types';
 import { CONVERSATION_MAX_WIDTH, resolveConversationColumnWidth } from './layout';
-import { MessageActions } from './message-actions';
+import { MessageActions, MessageForkAction } from './message-actions';
 import { ReasoningBlock } from './reasoning-block';
 import { useRevealedText } from './use-revealed-text';
 import { useShellConversationWidth, useShellOpeners } from './shell-frame';
@@ -71,6 +92,7 @@ const ROLE_LABELS: Record<ShellMessageRole, string> = {
   learner: 'You',
   assistant: 'Assistant',
   system: 'System',
+  study: 'Study',
 };
 
 const WORKING_LABEL = 'Assistant is replying';
@@ -83,6 +105,92 @@ const TRANSCRIPT_CONTENT_STYLE = {
   alignItems: 'center' as const,
   paddingVertical: spacing[6],
 };
+
+const READING_LINE_OFFSET = 8;
+
+interface PendingPrependAnchor {
+  readonly rowId: string;
+  readonly top: number;
+  readonly previousFirstId: string | undefined;
+}
+
+function webTranscriptScroller(column: HTMLElement): HTMLElement | null {
+  const scroller = column.closest('[data-testid="transcript-scroller"]');
+  return scroller instanceof HTMLElement ? scroller : null;
+}
+
+function captureWebPrependAnchor(
+  column: HTMLElement,
+  previousFirstId: string | undefined,
+): { readonly anchor: PendingPrependAnchor; readonly scrollTop: number } | null {
+  const scroller = webTranscriptScroller(column);
+  if (scroller === null) return null;
+  const readingLine = scroller.getBoundingClientRect().top + READING_LINE_OFFSET;
+  for (const row of column.querySelectorAll<HTMLElement>('[id^="transcript-row-"]')) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom <= readingLine) continue;
+    return {
+      anchor: {
+        rowId: row.id.slice('transcript-row-'.length),
+        top: rect.top,
+        previousFirstId,
+      },
+      scrollTop: scroller.scrollTop,
+    };
+  }
+  return null;
+}
+
+function webPrependScrollTop(column: HTMLElement, pending: PendingPrependAnchor): number | null {
+  const scroller = webTranscriptScroller(column);
+  if (scroller === null) return null;
+  const expectedId = `transcript-row-${pending.rowId}`;
+  const row = Array.from(column.querySelectorAll<HTMLElement>('[id^="transcript-row-"]')).find(
+    (candidate) => candidate.id === expectedId,
+  );
+  if (row === undefined) return null;
+  return scroller.scrollTop + (row.getBoundingClientRect().top - pending.top);
+}
+
+function readDomRows(
+  column: HTMLElement,
+  rows: Map<string, { readonly y: number; readonly height: number }>,
+): void {
+  for (const row of column.querySelectorAll<HTMLElement>('[id^="transcript-row-"]')) {
+    rows.set(row.id.slice('transcript-row-'.length), {
+      y: row.offsetTop,
+      height: row.offsetHeight,
+    });
+  }
+}
+
+interface PendingPrependOutcome {
+  readonly clear: boolean;
+  readonly hold: boolean;
+  readonly corrected: number | null;
+}
+
+function reconcilePendingPrepend(input: {
+  readonly column: HTMLElement | null;
+  readonly pending: PendingPrependAnchor | null;
+  readonly firstId: string | undefined;
+  readonly loadingOlderMessages: boolean;
+  readonly olderMessagesError: string | null | undefined;
+}): PendingPrependOutcome {
+  if (input.pending === null) return { clear: false, hold: false, corrected: null };
+  if (input.olderMessagesError) return { clear: true, hold: false, corrected: null };
+  if (input.column !== null && input.firstId !== input.pending.previousFirstId) {
+    return {
+      clear: true,
+      hold: false,
+      corrected: webPrependScrollTop(input.column, input.pending),
+    };
+  }
+  if (!input.loadingOlderMessages && input.firstId === input.pending.previousFirstId) {
+    return { clear: true, hold: false, corrected: null };
+  }
+  return { clear: false, hold: input.loadingOlderMessages, corrected: null };
+}
 
 const COMPACT_HEADER_HEIGHT = 56;
 const COMPACT_MENU_LINE_WIDTH = 16;
@@ -172,6 +280,12 @@ interface TranscriptMessageProps {
   readonly message: ShellMessage;
   readonly pending?: boolean;
   readonly reasoningExpanded?: boolean;
+  readonly study?: StudyWorkspaceActions | undefined;
+  readonly tutor?: TutorWorkspaceActions | undefined;
+  readonly staleProgram?: boolean;
+  readonly embeddedStep?: StudyStep | undefined;
+  readonly hideAssessment?: boolean;
+  readonly learning?: LearningInteraction | undefined;
   readonly onToggleReasoning?: (messageId: string, expanded: boolean) => void;
   readonly onForkMessage?: (messageId: string) => void;
   readonly onRowLayout?: (id: string, event: LayoutChangeEvent) => void;
@@ -199,7 +313,21 @@ function MessageAttachments({ attachments }: MessageAttachmentsProps) {
   );
 }
 
-function transcriptAccessibilityLabel(message: ShellMessage): string {
+function currentProgramMessageId(messages: readonly ShellMessage[]): string | undefined {
+  let current: string | undefined;
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue;
+    const linked = message.tutorProgram?.program.messageId === message.id;
+    if (message.tutor?.kind === 'program' || linked) current = message.id;
+  }
+  return current;
+}
+
+function transcriptAccessibilityLabel(message: ShellMessage, embeddedDocument = false): string {
+  if (message.role === 'study') return `Study: ${message.step?.title ?? message.text}`;
+  if (message.role === 'assistant' && embeddedDocument && message.tutor?.kind === 'present') {
+    return TUTOR_PRESENT_TITLES[message.tutor.mode];
+  }
   const label = ROLE_LABELS[message.role];
   const textLabel = message.text.length > 0 ? `${label}: ${message.text}` : label;
   const attachments = message.attachments ?? [];
@@ -212,6 +340,7 @@ interface MessageBodyProps {
   readonly message: ShellMessage;
   readonly text: string;
   readonly streaming: boolean;
+  readonly hideText?: boolean;
   readonly reasoningExpanded: boolean;
   readonly onToggleReasoning?: (messageId: string, expanded: boolean) => void;
 }
@@ -220,6 +349,7 @@ function MessageBody({
   message,
   text,
   streaming,
+  hideText = false,
   reasoningExpanded,
   onToggleReasoning,
 }: MessageBodyProps) {
@@ -250,7 +380,7 @@ function MessageBody({
           onToggle={(messageId) => onToggleReasoning?.(messageId, reasoningExpanded)}
         />
       ) : null}
-      {text.length > 0 ? (
+      {!hideText && text.length > 0 ? (
         <View className="max-w-full" testID={`message-answer-${message.id}`}>
           <MarkdownRenderer text={text} streaming={streaming} />
         </View>
@@ -278,10 +408,96 @@ function MessageFooter({ message, settled, onForkMessage }: MessageFooterProps) 
   );
 }
 
+function scopedStudyNotice(
+  notice: (StudyNotice & { readonly stepId?: string }) | null | undefined,
+  stepId: string,
+): StudyNotice | null {
+  if (notice === undefined || notice === null) return null;
+  if (notice.stepId !== undefined && notice.stepId !== stepId) return null;
+  return { title: notice.title, message: notice.message };
+}
+
+function conversationColumnStyle(width: number) {
+  return width > 0
+    ? { width, maxWidth: '100%' as const }
+    : { width: '100%' as const, maxWidth: CONVERSATION_MAX_WIDTH };
+}
+
+function emptyStateActions(actions: ReactNode) {
+  return actions ? <View className="min-w-0 w-full">{actions}</View> : null;
+}
+
+interface StudyTranscriptCardProps {
+  readonly rowId: string;
+  readonly onForkMessage?: (messageId: string) => void;
+  readonly step: StudyStep;
+  readonly study: StudyWorkspaceActions | undefined;
+  readonly embedded?: boolean;
+  readonly hideAssessment?: boolean;
+  readonly learning?: LearningInteraction;
+  readonly onRowLayout?: (id: string, event: LayoutChangeEvent) => void;
+}
+
+function StudyTranscriptCard({
+  rowId,
+  step,
+  study,
+  embedded = false,
+  hideAssessment = false,
+  learning,
+  onRowLayout,
+  onForkMessage,
+}: StudyTranscriptCardProps) {
+  const interactive =
+    study !== undefined &&
+    step.readOnly !== true &&
+    (study.interactiveStepId === undefined || study.interactiveStepId === step.id);
+  const card = (
+    <StudyStepCard
+      step={step}
+      embedded={embedded}
+      hideAssessment={hideAssessment}
+      interactive={interactive}
+      focusHeading={!embedded && interactive && study?.focusStepId === step.id}
+      busy={study?.busyStepId === step.id}
+      disabledReason={study?.disabledReason ?? null}
+      error={scopedStudyNotice(study?.error, step.id)}
+      notice={scopedStudyNotice(study?.notice, step.id)}
+      learning={learning}
+      exercise={study?.exercise}
+      onBegin={study?.onBegin}
+      onReveal={study?.onReveal}
+      onSkip={study?.onSkip}
+      onConfirm={study?.onConfirm}
+      onContinue={study?.onContinue}
+      onFinish={study?.onFinish}
+    />
+  );
+  if (embedded) return <View className="w-full min-w-0">{card}</View>;
+  return (
+    <View
+      nativeID={`transcript-row-${rowId}`}
+      className="max-w-full items-stretch gap-1"
+      onLayout={onRowLayout ? (event) => onRowLayout(rowId, event) : undefined}
+    >
+      {card}
+      {onForkMessage && !study?.busyStepId ? (
+        <MessageForkAction messageId={rowId} onFork={onForkMessage} />
+      ) : null}
+    </View>
+  );
+}
+
 const TranscriptMessage = memo(function TranscriptMessage({
   message,
   pending = false,
   reasoningExpanded = false,
+  study,
+  tutor,
+  staleProgram = false,
+  embeddedStep,
+  hideAssessment = false,
+  learning,
   onToggleReasoning,
   onForkMessage,
   onRowLayout,
@@ -289,12 +505,27 @@ const TranscriptMessage = memo(function TranscriptMessage({
   const learner = message.role === 'learner';
   const streaming = message.status === 'streaming';
   const revealedText = useRevealedText(message.text, streaming ? 'streaming' : 'complete');
+  const embeddedDocument = embeddedStep?.tutorRequest?.document !== undefined;
+
+  if (message.role === 'study' && message.step !== undefined) {
+    return (
+      <StudyTranscriptCard
+        rowId={message.id}
+        step={message.step}
+        hideAssessment={hideAssessment}
+        learning={learning}
+        onForkMessage={onForkMessage}
+        study={study}
+        onRowLayout={onRowLayout}
+      />
+    );
+  }
 
   return (
     <View
       role="article"
       nativeID={`transcript-row-${message.id}`}
-      accessibilityLabel={transcriptAccessibilityLabel(message)}
+      accessibilityLabel={transcriptAccessibilityLabel(message, embeddedDocument)}
       className={learner ? 'max-w-full items-end gap-1' : 'max-w-full items-start gap-1'}
       onLayout={onRowLayout ? (event) => onRowLayout(message.id, event) : undefined}
     >
@@ -302,9 +533,32 @@ const TranscriptMessage = memo(function TranscriptMessage({
         message={message}
         text={revealedText}
         streaming={streaming}
+        hideText={embeddedDocument && message.role === 'assistant'}
         reasoningExpanded={reasoningExpanded}
         onToggleReasoning={onToggleReasoning}
       />
+      {message.role === 'assistant' && message.tutor !== undefined ? (
+        <View className="w-full min-w-0">
+          <TutorEffectCard
+            messageId={message.id}
+            effect={message.tutor}
+            programState={message.tutorProgram}
+            staleProgram={staleProgram}
+            hidePresentBody={embeddedDocument}
+            actions={tutor}
+          />
+        </View>
+      ) : null}
+      {embeddedStep !== undefined ? (
+        <StudyTranscriptCard
+          rowId={message.id}
+          step={embeddedStep}
+          study={study}
+          embedded
+          hideAssessment={hideAssessment}
+          learning={learning}
+        />
+      ) : null}
       <MessageFooter
         message={message}
         settled={!pending && !streaming}
@@ -319,12 +573,15 @@ function MessageHistoryHeader({
   loading,
   error,
   onLoad,
+  visible,
 }: {
+  readonly visible: boolean;
   readonly atStart: boolean;
   readonly loading: boolean;
   readonly error: string | null | undefined;
   readonly onLoad: () => void;
 }) {
+  if (!visible) return null;
   if (atStart) {
     return (
       <Text variant="caption" muted>
@@ -341,6 +598,105 @@ function MessageHistoryHeader({
       </View>
       {error ? <Alert title="Older messages unavailable" message={error} /> : null}
     </Stack>
+  );
+}
+
+function shouldScrollStudyActions(layout: ReturnType<typeof useLayout>): boolean {
+  const available = layout.height - layout.insets.top - layout.insets.bottom - layout.keyboardInset;
+  return available < 400;
+}
+
+function WorkspaceStudyActions({
+  intent,
+  reviewModelId,
+  onSubmitManually,
+  onSubmitAnswer,
+  onIntentChange,
+  busy,
+  sending,
+  answer,
+  draft,
+}: {
+  readonly intent: ComposerIntent | undefined;
+  readonly reviewModelId: string | null | undefined;
+  readonly onSubmitManually: (() => void) | undefined;
+  readonly onSubmitAnswer: (() => void) | undefined;
+  readonly onIntentChange: ((intent: ComposerIntent) => void) | undefined;
+  readonly busy: boolean;
+  readonly sending: boolean;
+  readonly answer: ComposerAnswerIntent | null | undefined;
+  readonly draft: string;
+}) {
+  if (!answer) return null;
+  const canSubmitManually = manualAnswerEnabled({
+    structured: answer.structured === true,
+    canSubmit: answer.canSubmit,
+    required: answer.required,
+    draftBlank: draft.trim().length === 0,
+  });
+  const canSubmitStructured = answerSubmitEnabled({
+    structured: true,
+    canSubmit: answer.canSubmit,
+    required: answer.required,
+    sending,
+    busy,
+    draftBlank: draft.trim().length === 0,
+  });
+  const asking = intent !== 'answer';
+  const locked = busy || sending;
+  const feedbackModel = !asking ? reviewModelId?.trim() : undefined;
+  return (
+    <View className="min-w-0 flex-row flex-wrap items-center gap-2 pb-2">
+      {!asking && answer.structured === true && onSubmitAnswer !== undefined ? (
+        <Button
+          variant="accent"
+          size="sm"
+          onPress={onSubmitAnswer}
+          busy={sending}
+          disabled={!canSubmitStructured}
+          testID="study-submit-answer"
+        >
+          {feedbackModel ? SUBMIT_FEEDBACK_LABEL : SUBMIT_MANUALLY_LABEL}
+        </Button>
+      ) : null}
+      {feedbackModel && onSubmitManually !== undefined ? (
+        <Button
+          variant="outline"
+          size="sm"
+          onPress={onSubmitManually}
+          disabled={locked || !canSubmitManually}
+          testID="study-submit-manually"
+        >
+          {SUBMIT_MANUALLY_LABEL}
+        </Button>
+      ) : null}
+      <Button
+        variant="quiet"
+        size="sm"
+        onPress={() => onIntentChange?.(asking ? 'answer' : 'ask')}
+        disabled={locked || onIntentChange === undefined}
+        testID="study-question-toggle"
+      >
+        {asking ? BACK_TO_ANSWER_LABEL : ASK_QUESTION_LABEL}
+      </Button>
+    </View>
+  );
+}
+
+function ReviewDisclosure({
+  intent,
+  modelId,
+}: {
+  intent?: ComposerIntent;
+  modelId?: string | null;
+}) {
+  if (intent !== 'answer' || !modelId) return null;
+  return (
+    <View className="pb-2">
+      <Text variant="caption" muted numberOfLines={2}>
+        {feedbackDisclosure(modelId)}
+      </Text>
+    </View>
   );
 }
 
@@ -406,6 +762,94 @@ export interface SessionWorkspaceProps {
   failureMessage?: string | null;
   emptyTitle?: string;
   emptyMessage?: string;
+  /** Optional direct study actions shown in an empty session transcript. */
+  emptyActions?: ReactNode;
+  /** Top-bar manual study actions menu trigger. */
+  studyActions?: ReactNode;
+  /** Inline study connection, placement and action feedback in the transcript. */
+  studyNotice?: ReactNode;
+  /** Committed study entries and their active-step controls. */
+  study?: StudyWorkspaceActions | undefined;
+  /** Active window-local structured interaction for generated learning documents. */
+  learning?: LearningInteraction | undefined;
+  /** Trusted tutor effects and program/evaluation actions for committed assistant messages. */
+  tutor?: TutorWorkspaceActions | undefined;
+  /** Tutor access status notice rendered in the transcript. */
+  composerTutor?: ComposerTutorProps | null;
+  intent?: ComposerIntent;
+  onIntentChange?: (intent: ComposerIntent) => void;
+  answerIntent?: ComposerAnswerIntent | null;
+  sending?: boolean;
+  /** Model used when submitting an answer for paid feedback. */
+  reviewModelId?: string | null;
+  /** Submit plain answer without requesting feedback. */
+  onSubmitManually?: () => void;
+}
+
+function indexStudyMessages(messages: readonly ShellMessage[], dismissed: ReadonlySet<string>) {
+  const questions = new Map<string, StudyStep | undefined>();
+  const assessments = new Set<string>();
+  for (const { role, tutor, id, step } of messages) {
+    if (role === 'assistant' && tutor?.kind === 'present') questions.set(id, undefined);
+    if (tutor?.kind === 'assessment' && !dismissed.has(id))
+      assessments.add(`${tutor.stepId}:${tutor.revision}`);
+    const origin = step?.tutorRequest?.messageId;
+    if (origin && questions.has(origin)) questions.set(origin, step);
+  }
+  return { questions, assessments };
+}
+
+function useTranscriptTutor(
+  tutor: TutorWorkspaceActions | undefined,
+  messages: readonly ShellMessage[],
+) {
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
+  const index = useMemo(() => indexStudyMessages(messages, dismissed), [messages, dismissed]);
+  const actions = useMemo(
+    () =>
+      tutor && {
+        ...tutor,
+        onDismissEffect(messageId: string, effect: TutorEffect) {
+          if (effect.kind === 'assessment')
+            setDismissed((previous) => new Set(previous).add(messageId));
+          tutor.onDismissEffect?.(messageId, effect);
+        },
+      },
+    [tutor],
+  );
+  return { index, actions };
+}
+
+function activeExerciseStep(
+  messages: readonly ShellMessage[],
+  study: StudyWorkspaceActions | undefined,
+): StudyStep | undefined {
+  const controls = study?.exercise;
+  if (controls === undefined) return undefined;
+  for (const message of messages) {
+    const candidate = message.step;
+    if (
+      candidate !== undefined &&
+      candidate.id === controls.stepId &&
+      candidate.readOnly !== true &&
+      candidate.exercise !== undefined &&
+      isActiveExerciseStage(candidate.exercise.stage)
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function studyRow(message: ShellMessage, index: ReturnType<typeof indexStudyMessages>) {
+  const origin = message.step?.tutorRequest?.messageId;
+  if (origin && index.questions.get(origin) === message.step) return null;
+  const embeddedStep = index.questions.get(message.id);
+  const step = embeddedStep ?? message.step;
+  return {
+    embeddedStep,
+    hideAssessment: step !== undefined && index.assessments.has(`${step.id}:${step.revision}`),
+  };
 }
 
 export function SessionWorkspace({
@@ -440,14 +884,24 @@ export function SessionWorkspace({
   failureMessage,
   emptyTitle = DEFAULT_EMPTY_TITLE,
   emptyMessage = DEFAULT_EMPTY_MESSAGE,
+  emptyActions,
+  studyActions,
+  studyNotice,
+  study,
+  learning,
+  tutor,
+  composerTutor,
+  intent,
+  onIntentChange,
+  answerIntent,
+  sending,
+  reviewModelId,
+  onSubmitManually,
 }: SessionWorkspaceProps) {
   const layout = useLayout();
   const shellColumnWidth = useShellConversationWidth();
   const columnWidth = shellColumnWidth ?? resolveConversationColumnWidth(layout.width);
-  const columnStyle =
-    columnWidth > 0
-      ? { width: columnWidth, maxWidth: '100%' as const }
-      : { width: '100%' as const, maxWidth: CONVERSATION_MAX_WIDTH };
+  const columnStyle = conversationColumnStyle(columnWidth);
   const transcriptRef = useRef<ScrollView>(null);
   const columnRef = useRef<View>(null);
   const [anchor] = useState<ReadingAnchor>(createReadingAnchor);
@@ -471,6 +925,7 @@ export function SessionWorkspace({
   } | null>(null);
   const reconcileRef = useRef<() => void>(() => undefined);
   const previousMessagesRef = useRef(messages);
+  const pendingPrependRef = useRef<PendingPrependAnchor | null>(null);
   const empty =
     messages.length === 0 && pendingMessage === null && streamingMessage === null && !busy;
 
@@ -563,26 +1018,49 @@ export function SessionWorkspace({
 
   function loadOlder() {
     // Even a short tail that currently fits the viewport should stay put on prepend.
+    const column = columnRef.current;
+    const domColumn =
+      typeof HTMLElement !== 'undefined' && column instanceof HTMLElement ? column : null;
+    const captured =
+      domColumn === null ? null : captureWebPrependAnchor(domColumn, messages[0]?.id);
+    pendingPrependRef.current = captured?.anchor ?? null;
+    if (captured !== null) scrollTopRef.current = captured.scrollTop;
     anchor.scroll(rowsCacheRef.current, scrollTopRef.current);
     followingRef.current = false;
     onLoadOlderMessages?.();
   }
 
+  const currentProgramId = currentProgramMessageId(messages);
   const firstId = messages[0]?.id;
   // The final page can arrive before loading clears and the button becomes a caption.
   const atStart = !hasOlderMessages && !loadingOlderMessages && !olderMessagesError;
   useLayoutEffect(() => {
-    if (anchor.rowId === null || followingRef.current) return;
     // RN Web observes resizes, not position-only changes. Read the same unscaled
     // offsets as onLayout before paint; native rows already report when moved.
     const column = columnRef.current;
-    if (typeof HTMLElement === 'undefined' || !(column instanceof HTMLElement)) return;
-    for (const row of column.querySelectorAll<HTMLElement>('[id^="transcript-row-"]')) {
-      rowsRef.current.set(row.id.slice('transcript-row-'.length), {
-        y: row.offsetTop,
-        height: row.offsetHeight,
-      });
+    const domColumn =
+      typeof HTMLElement !== 'undefined' && column instanceof HTMLElement ? column : null;
+    const pendingOutcome = reconcilePendingPrepend({
+      column: domColumn,
+      pending: pendingPrependRef.current,
+      firstId,
+      loadingOlderMessages,
+      olderMessagesError,
+    });
+    if (pendingOutcome.clear) pendingPrependRef.current = null;
+    if (pendingOutcome.corrected !== null && domColumn !== null) {
+      const corrected = pendingOutcome.corrected;
+      readDomRows(domColumn, rowsRef.current);
+      refreshRows();
+      anchor.scroll(rowsCacheRef.current, corrected);
+      if (Math.abs(corrected - scrollTopRef.current) > 0.5) applyScroll(corrected);
+      else scrollTopRef.current = corrected;
+      return;
     }
+    if (pendingOutcome.hold) return;
+    if (anchor.rowId === null || followingRef.current) return;
+    if (domColumn === null) return;
+    readDomRows(domColumn, rowsRef.current);
     refreshRows();
     if (olderMessagesError) {
       // Keep the retry control in view while the alert appears below it.
@@ -591,7 +1069,15 @@ export function SessionWorkspace({
     }
     const corrected = anchor.reconcile(rowsCacheRef.current, scrollTopRef.current);
     if (Math.abs(corrected - scrollTopRef.current) > 0.5) applyScroll(corrected);
-  }, [anchor, firstId, atStart, olderMessagesError, applyScroll, refreshRows]);
+  }, [
+    anchor,
+    firstId,
+    atStart,
+    olderMessagesError,
+    loadingOlderMessages,
+    applyScroll,
+    refreshRows,
+  ]);
 
   const handleRowLayout = useCallback(
     (id: string, event: LayoutChangeEvent) => {
@@ -725,13 +1211,60 @@ export function SessionWorkspace({
     [],
   );
 
+  const { index, actions: transcriptTutor } = useTranscriptTutor(tutor, messages);
+  const exerciseStep = activeExerciseStep(messages, study);
+  const accessNotice =
+    exerciseStep === undefined && composerTutor ? (
+      <TutorAccessNotice tutor={composerTutor} />
+    ) : null;
+  const hideComposer = exerciseStep !== undefined && answerIntent == null;
+  const effectiveReviewModelId = exerciseStep === undefined ? reviewModelId : null;
+  const contextActions = hideComposer ? null : (
+    <WorkspaceStudyActions
+      answer={answerIntent}
+      draft={draft}
+      intent={intent}
+      reviewModelId={effectiveReviewModelId}
+      onSubmitManually={onSubmitManually}
+      onSubmitAnswer={onSend}
+      onIntentChange={onIntentChange}
+      busy={busy}
+      sending={sending === true}
+    />
+  );
+  const scrollActions = shouldScrollStudyActions(layout);
+  const showWorking = busy && streamingMessage === null;
+  function renderMessage(message: ShellMessage) {
+    const row = studyRow(message, index);
+    if (!row) return null;
+    return (
+      <TranscriptMessage
+        key={message.id}
+        message={message}
+        reasoningExpanded={reasoningExpandedFor(message)}
+        study={study}
+        tutor={transcriptTutor}
+        staleProgram={message.tutor?.kind === 'program' && message.id !== currentProgramId}
+        learning={learning}
+        {...row}
+        onToggleReasoning={handleToggleReasoning}
+        onForkMessage={onForkMessage}
+        onRowLayout={handleRowLayout}
+      />
+    );
+  }
   return (
     <View className="flex-1 bg-surface0">
       <ShellTopBar
         title={title}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={onToggleSidebar}
-        actions={actions}
+        actions={
+          <>
+            {studyActions}
+            {actions}
+          </>
+        }
       />
       <ScrollView
         ref={transcriptRef}
@@ -748,32 +1281,26 @@ export function SessionWorkspace({
       >
         <View
           ref={columnRef}
-          className={['min-w-0 gap-4', empty ? 'flex-1 justify-center' : ''].join(' ').trim()}
+          className={['min-w-0 gap-4', empty ? 'grow justify-center' : ''].join(' ').trim()}
           style={columnStyle}
           onLayout={handleColumnLayout}
         >
           {empty ? (
-            <EmptyState title={emptyTitle} message={emptyMessage} />
+            <EmptyState
+              title={emptyTitle}
+              message={emptyMessage}
+              action={emptyStateActions(emptyActions)}
+            />
           ) : (
             <AssistantSelectionCopySurface style={{ gap: spacing[4] }}>
-              {onLoadOlderMessages && messages.length > 0 ? (
-                <MessageHistoryHeader
-                  atStart={atStart}
-                  loading={loadingOlderMessages}
-                  error={olderMessagesError}
-                  onLoad={loadOlder}
-                />
-              ) : null}
-              {messages.map((message) => (
-                <TranscriptMessage
-                  key={message.id}
-                  message={message}
-                  reasoningExpanded={reasoningExpandedFor(message)}
-                  onToggleReasoning={handleToggleReasoning}
-                  onForkMessage={onForkMessage}
-                  onRowLayout={handleRowLayout}
-                />
-              ))}
+              <MessageHistoryHeader
+                visible={onLoadOlderMessages !== undefined && messages.length > 0}
+                atStart={atStart}
+                loading={loadingOlderMessages}
+                error={olderMessagesError}
+                onLoad={loadOlder}
+              />
+              {messages.map(renderMessage)}
               {pendingMessage === null ? null : (
                 <TranscriptMessage
                   key={pendingMessage.id}
@@ -792,34 +1319,45 @@ export function SessionWorkspace({
                   onRowLayout={handleRowLayout}
                 />
               )}
-              {busy && streamingMessage === null ? <WorkingIndicator /> : null}
+              {showWorking && <WorkingIndicator />}
             </AssistantSelectionCopySurface>
           )}
+          {studyNotice}
+          {accessNotice}
+          {scrollActions && contextActions}
         </View>
       </ScrollView>
       {/* Outer ShellFrame owns safe-area and keyboard insets; do not duplicate them here. */}
-      <View className="w-full items-center pb-3">
-        <View className="w-full" style={columnStyle}>
-          <Composer
-            draft={draft}
-            onDraftChange={onDraftChange}
-            onSend={onSend}
-            onStop={onStop}
-            onRetrySend={onRetrySend}
-            retryTarget={retryTarget}
-            retryDisabledReason={retryDisabledReason}
-            busy={busy}
-            canSend={canSend}
-            disabledReason={disabledReason}
-            onConfigure={onConfigure}
-            modelSelector={modelSelector}
-            attachments={attachments}
-            onAttachmentsChange={onAttachmentsChange}
-            autoFocus={empty}
-            failureMessage={failureMessage}
-          />
+      {hideComposer ? null : (
+        <View className="w-full items-center pb-3">
+          <View className="w-full" style={columnStyle}>
+            <ReviewDisclosure intent={intent} modelId={effectiveReviewModelId} />
+            {!scrollActions && contextActions}
+            <Composer
+              draft={draft}
+              onDraftChange={onDraftChange}
+              onSend={onSend}
+              onStop={onStop}
+              onRetrySend={onRetrySend}
+              retryTarget={retryTarget}
+              retryDisabledReason={retryDisabledReason}
+              busy={busy}
+              canSend={canSend}
+              disabledReason={disabledReason}
+              onConfigure={onConfigure}
+              modelSelector={modelSelector}
+              attachments={attachments}
+              onAttachmentsChange={onAttachmentsChange}
+              autoFocus={empty}
+              failureMessage={failureMessage}
+              intent={intent}
+              answerIntent={answerIntent}
+              sending={sending}
+              reviewModelId={effectiveReviewModelId}
+            />
+          </View>
         </View>
-      </View>
+      )}
     </View>
   );
 }

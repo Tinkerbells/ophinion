@@ -139,6 +139,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
       id: draft.id,
       label: draft.label,
       enabled: draft.enabled,
+      allowProviderTools: draft.allowProviderTools,
     });
     setFieldErrors(EMPTY_ERRORS);
     setFormMessage(null);
@@ -468,6 +469,17 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           }}
           disabled={saving}
           testID="provider-enabled"
+        />
+        <Switch
+          label="Allow provider tools"
+          description="Allow provider-native tools for Tutor. Ordinary chat stays tool-free; Tutor also needs its per-model toggle in Models."
+          checked={draft.allowProviderTools}
+          onCheckedChange={(allowProviderTools) => {
+            setDraft((current) => ({ ...current, allowProviderTools }));
+            setFormMessage(null);
+          }}
+          disabled={saving}
+          testID="provider-allow-tools"
         />
         {activeMetadata !== null && visibleFields.length === 0 ? (
           <Text muted>This provider type has no additional settings.</Text>

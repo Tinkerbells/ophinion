@@ -19,6 +19,7 @@ import {
   View,
   type AccessibilityRole,
   type AccessibilityState,
+  type Role,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -112,6 +113,8 @@ export interface PressHighlightProps {
   accessibilityLabel?: string;
   accessibilityHint?: string;
   accessibilityRole?: AccessibilityRole;
+  role?: Role;
+  ariaSelected?: boolean;
   accessibilityState?: AccessibilityState;
   accessibilityCurrent?: 'page' | 'step' | 'location' | 'date' | 'time' | 'true' | 'false';
   testID?: string;
@@ -165,6 +168,8 @@ export function PressHighlight({
   accessibilityLabel,
   accessibilityHint,
   accessibilityRole,
+  role,
+  ariaSelected,
   accessibilityState,
   accessibilityCurrent,
   testID,
@@ -219,9 +224,11 @@ export function PressHighlight({
     <AnimatedPressable
       ref={ref}
       accessibilityRole={accessibilityRole ?? 'button'}
+      role={role}
       accessibilityLabel={accessibilityLabel}
       accessibilityHint={accessibilityHint}
       accessibilityState={{ ...accessibilityState, disabled: inactive, busy: busyState }}
+      aria-selected={ariaSelected}
       aria-busy={busyState || undefined}
       aria-disabled={inactive || undefined}
       aria-current={accessibilityCurrent}

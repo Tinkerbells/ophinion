@@ -1,6 +1,7 @@
 // Thin client helper for the learning projections and transactions. No local learning logic,
 // no journal access and no MobX or React imports: stores and commands use the shared sync layer.
 
+import type { ProgramDocument, ProgramDocumentInput } from '@ophinion/program';
 import type {
   AttemptInput,
   ConceptInput,
@@ -15,6 +16,7 @@ import {
   learningGraph,
   learningGraphTransaction,
   learningPlan,
+  learningProgramTransaction,
 } from '@ophinion/protocol/learning/descriptor';
 import type {
   CollectionState,
@@ -83,6 +85,14 @@ export class LearningClient {
     });
   }
 
+  applyProgram(document: ProgramDocumentInput | ProgramDocument): Promise<SyncTransactionResult> {
+    return this.transactions.submit({
+      transaction: learningProgramTransaction,
+      args: {},
+      intent: { kind: 'applyProgram', document },
+    });
+  }
+
   connected(): void {
     this.transactions.connected();
   }
@@ -107,3 +117,4 @@ export class LearningClient {
 export function createLearningClient(options: LearningClientOptions): LearningClient {
   return new LearningClient(options);
 }
+export * from './program-operations.js';

@@ -439,6 +439,16 @@ describe('TaskContentService', () => {
     expect(next.snapshot).toMatchObject({ attempt: 2, seq: 2, text: 'good' });
   });
 
+  test('private question generation content is not a client stream, even for the local administrator', () => {
+    const { service, task } = makeService();
+    task.callerId = 'ophinion.exercise-generation';
+    expect(service.allow('task-1', { callerId: 'local', admin: true })).toBe(false);
+    expect(() => service.authorize('task-1', { callerId: task.callerId })).toThrow(
+      'Task was not found',
+    );
+    service.shutdown();
+  });
+
   test('isolates slow or failing subscribers from task content production', async () => {
     const { service } = makeService();
     const received: TaskContentDelta[] = [];

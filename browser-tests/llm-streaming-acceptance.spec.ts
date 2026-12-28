@@ -25,7 +25,7 @@ import {
   transcriptMessage,
   waitForSessionRoute,
 } from './llm-helpers';
-import { observeNetwork, parseFrame } from './practice-fixtures';
+import { RUNTIME_PROTOCOL_VERSION, observeNetwork, parseFrame } from './practice-fixtures';
 const PROVIDER_REASON =
   'The provider could not complete the reply. Check it in Models and try again.';
 
@@ -121,7 +121,7 @@ async function readTaskContentSnapshot(daemon: DaemonHandle, taskId: string): Pr
         requestId: 'snapshot-hello',
         clientId: 'task-content-snapshot-reader',
         token: daemon.token,
-        protocolVersion: 2,
+        protocolVersion: RUNTIME_PROTOCOL_VERSION,
       }),
     );
     await welcome.promise;

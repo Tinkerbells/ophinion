@@ -78,7 +78,12 @@ Stop SHALL cancel the active daemon task for that session without clearing the n
 #### Scenario: Stop an active reply
 
 - **WHEN** the learner stops a running reply before any assistant content is shown
-- **THEN** the daemon task is cancelled, the session stops showing busy, the next draft is preserved and no assistant reply is appended
+- **THEN** the daemon task is cancelled, the session stops showing busy, the next draft is preserved and no conversation turn is saved
+
+#### Scenario: Stop during study
+
+- **WHEN** the learner stops a clarification while a learning step is open
+- **THEN** the step, answer draft and any already confirmed evidence remain intact
 
 #### Scenario: Stop after partial content
 

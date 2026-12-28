@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  ChatTurnTutorSchema,
   TaskSubmitRequestSchema,
   type CatalogModel,
   type ChatTurn,
@@ -19,6 +20,7 @@ import {
   type RouteSnapshot,
   type RoutingConfig,
   type SpendingCapConfig,
+  type TaskMessage,
   type TaskRecord,
   type TaskRequest,
   type TaskResult,
@@ -27,6 +29,7 @@ import {
   type TaskSubmitResponse,
   type ToolGrants,
   type ToolPolicy,
+  type WebConfigSnapshot,
 } from '@ophinion/protocol/llm';
 import { createLlmErrorEnvelope } from '@ophinion/protocol/llm/errors';
 import {
@@ -39,8 +42,19 @@ import {
   type StructuredLogSink,
 } from './errors.js';
 import type { ChatSessionCoordinator } from './chat-coordinator.js';
+import { LOCAL_RUNTIME_CALLER_ID } from './settings.js';
 import { TaskEventBuffer, TaskEventSubscriptions, type TaskEvent } from './events.js';
-import { GrantStore, requestedRequiresTools, type GrantRevocation } from './grants.js';
+import {
+  EXERCISE_GENERATION_CALLER_ID,
+  EXERCISE_GENERATION_PURPOSE,
+  GrantStore,
+  isToolFreeRequest,
+  intersectToolGrants,
+  isTutorChatRequest,
+  isTutorToolName,
+  requestedRequiresTools,
+  type GrantRevocation,
+} from './grants.js';
 import {
   isValidToolPolicyShape,
   PermissionEngine,
@@ -129,6 +143,16 @@ const MAX_PENDING_USAGE_SETTLEMENTS = 1024;
 const MAX_USAGE_REPLAY_ROUNDS = 64;
 const HARNESS_PROVIDER_TYPES = new Set(['claude-code', 'codex', 'omp', 'pi', 'acp']);
 
+export interface TutorGateway {
+  authorized(record: TaskRecord): boolean;
+  tools(record: TaskRecord): ToolRegistration[];
+  discard(taskId: string): void;
+  prepare(record: TaskRecord): TaskMessage[];
+  allowed(callerId: string, chat: ChatTurn): boolean;
+  /** Explicit per-model choice: false vetoes route-named discovery, undefined defers to route. */
+  discoveryGranted?(modelId: string): boolean | undefined;
+}
+
 export interface LlmGatewayOptions {
   clock?: () => number;
   scheduler?: TaskQueueScheduler;
@@ -147,6 +171,10 @@ export interface LlmGatewayOptions {
   tokenRegistry?: TaskMcpTokenRegistry;
   mcpEndpoint?: TaskMcpEndpoint;
   mcpEndpointUrl?: string;
+  /** Resolves the bound runtime MCP endpoint URL at task run time. */
+  getMcpEndpointUrl?: () => string | undefined;
+  /** Overrides the CLI entry invoked by the provisioned workspace shim. */
+  cliEntry?: string;
   fetch?: FetchLike;
   secrets?: SecretStore;
   resolveSecret?: (
@@ -158,7 +186,9 @@ export interface LlmGatewayOptions {
     Record<string, HarnessAdapter> | ((config: ProviderConfig) => HarnessAdapter | undefined);
   harnessRunDeps?: Partial<HarnessRunDeps>;
   getProviderSnapshot?: (configId: string) => ProviderConfigSnapshot | undefined;
-  getWebConfig?: () => import('@ophinion/protocol/llm').WebConfigSnapshot | undefined;
+  getWebConfig?: () => WebConfigSnapshot | undefined;
+  /** Explicit per-model tutor consent hooks; ordinary turns never use tutor tools. */
+  tutor?: TutorGateway;
   logger?: SafeLogger;
   logSink?: StructuredLogSink;
   redactionSecrets?: readonly string[];
@@ -207,6 +237,11 @@ interface PendingUsageSettlement {
 interface ActiveMeta {
   routeKey: string;
   effectiveGrants: ToolGrants;
+}
+
+// Private job results have their own owner, but never a separate, persistent permission.
+function grantPrincipal(callerId: string): string {
+  return callerId === EXERCISE_GENERATION_CALLER_ID ? LOCAL_RUNTIME_CALLER_ID : callerId;
 }
 
 function policyRequestsTools(policy: ToolPolicy | undefined): boolean {
@@ -284,6 +319,62 @@ export class LlmGateway {
   private pendingSubmissions = 0;
   private recoveryPublishChain: Promise<void> = Promise.resolve();
   private submitChain: Promise<void> = Promise.resolve();
+
+  private tutorAllowedToolNames(record: TaskRecord): string[] {
+    const coreTools = record.routeSnapshot.toolPolicy.coreTools;
+    if (!Array.isArray(coreTools)) return [];
+    return coreTools.filter((name) => isTutorToolName(name));
+  }
+
+  private assertTutorAuthorized(record: TaskRecord): TutorGateway {
+    const tutor = this.options.tutor;
+    if (!tutor || !tutor.authorized(record)) {
+      throw new GatewayError({
+        code: 'unauthorized',
+        message: 'Tutor access is no longer authorized for this model',
+      });
+    }
+    return tutor;
+  }
+
+  private tutorAuthorizationCheck(record: TaskRecord): (() => boolean) | undefined {
+    if (!isTutorChatRequest(record)) return undefined;
+    return () => this.options.tutor?.authorized(record) === true;
+  }
+
+  private collectTutorTaskCandidates(): Map<string, TaskRecord> {
+    const candidates = new Map<string, TaskRecord>();
+    for (const record of this.taskStore.list()) {
+      if (isTutorChatRequest(record)) candidates.set(record.id, record);
+    }
+    for (const execution of this.active.values()) {
+      if (isTutorChatRequest(execution.record)) {
+        candidates.set(execution.record.id, execution.record);
+      }
+    }
+    return candidates;
+  }
+
+  async revokeTutorTasks(predicate?: (record: TaskRecord) => boolean): Promise<string[]> {
+    const cancelled: string[] = [];
+    for (const [taskId, record] of this.collectTutorTaskCandidates()) {
+      if (
+        record.status === 'succeeded' ||
+        record.status === 'failed' ||
+        record.status === 'cancelled'
+      ) {
+        continue;
+      }
+      if (predicate !== undefined && !predicate(record)) continue;
+      try {
+        const result = await this.cancelTaskInternal(taskId, record.callerId);
+        if (result.cancelled || result.status === 'cancelled') cancelled.push(taskId);
+      } catch (error) {
+        this.report('tutor-revoke-cancel', error, taskId);
+      }
+    }
+    return cancelled;
+  }
 
   constructor(options: LlmGatewayOptions) {
     this.options = options;
@@ -411,8 +502,7 @@ export class LlmGateway {
           return this.taskStore.save(record);
         },
         claimCancellation: (id) => options.chat?.claimCancellation(id),
-        recoverTerminal: (task) =>
-          task.request.chat && options.chat?.recovered(task, task.request.chat),
+        recoverTerminal: (task) => this.recoverChatTask(task),
         clearPermissionsForTask: async (taskId) => {
           await this.taskStore.clearPermissionsForTask(taskId);
         },
@@ -1112,6 +1202,49 @@ export class LlmGateway {
     return admission.unsubscribe;
   }
 
+  private handleTerminalState(record: TaskRecord): void {
+    this.emitEvent(record.id, {
+      kind: 'finished',
+      taskId: record.id,
+      status: record.status as 'failed' | 'cancelled' | 'succeeded',
+      at: record.finishedAt ?? nowIso(this.clock),
+    });
+    if (record.status === 'failed' && record.error) {
+      this.emitEvent(record.id, {
+        kind: 'error',
+        taskId: record.id,
+        error: record.error,
+        at: record.finishedAt ?? nowIso(this.clock),
+      });
+    }
+    this.logger.info('llm.task.finished', {
+      taskId: record.id,
+      provider: record.routeSnapshot.configId,
+      providerType: record.routeSnapshot.providerType,
+      model: record.routeSnapshot.model,
+      status: record.status,
+      outcome: record.status,
+      attempts: record.attempts,
+      durationMs: record.finishedAt
+        ? Math.max(0, Date.parse(record.finishedAt) - Date.parse(record.createdAt))
+        : 0,
+      usage: record.usage,
+      toolCalls: record.toolCalls.total,
+      permissions: record.permissionSummary,
+      ...(record.error ? { errorCode: record.error.code } : {}),
+    });
+    this.lastStatus.delete(record.id);
+    this.eventSubscriptions.release(record.id);
+    if (record.request.chat) this.options.chat?.settled(record.id, record.request.chat);
+    if (isTutorChatRequest(record)) {
+      try {
+        this.options.tutor?.discard(record.id);
+      } catch (error) {
+        this.report('tutor-discard', error, record.id);
+      }
+    }
+  }
+
   private handleQueueStateChange(record: TaskRecord): void {
     this.taskContent.updateStatus(record.id, record.status, record.attempts);
     const previous = this.lastStatus.get(record.id);
@@ -1129,39 +1262,7 @@ export class LlmGateway {
       record.status === 'cancelled' ||
       record.status === 'succeeded'
     ) {
-      this.emitEvent(record.id, {
-        kind: 'finished',
-        taskId: record.id,
-        status: record.status,
-        at: record.finishedAt ?? nowIso(this.clock),
-      });
-      if (record.status === 'failed' && record.error) {
-        this.emitEvent(record.id, {
-          kind: 'error',
-          taskId: record.id,
-          error: record.error,
-          at: record.finishedAt ?? nowIso(this.clock),
-        });
-      }
-      this.logger.info('llm.task.finished', {
-        taskId: record.id,
-        provider: record.routeSnapshot.configId,
-        providerType: record.routeSnapshot.providerType,
-        model: record.routeSnapshot.model,
-        status: record.status,
-        outcome: record.status,
-        attempts: record.attempts,
-        durationMs: record.finishedAt
-          ? Math.max(0, Date.parse(record.finishedAt) - Date.parse(record.createdAt))
-          : 0,
-        usage: record.usage,
-        toolCalls: record.toolCalls.total,
-        permissions: record.permissionSummary,
-        ...(record.error ? { errorCode: record.error.code } : {}),
-      });
-      this.lastStatus.delete(record.id);
-      this.eventSubscriptions.release(record.id);
-      if (record.request.chat) this.options.chat?.settled(record.id, record.request.chat);
+      this.handleTerminalState(record);
     } else if (record.status === 'running' || record.status === 'awaiting_permission') {
       this.logger.debug('llm.task.status', {
         taskId: record.id,
@@ -1487,11 +1588,23 @@ export class LlmGateway {
     routeKey: string;
   }> {
     const env = this.buildRoutingEnvironment();
+    const tutorRequest = isTutorChatRequest(request);
+    const modelId = request.chat?.modelId;
+    const discoveryGranted =
+      tutorRequest && modelId !== undefined
+        ? this.options.tutor?.discoveryGranted?.(modelId)
+        : undefined;
     const resolution = resolveTaskRoute(
       request,
       {
-        callerGrants: this.grants.getCallerGrants(callerId),
+        callerGrants: this.grants.getCallerGrants(grantPrincipal(callerId)),
         routeGrants: this.grants.getRouteGrants(routeKey),
+        ...(tutorRequest
+          ? {
+              taskGrantsCap: this.grants.getTaskGrants(taskId),
+              ...(discoveryGranted !== undefined ? { discoveryGranted } : {}),
+            }
+          : {}),
         workspaceId: request.workspace?.kind === 'shared' ? request.workspace.id : null,
       },
       env,
@@ -1504,10 +1617,11 @@ export class LlmGateway {
         message: `Provider configuration ${resolution.snapshot.configId} is not configured`,
       });
     }
-    const taskGrants = this.grants.getTaskGrants(taskId);
-    const hasTaskCap = Object.keys(taskGrants).length > 0;
+    const toolFree = isToolFreeRequest(request);
+    const taskGrants = toolFree ? {} : this.grants.getTaskGrants(taskId);
+    const hasTaskCap = !toolFree && Object.keys(taskGrants).length > 0;
     const effectiveGrants = hasTaskCap
-      ? (await import('./grants.js')).intersectToolGrants(resolution.grants, taskGrants)
+      ? intersectToolGrants(resolution.grants, taskGrants)
       : resolution.grants;
     return {
       snapshot: resolution.snapshot,
@@ -1635,6 +1749,40 @@ export class LlmGateway {
     throw this.storageUnavailableError(operation);
   }
 
+  private assertSubmissionAuthorized(callerId: string, request: TaskSubmitRequest): void {
+    if (
+      (callerId === EXERCISE_GENERATION_CALLER_ID) !==
+      (request.purpose === EXERCISE_GENERATION_PURPOSE)
+    ) {
+      throw new GatewayError({ code: 'unauthorized', message: 'Invalid generation task owner.' });
+    }
+    if (!this.grants.hasCallerGrant(grantPrincipal(callerId), 'llm.generate')) {
+      throw new GatewayError({
+        code: 'unauthorized',
+        message: 'Caller is not granted llm.generate',
+      });
+    }
+    if (request.chat === undefined || !isTutorChatRequest(request)) {
+      const toolsUsed =
+        !isToolFreeRequest(request) &&
+        (requestedRequiresTools(request.tools) || policyRequestsTools(request.toolPolicy));
+      if (toolsUsed && !this.grants.hasCallerGrant(callerId, 'llm.tools')) {
+        throw new GatewayError({
+          code: 'unauthorized',
+          message: 'Caller is not granted llm.tools',
+        });
+      }
+      return;
+    }
+    const tutor = this.options.tutor;
+    if (!tutor || !tutor.allowed(callerId, request.chat)) {
+      throw new GatewayError({
+        code: 'unauthorized',
+        message: 'Tutor access is not authorized for this model',
+      });
+    }
+  }
+
   private prepareChatSubmission(
     chat: ChatSessionCoordinator,
     request: TaskSubmitRequest,
@@ -1658,17 +1806,11 @@ export class LlmGateway {
       throw new GatewayError({ code: 'llm_cancelled', message: 'The gateway is shutting down' });
     }
     const parsed = this.validateSubmitRequest(callerId, request);
-    if (!this.grants.hasCallerGrant(callerId, 'llm.generate')) {
-      throw new GatewayError({
-        code: 'unauthorized',
-        message: 'Caller is not granted llm.generate',
-      });
-    }
-    const toolsUsed =
-      requestedRequiresTools(request.tools) || policyRequestsTools(request.toolPolicy);
-    if (toolsUsed && !this.grants.hasCallerGrant(callerId, 'llm.tools')) {
-      throw new GatewayError({ code: 'unauthorized', message: 'Caller is not granted llm.tools' });
-    }
+    this.assertSubmissionAuthorized(callerId, parsed);
+    const toolFree = isToolFreeRequest(parsed);
+    const toolsUsed = toolFree
+      ? false
+      : requestedRequiresTools(request.tools) || policyRequestsTools(request.toolPolicy);
     if (!this.taskStore.isLoaded) {
       throw new GatewayError({
         code: 'internal',
@@ -1733,10 +1875,11 @@ export class LlmGateway {
     }
     const binding = this.grants.bindTask({
       taskId,
-      callerId,
+      callerId: grantPrincipal(callerId),
       routeKey,
-      requested: request.tools,
+      requested: isToolFreeRequest(request) ? undefined : request.tools,
       usesTools: toolsUsed,
+      toolFree: isToolFreeRequest(request),
     });
     if (!binding.ok) {
       throw new GatewayError({
@@ -1805,12 +1948,19 @@ export class LlmGateway {
       this.activeMeta.delete(taskId);
       throw gatewayErrorFromEnvelope(capacity.error);
     }
+    // A denied route, exhausted budget or full queue must not consume the learner's approval.
+    // Once WAL persistence starts its outcome may be uncertain; never release the claim then.
+    let persisting = false;
     try {
+      if (request.chat?.tutor?.intent === 'response')
+        this.options.chat!.claimTutorResponse(request.chat);
+      persisting = true;
       await this.taskStore.save(record);
     } catch (error) {
       this.queue.releaseCapacityReservation(capacity.reservation);
       this.grants.unbindTask(taskId);
       this.activeMeta.delete(taskId);
+      if (!persisting) throw gatewayErrorFromEnvelope(this.envelopeFor(error));
       this.queue.noteStorageFailure(error, { operation: 'submit-save', taskId });
       throw this.storageUnavailableError('submit-save', taskId);
     }
@@ -2075,6 +2225,63 @@ export class LlmGateway {
     return handle;
   }
 
+  private buildTutorToolkit(
+    record: TaskRecord,
+    execution: TaskExecution,
+    providerConfig: ProviderConfig,
+    capabilities: ProviderCapabilities,
+    signal: AbortSignal,
+  ): TaskToolkit | null {
+    const tutor = this.assertTutorAuthorized(record);
+    if (providerConfig.tools.enabled !== true) return null;
+    const allowed = this.tutorAllowedToolNames(record);
+    if (allowed.length === 0) return null;
+    const allowedSet = new Set(allowed);
+    const registry = new ToolRegistry({ maxTools: allowed.length });
+    for (const registration of tutor.tools(record)) {
+      if (!isTutorToolName(registration.name) || !allowedSet.has(registration.name)) continue;
+      if (registration.owner?.kind !== 'core' || registration.group !== 'core') continue;
+      if (registration.requiredGrant !== 'core') continue;
+      try {
+        registry.register({
+          ...registration,
+          allowedCallers: [record.callerId],
+        });
+      } catch (error) {
+        this.report('tutor-tool-registration', error, record.id);
+      }
+    }
+    if (registry.size === 0) return null;
+    return createTaskToolkit({
+      registry,
+      taskId: record.id,
+      callerId: record.callerId,
+      workspaceId: execution.workspace?.workspaceId ?? record.workspaceId ?? null,
+      signal,
+      callerGrants: ['llm.generate', 'llm.tools'],
+      grants: { coreTools: [...allowed] },
+      toolGroups: {
+        enabled: true,
+        groups: { web: false, core: true, plugin: false, mcp: false },
+      },
+      providerToolPolicy: providerConfig.tools,
+      toolPolicy: record.routeSnapshot.toolPolicy,
+      providerCapabilities: {
+        toolCategories: capabilities.toolCategories,
+        ...(capabilities.webTools !== undefined ? { webTools: capabilities.webTools } : {}),
+      },
+      resultCapBytes: this.resultCapBytes,
+      toolTimeoutMs: this.toolTimeoutMs,
+      authorizationCheck: () => this.options.tutor?.authorized(record) === true,
+      onError: (report) =>
+        this.logger.warn('llm.tool.failed', {
+          taskId: report.taskId,
+          tool: report.toolName,
+          errorCode: report.errorCode,
+        }),
+    });
+  }
+
   // eslint-disable-next-line sonarjs/cognitive-complexity
   private async buildToolkit(
     record: TaskRecord,
@@ -2083,6 +2290,9 @@ export class LlmGateway {
     capabilities: ProviderCapabilities,
     signal: AbortSignal,
   ): Promise<TaskToolkit | null> {
+    if (isTutorChatRequest(record)) {
+      return this.buildTutorToolkit(record, execution, providerConfig, capabilities, signal);
+    }
     const globalRegistry = this.options.tools;
     const webTools = this.options.webTools;
     const mcp = this.options.mcp;
@@ -2313,6 +2523,7 @@ export class LlmGateway {
     policy: ToolPolicy,
   ): Promise<{ result: TaskResult; usage: TaskRecord['usage'] }> {
     const client = this.createProviderClient(config);
+    const authorizationCheck = this.tutorAuthorizationCheck(record);
     return new ModelToolLoop({
       record,
       execution,
@@ -2330,6 +2541,7 @@ export class LlmGateway {
       authorizePermission: (request) => this.authorizeAttemptPermission(record, execution, request),
       ensureWorkspaceQuota: () => harnessExecution.ensureWorkspaceQuota(),
       toGatewayError: (error) => gatewayErrorFromEnvelope(this.envelopeFor(error)),
+      ...(authorizationCheck !== undefined ? { authorizationCheck } : {}),
     }).run();
   }
 
@@ -2478,18 +2690,62 @@ export class LlmGateway {
     return { config, model, capabilities: snapshot.capabilities };
   }
 
-  private async runTask(task: TaskRecord, context: TaskRunContext): Promise<TaskRunOutcome> {
-    let record = task;
-    if (task.request.chat) {
-      try {
-        if (!this.options.chat)
-          throw new GatewayError({ code: 'unsupported', message: 'Chat sessions unavailable' });
-        record = this.options.chat.forDispatch(task, task.request.chat);
-      } catch (error) {
-        this.grants.unbindTask(task.id);
-        this.activeMeta.delete(task.id);
-        return { kind: 'failed', error: this.envelopeFor(error) };
+  /** A v4 task may have committed in SQLite just before the process stopped. Its retired
+   * teaching command is never valid authorization to dispatch under the new contract. */
+  private recoverChatTask(task: TaskRecord): TaskRecord | undefined {
+    const turn = task.request.chat;
+    if (!turn) return undefined;
+    if (!turn.tutor || ChatTurnTutorSchema.safeParse(turn.tutor).success) {
+      return this.options.chat?.recovered(task, turn);
+    }
+    const chat = { ...turn };
+    delete chat.tutor;
+    const retired = { ...task, request: { ...task.request, chat } };
+    return (
+      this.options.chat?.recovered(retired, chat) ?? {
+        ...retired,
+        status: 'failed',
+        finishedAt: nowIso(this.clock),
+        nextAttemptAt: null,
+        error: createLlmErrorEnvelope({
+          code: 'llm_interrupted',
+          message: 'Tutoring changed during an upgrade. Review the saved lesson before continuing.',
+          retryable: false,
+        }),
       }
+    );
+  }
+
+  private prepareDispatchRecord(task: TaskRecord): TaskRecord {
+    if (!task.request.chat) return task;
+    if (!isTutorChatRequest(task)) {
+      if (!this.options.chat) {
+        throw new GatewayError({ code: 'unsupported', message: 'Chat sessions unavailable' });
+      }
+      return this.options.chat.forDispatch(task, task.request.chat);
+    }
+    const tutor = this.assertTutorAuthorized(task);
+    const messages = tutor.prepare(task);
+    if (!Array.isArray(messages) || messages.length === 0) {
+      throw new GatewayError({
+        code: 'internal',
+        message: 'Tutor context is unavailable',
+      });
+    }
+    return {
+      ...task,
+      request: { ...task.request, messages: messages.map((message) => ({ ...message })) },
+    };
+  }
+
+  private async runTask(task: TaskRecord, context: TaskRunContext): Promise<TaskRunOutcome> {
+    let record: TaskRecord;
+    try {
+      record = this.prepareDispatchRecord(task);
+    } catch (error) {
+      this.grants.unbindTask(task.id);
+      this.activeMeta.delete(task.id);
+      return { kind: 'failed', error: this.envelopeFor(error) };
     }
     const recoveredRouteKey = record.routeSnapshot.routeKey ?? this.deriveRouteKey(record.purpose);
     const routeKey = this.activeMeta.get(record.id)?.routeKey ?? recoveredRouteKey;
@@ -2538,7 +2794,10 @@ export class LlmGateway {
       workspace: this.options.workspace,
       mcpEndpoint: this.options.mcpEndpoint,
       mcpEndpointUrl: this.options.mcpEndpointUrl,
+      getMcpEndpointUrl: this.options.getMcpEndpointUrl,
       tokenRegistry: this.options.tokenRegistry,
+      toolGroups: this.grants.getToolGroups(),
+      cliEntry: this.options.cliEntry,
       harnessRunDeps: this.options.harnessRunDeps,
       toGatewayError: (error) => gatewayErrorFromEnvelope(this.envelopeFor(error)),
     });
@@ -2717,14 +2976,17 @@ export class LlmGateway {
             hasFallback,
             workspace: record.request.workspace,
           });
-          if (decision.action === 'retry') {
+          // A lost response after paid review may already have consumed the learner's budget.
+          if (decision.action === 'retry' && record.request.chat?.tutor?.intent !== 'response') {
             retryOutcome = true;
             await context
               .update(execution.contextUpdatePatch())
               .catch((updateError) => this.report('retry-update', updateError, record.id));
             return { kind: 'retry', error: lastError, delayMs: decision.delayMs };
           }
-          if (decision.action === 'fallback') {
+          if (decision.action === 'fallback' && isTutorChatRequest(record)) {
+            lastError = decision.error;
+          } else if (decision.action === 'fallback') {
             for (const [index, fallback] of record.routeSnapshot.fallbacks.entries()) {
               if (execution.deadlineExceeded || context.signal.aborted) break;
               const runtime = this.fallbackRuntime(record, fallback);
@@ -2852,11 +3114,21 @@ export class LlmGateway {
     }
   }
 
-  private computeEffectiveGrants(
-    record: TaskRecord,
-    routeKey: string,
-  ): import('@ophinion/protocol/llm').ToolGrants | null {
+  private computeEffectiveGrants(record: TaskRecord, routeKey: string): ToolGrants | null {
     try {
+      if (isToolFreeRequest(record.request)) {
+        const resolution = this.grants.resolveForTask({
+          callerId: grantPrincipal(record.callerId),
+          routeKey,
+          taskId: record.id,
+          toolFree: true,
+        });
+        if (!resolution.ok) return null;
+        if (!isTutorChatRequest(record)) return {};
+        if (!this.options.tutor?.authorized(record)) return null;
+        const allowed = this.tutorAllowedToolNames(record);
+        return allowed.length > 0 ? { coreTools: allowed } : {};
+      }
       const resolution = this.grants.resolveForTask({
         callerId: record.callerId,
         routeKey,

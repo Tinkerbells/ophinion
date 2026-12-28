@@ -411,6 +411,38 @@ describe('LLM structural schemas', () => {
     ).toThrow();
   });
 
+  test('providers report probed isolated tutor MCP capability without upgrading old snapshots', () => {
+    expect(
+      schemas.ProviderConfigSnapshotSchema.parse(providerSnapshot).capabilities,
+    ).not.toHaveProperty('isolatedMcpTools');
+    expect(
+      schemas.ProviderCapabilitiesSchema.parse({
+        ...providerSnapshot.capabilities,
+        isolatedMcpTools: true,
+      }).isolatedMcpTools,
+    ).toBe(true);
+    expect(
+      schemas.ProviderCapabilitiesSchema.parse({
+        ...providerSnapshot.capabilities,
+        isolatedMcpTools: false,
+      }).isolatedMcpTools,
+    ).toBe(false);
+    for (const isolatedMcpTools of ['yes', 1, null, {}]) {
+      expect(() =>
+        schemas.ProviderCapabilitiesSchema.parse({
+          ...providerSnapshot.capabilities,
+          isolatedMcpTools,
+        }),
+      ).toThrow();
+    }
+    expect(() =>
+      schemas.ProviderConfigSnapshotSchema.parse({
+        ...providerSnapshot,
+        capabilities: { ...providerSnapshot.capabilities, isolatedMcpTools: 'yes' },
+      }),
+    ).toThrow();
+  });
+
   test('malformed and unknown variants are rejected', () => {
     expect(() =>
       schemas.ProviderConfigMutationSchema.parse({ action: 'install', configId: 'x' }),

@@ -10,7 +10,7 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Plus from 'lucide-react-native/icons/plus';
 import { metrics } from '@ophinion/ui/tokens';
 import { observer } from 'mobx-react-lite';
@@ -20,24 +20,110 @@ import {
   EmptyState,
   Inline,
   LoadingState,
+  ModelSelector,
   Pane,
   PressRow,
   SettingsGroup,
   Stack,
   StatusBadge,
+  Switch,
   Text,
+  TutorAccessControl,
   useLayout,
   useTheme,
+  type ModelOption,
 } from '@ophinion/ui';
 
 import type { LlmSettingsModel } from '../llm/model';
 import { useLlmModel } from '../llm/provider';
+import { useShellModel } from './context';
+import { learningWidgets } from './learning-widgets';
 import { ConnectionSection } from './model-settings/connection-section';
 import { DefaultRouteForm } from './model-settings/default-route-form';
 import { ModelBrowser } from './model-settings/model-browser';
 import { ProviderDetail } from './model-settings/provider-detail';
 import { ProviderFormSheet } from './model-settings/provider-form-sheet';
 import { providerRowSummary } from './model-settings/model-settings-model';
+
+function resolveTutorModelId(
+  chosen: string | null,
+  active: string | undefined,
+  options: readonly ModelOption[],
+): string | undefined {
+  if (chosen !== null && options.some((option) => option.id === chosen)) return chosen;
+  if (active !== undefined && options.some((option) => option.id === active)) return active;
+  return (options.find((option) => option.status === 'ready') ?? options[0])?.id;
+}
+
+const TutorSection = observer(function TutorSection({ llm }: { readonly llm: LlmSettingsModel }) {
+  const shell = useShellModel();
+  const options = llm.modelOptions;
+  const [chosenModelId, setChosenModelId] = useState<string | null>(null);
+  const providersSeenRef = useRef(false);
+  const currentId = resolveTutorModelId(chosenModelId, shell.activeModelSelection.modelId, options);
+  const current = currentId === undefined ? undefined : options.find((o) => o.id === currentId);
+  useEffect(() => {
+    if (!llm.connected || currentId === undefined) return;
+    const force = providersSeenRef.current;
+    providersSeenRef.current = true;
+    void shell.ensureTutorAccess(currentId, force);
+  }, [currentId, llm.connected, llm.daemonId, llm.providers, shell]);
+  if (currentId === undefined || current === undefined) return null;
+  const access = shell.tutorAccessFor(currentId);
+  return (
+    <SettingsGroup>
+      <Stack gap={4}>
+        <ModelSelector
+          models={options}
+          selection={{ modelId: currentId }}
+          onChange={(next) => {
+            if (next.modelId !== undefined) setChosenModelId(next.modelId);
+          }}
+          onOpenPicker={() => void llm.openCatalog()}
+        />
+        <TutorAccessControl
+          key={currentId}
+          testID={`tutor-access-${currentId}`}
+          modelLabel={current.label}
+          access={access}
+          loading={shell.tutorAccessLoadingFor(currentId)}
+          busy={shell.tutorAccessBusyFor(currentId)}
+          error={shell.tutorAccessErrorFor(currentId)}
+          onChange={(enabled) => {
+            void shell.setTutorAccess(currentId, enabled);
+          }}
+          onRetry={() => void shell.refreshTutorAccess(currentId)}
+        />
+        {access?.enabled ? (
+          <Stack gap={3}>
+            <Switch
+              label={`Allow widget discovery for ${current.label}`}
+              description="Let the tutor look up installed exercises and code traces. Lookups can add model calls."
+              checked={access.discoverWidgets === true}
+              disabled={
+                shell.tutorAccessBusyFor(currentId) || shell.tutorAccessLoadingFor(currentId)
+              }
+              onCheckedChange={(enabled) => void shell.setTutorAccess(currentId, true, enabled)}
+            />
+            {access.discoverWidgets && !access.widgets?.length ? (
+              <Text variant="caption" muted>
+                No compatible widgets are available on this route.
+              </Text>
+            ) : null}
+            {access.widgets?.length ? (
+              <Switch
+                label="Use specialist widgets in this window"
+                description="Turn off to read these questions as text and answer manually."
+                checked={learningWidgets.enabled}
+                onCheckedChange={learningWidgets.setEnabled}
+              />
+            ) : null}
+          </Stack>
+        ) : null}
+      </Stack>
+    </SettingsGroup>
+  );
+});
 
 const ProvidersSection = observer(function ProvidersSection({
   llm,
@@ -222,6 +308,7 @@ export const ModelSettingsScreen = observer(function ModelSettingsScreen() {
                 </SettingsGroup>
               ) : null}
               {llm.providers.length > 0 && providerId === null ? models : null}
+              <TutorSection llm={llm} />
             </>
           )}
         </Stack>

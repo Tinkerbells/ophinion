@@ -16,6 +16,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import {
+  ATTEMPT_RECORDED_EVENT_TYPE,
   LEARNING_SCHEMA_VERSION,
   type LearningJournalEvent,
 } from '@ophinion/protocol/learning/descriptor';
@@ -53,6 +54,7 @@ import {
   type LearningReceiptIndexSnapshot,
   type LearningReceiptLocation,
 } from './receipt-store.js';
+import { parseStudyStepReceipts, type StudyStepReceipt } from './study.js';
 
 export {
   LEARNING_JOURNAL_SCHEMA_VERSION,
@@ -151,6 +153,7 @@ interface JournalOrderState {
   maxSyncId: number;
   seenV2: boolean;
   identities: Set<string>;
+  stepIds: Set<string>;
 }
 
 interface ReadFromDiskOptions {
@@ -220,6 +223,29 @@ async function writeDurableFile(
   } finally {
     await handle.close();
   }
+}
+
+function normalizeSnapshotReceipts(
+  stepReceipts: readonly StudyStepReceipt[] | undefined,
+  boundaryMaxSyncId: number,
+): StudyStepReceipt[] | undefined {
+  if (stepReceipts === undefined) return undefined;
+  const parsedReceipts = parseStudyStepReceipts(stepReceipts);
+  if (parsedReceipts === null) {
+    throw new LearningJournalError(
+      'invalid_snapshot',
+      'Learning snapshot study step receipts are malformed',
+    );
+  }
+  for (const receipt of parsedReceipts) {
+    if (receipt.syncId > boundaryMaxSyncId) {
+      throw new LearningJournalError(
+        'invalid_snapshot',
+        `Learning snapshot step receipt sync position ${receipt.syncId} is outside the committed journal prefix`,
+      );
+    }
+  }
+  return parsedReceipts.length > 0 ? parsedReceipts : undefined;
 }
 
 export function learningJournalPaths(dataDir: string): LearningJournalPaths {
@@ -559,6 +585,7 @@ export class LearningJournal {
       }
       order.maxSyncId = entry.maxSyncId;
       this.trackReceiptIdentity(entry, lineNumber, order);
+      this.trackStepIdentity(entry, lineNumber, order);
       return;
     }
     if (entry.maxSyncId !== order.maxSyncId) {
@@ -587,6 +614,25 @@ export class LearningJournal {
     order.identities.add(key);
   }
 
+  private trackStepIdentity(
+    entry: LearningAcceptedRecord,
+    lineNumber: number,
+    order: JournalOrderState,
+  ): void {
+    for (const event of entry.events) {
+      if (event.type !== ATTEMPT_RECORDED_EVENT_TYPE) continue;
+      const stepId = event.payload.stepId;
+      if (stepId === undefined) continue;
+      if (order.stepIds.has(stepId)) {
+        throw new LearningJournalError(
+          'malformed',
+          `Learning journal at ${this.journalPath} line ${lineNumber} has a duplicate study step receipt`,
+        );
+      }
+      order.stepIds.add(stepId);
+    }
+  }
+
   private indexEntry(
     entry: LearningJournalEntry,
     offset: number,
@@ -610,7 +656,12 @@ export class LearningJournal {
 
   private parseJournalContent(content: string): JournalFileRead {
     const entries: LearningJournalEntry[] = [];
-    const order: JournalOrderState = { maxSyncId: 0, seenV2: false, identities: new Set() };
+    const order: JournalOrderState = {
+      maxSyncId: 0,
+      seenV2: false,
+      identities: new Set(),
+      stepIds: new Set(),
+    };
     const receiptIndex = createLearningReceiptIndex();
     let expectedSeq = 1;
     let lastSeq = 0;
@@ -698,7 +749,11 @@ export class LearningJournal {
     raw: Record<string, unknown>,
     warnings: string[],
     lastSeq: number,
-  ): { journalSeq: number; state: SerializedLearningState } | null {
+  ): {
+    journalSeq: number;
+    state: SerializedLearningState;
+    stepReceipts?: StudyStepReceipt[];
+  } | null {
     const journalSeq = raw.journalSeq;
     if (typeof journalSeq !== 'number' || !Number.isSafeInteger(journalSeq) || journalSeq < 0) {
       this.snapshotWarnings(
@@ -721,7 +776,24 @@ export class LearningJournal {
       this.snapshotWarnings(warnings, this.snapshotPath, 'has a malformed state and was ignored');
       return null;
     }
-    return { journalSeq, state };
+    let stepReceipts: StudyStepReceipt[] | undefined;
+    if (raw.stepReceipts !== undefined) {
+      const parsedReceipts = parseStudyStepReceipts(raw.stepReceipts);
+      if (parsedReceipts === null) {
+        this.snapshotWarnings(
+          warnings,
+          this.snapshotPath,
+          'has malformed study step receipts and was ignored',
+        );
+        return null;
+      }
+      if (parsedReceipts.length > 0) stepReceipts = parsedReceipts;
+    }
+    return {
+      journalSeq,
+      state,
+      ...(stepReceipts !== undefined ? { stepReceipts } : {}),
+    };
   }
 
   private async readSnapshot(
@@ -786,6 +858,7 @@ export class LearningJournal {
         journalSeq: parsed.journalSeq,
         maxSyncId: 0,
         state: parsed.state,
+        ...(parsed.stepReceipts !== undefined ? { stepReceipts: parsed.stepReceipts } : {}),
       },
       warnings,
     };
@@ -822,6 +895,7 @@ export class LearningJournal {
         journalSeq: parsed.journalSeq,
         maxSyncId,
         state: parsed.state,
+        ...(parsed.stepReceipts !== undefined ? { stepReceipts: parsed.stepReceipts } : {}),
       },
       warnings,
     };
@@ -1288,6 +1362,7 @@ export class LearningJournal {
     journalSeq: number,
     state: SerializedLearningState,
     maxSyncId?: number,
+    stepReceipts?: readonly StudyStepReceipt[],
   ): Promise<LearningSnapshot> {
     if (this.closed) return Promise.reject(this.closedError());
     return this.enqueue(async () => {
@@ -1313,11 +1388,13 @@ export class LearningJournal {
           `Learning snapshot max sync position ${boundaryMaxSyncId} is outside the committed journal prefix`,
         );
       }
+      const normalizedReceipts = normalizeSnapshotReceipts(stepReceipts, boundaryMaxSyncId);
       const snapshot: LearningSnapshot = {
         schemaVersion: LEARNING_SNAPSHOT_SCHEMA_VERSION,
         journalSeq,
         maxSyncId: boundaryMaxSyncId,
         state: normalizedState,
+        ...(normalizedReceipts !== undefined ? { stepReceipts: normalizedReceipts } : {}),
       };
       const content = JSON.stringify(snapshot);
       try {

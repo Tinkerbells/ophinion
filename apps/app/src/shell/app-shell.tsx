@@ -6,8 +6,6 @@ import { Navigator, usePathname, useRouter } from 'expo-router';
 import Settings from 'lucide-react-native/icons/settings';
 import MessagesSquare from 'lucide-react-native/icons/messages-square';
 import Network from 'lucide-react-native/icons/network';
-import ClipboardCheck from 'lucide-react-native/icons/clipboard-check';
-import GraduationCap from 'lucide-react-native/icons/graduation-cap';
 import { metrics } from '@ophinion/ui/tokens';
 import { ShellRoutes } from './settings';
 import {
@@ -24,17 +22,13 @@ import { SessionContext } from './session-context';
 
 const ROUTE_DESTINATIONS = [
   { id: 'sessions', label: 'Session workspace', href: '/', order: 0 },
-  { id: 'practice', label: 'Practice', href: '/practice', order: 1 },
-  { id: 'graph', label: 'Graph', href: '/graph', order: 4 },
-  { id: 'placement', label: 'Placement', href: '/placement', order: 5 },
-  { id: 'settings', label: 'Settings', href: '/settings', order: 6 },
+  { id: 'graph', label: 'Graph', href: '/graph', order: 1 },
+  { id: 'settings', label: 'Settings', href: '/settings', order: 2 },
 ] as const;
 
 const icons: Record<string, typeof Settings> = {
   sessions: MessagesSquare,
-  practice: GraduationCap,
   graph: Network,
-  placement: ClipboardCheck,
   settings: Settings,
 };
 
@@ -187,6 +181,7 @@ export const AppShell = observer(function AppShell() {
 
   function navigate(destinationId: string, href?: string): void {
     if (destinationId !== 'settings') model.selectDestination(destinationId);
+    if (destinationId === 'sessions') model.leaveActiveSession();
     closeSidebarOnCompact();
     if (destinationId === 'settings') {
       router.push(layout.compact ? '/settings' : '/settings/models');

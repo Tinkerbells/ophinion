@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { programDocumentDigest } from '@ophinion/program';
 import {
   LEARNING_DAY_MS,
   LEARNING_PLAN_MAX_LIMIT,
@@ -23,6 +24,7 @@ import {
   serializeState,
   validateAttemptIntent,
   validateGraphIntent,
+  validateProgramIntent,
   type LearningState,
 } from './model.js';
 
@@ -322,6 +324,70 @@ describe('learning graph validation', () => {
       selfExplanation: 'Missed one step',
       answeredAt: iso(t0),
     });
+    expectDomainError(
+      () =>
+        validateAttemptIntent(harness.state, {
+          kind: 'recordAttempt',
+          attempt: {
+            conceptId: 'a',
+            mode: 'recall',
+            outcome: 'correct',
+            exercise: {
+              questionId: 'question-1',
+              questionRevision: 1,
+              format: 'choice',
+              assistance: 'none',
+            },
+          },
+        }),
+      'invalid_request',
+      'learning.invalid_input',
+    );
+  });
+
+  test('replays exercise evidence across every attempt mode without changing derived progress', () => {
+    const modes = ['diagnostic', 'recall', 'explain', 'code_reading'] as const;
+    const outcomes = ['correct', 'partial', 'correct', 'incorrect'] as const;
+    const formats = ['answer', 'choice', 'multiChoice', 'ordering'] as const;
+    const assistance = ['none', 'hint', 'scaffold', 'revealed'] as const;
+    const records = (includeExercise: boolean): LearningJournalRecord[] => [
+      {
+        schemaVersion: LEARNING_SCHEMA_VERSION,
+        seq: 1,
+        recordedAt: iso(t0),
+        type: 'concept.upserted',
+        payload: { concept: { id: 'a', title: 'Alpha', topic: 'general' } },
+      },
+      ...modes.map((mode, index): LearningJournalRecord => ({
+        schemaVersion: LEARNING_SCHEMA_VERSION,
+        seq: index + 2,
+        recordedAt: iso(t0 + (index + 1) * 1000),
+        type: 'attempt.recorded',
+        payload: {
+          attemptId: `attempt-${index + 1}`,
+          conceptId: 'a',
+          mode,
+          outcome: outcomes[index]!,
+          ...(includeExercise
+            ? {
+                exercise: {
+                  questionId: `question-${index + 1}`,
+                  questionRevision: index + 1,
+                  format: formats[index]!,
+                  assistance: assistance[index]!,
+                },
+              }
+            : {}),
+        },
+      })),
+    ];
+
+    const withoutExercise = replayEvents(records(false));
+    const withExercise = replayEvents(records(true));
+    expect(serializeState(withExercise)).toEqual(serializeState(withoutExercise));
+    expect(deriveConceptView(withExercise, 'a')).toEqual(deriveConceptView(withoutExercise, 'a'));
+    const restored = restoreState(parseSerializedLearningState(serializeState(withExercise))!);
+    expect(serializeState(restored)).toEqual(serializeState(withExercise));
   });
 });
 
@@ -756,5 +822,251 @@ describe('state replay and snapshots', () => {
     expect(parseSerializedLearningState({ concepts: [], extra: true })).toEqual({
       concepts: [],
     });
+  });
+});
+
+describe('program apply validation and reduction', () => {
+  const document = {
+    schemaVersion: 1 as const,
+    program: 'frontend-interview',
+    concepts: [
+      {
+        id: 'scope',
+        title: 'Lexical scope',
+        description: 'Explain bindings.',
+        topic: 'javascript',
+        prerequisites: [],
+      },
+      {
+        id: 'closures',
+        title: 'Closures',
+        prerequisites: ['scope'],
+      },
+    ],
+  };
+
+  test('builds one normalized program.applied event with canonical digest', () => {
+    const event = validateProgramIntent(createInitialState(), {
+      kind: 'applyProgram',
+      document: {
+        ...document,
+        concepts: [
+          { id: 'closures', title: 'Closures', prerequisites: ['scope'] },
+          {
+            id: 'scope',
+            title: 'Lexical scope',
+            description: 'Explain bindings.',
+            topic: 'javascript',
+            prerequisites: [],
+          },
+        ],
+      },
+    });
+    expect(event).toEqual({
+      type: 'program.applied',
+      payload: {
+        program: 'frontend-interview',
+        digest: programDocumentDigest({
+          schemaVersion: 1,
+          program: 'frontend-interview',
+          concepts: [
+            { id: 'closures', title: 'Closures', topic: 'general', prerequisites: ['scope'] },
+            {
+              id: 'scope',
+              title: 'Lexical scope',
+              description: 'Explain bindings.',
+              topic: 'javascript',
+              prerequisites: [],
+            },
+          ],
+        }),
+        concepts: [
+          { id: 'closures', title: 'Closures', topic: 'general', prerequisites: ['scope'] },
+          {
+            id: 'scope',
+            title: 'Lexical scope',
+            description: 'Explain bindings.',
+            topic: 'javascript',
+            prerequisites: [],
+          },
+        ],
+      },
+    });
+  });
+
+  test('maps program document diagnostics to structured refusals', () => {
+    const cycleDocument = {
+      schemaVersion: 1,
+      program: 'cycle',
+      concepts: [
+        { id: 'a', title: 'A', prerequisites: ['b'] },
+        { id: 'b', title: 'B', prerequisites: ['a'] },
+      ],
+    };
+    expectDomainError(
+      () =>
+        validateProgramIntent(createInitialState(), {
+          kind: 'applyProgram',
+          document: cycleDocument,
+        }),
+      'conflict',
+      'learning.prerequisite_cycle',
+    );
+    expectDomainError(
+      () =>
+        validateProgramIntent(createInitialState(), {
+          kind: 'applyProgram',
+          document: {
+            schemaVersion: 1,
+            program: 'missing',
+            concepts: [{ id: 'a', title: 'A', prerequisites: ['missing'] }],
+          },
+        }),
+      'not_found',
+      'learning.prerequisite_missing',
+    );
+    expectDomainError(
+      () =>
+        validateProgramIntent(createInitialState(), {
+          kind: 'applyProgram',
+          document: {
+            schemaVersion: 1,
+            program: 'evidence',
+            concepts: [{ id: 'a', title: 'A', attempts: [] }],
+          },
+        }),
+      'invalid_request',
+      'learning.invalid_program',
+    );
+    expectDomainError(
+      () =>
+        validateProgramIntent(createInitialState(), {
+          kind: 'applyProgram',
+          document: {
+            schemaVersion: 1,
+            program: 'duplicate',
+            concepts: [
+              { id: 'a', title: 'A' },
+              { id: 'a', title: 'B' },
+            ],
+          },
+        }),
+      'invalid_request',
+      'learning.invalid_program',
+    );
+    expectDomainError(
+      () => validateProgramIntent(createInitialState(), { kind: 'nope' }),
+      'invalid_request',
+      'learning.invalid_input',
+    );
+
+    const overflow = createInitialState();
+    for (let index = 0; index < 1024; index += 1) {
+      const id = `c${index}`;
+      overflow.concepts.set(id, {
+        id,
+        title: id,
+        topic: 'general',
+        prerequisites: [],
+        createdAt: iso(t0),
+        updatedAt: iso(t0),
+      });
+    }
+    expectDomainError(
+      () =>
+        validateProgramIntent(overflow, {
+          kind: 'applyProgram',
+          document: {
+            schemaVersion: 1,
+            program: 'overflow',
+            concepts: [{ id: 'new', title: 'New' }],
+          },
+        }),
+      'rejected',
+      'learning.concepts_limit',
+    );
+  });
+
+  test('applies concepts and prerequisites atomically while preserving evidence and unlisted state', () => {
+    const harness = new Harness();
+    harness.upsert('scope', { title: 'Old scope', topic: 'general' });
+    harness.upsert('unlisted', { title: 'Unlisted' });
+    harness.upsert('closures', { title: 'Old closures' });
+    harness.prerequisites('closures', ['unlisted']);
+    harness.at = iso(t0 + 500);
+    harness.attempt('scope', 'diagnostic', 'correct');
+    const beforeEvidence = harness.state.evidence.get('scope');
+    const beforeUnlisted = harness.state.concepts.get('unlisted');
+    const beforeUnlistedEvidence = harness.state.evidence.get('unlisted');
+    const event = validateProgramIntent(harness.state, {
+      kind: 'applyProgram',
+      document,
+    });
+    const beforeApplyState = serializeState(harness.state);
+    const afterState = reduceEvent(harness.state, {
+      ...event,
+      schemaVersion: LEARNING_SCHEMA_VERSION,
+      seq: 99,
+      recordedAt: iso(t0 + 1000),
+    });
+    expect(serializeState(harness.state)).toEqual(beforeApplyState);
+    expect(deriveConceptView(afterState, 'scope')).toMatchObject({
+      title: 'Lexical scope',
+      description: 'Explain bindings.',
+      topic: 'javascript',
+      mastery: 'mastered',
+      masterySource: 'diagnostic',
+      prerequisites: [],
+    });
+    expect(afterState.evidence.get('scope')).toEqual(beforeEvidence);
+    expect(deriveConceptView(afterState, 'closures')).toMatchObject({
+      title: 'Closures',
+      topic: 'general',
+      prerequisites: ['scope'],
+      mastery: 'unseen',
+    });
+    expect(afterState.concepts.get('unlisted')).toEqual(beforeUnlisted);
+    expect(afterState.evidence.get('unlisted')).toEqual(beforeUnlistedEvidence);
+  });
+
+  test('keeps concept state and evidence unchanged for an identical reapply', () => {
+    const harness = new Harness();
+    const first = validateProgramIntent(harness.state, { kind: 'applyProgram', document });
+    harness.apply(first);
+    const before = serializeState(harness.state);
+    const second = validateProgramIntent(harness.state, { kind: 'applyProgram', document });
+    const after = reduceEvent(harness.state, {
+      ...second,
+      schemaVersion: LEARNING_SCHEMA_VERSION,
+      seq: 2,
+      recordedAt: iso(t0 + 1000),
+    });
+    expect(serializeState(after)).toEqual(before);
+    expect(harness.records).toHaveLength(1);
+  });
+
+  test('rejects malformed or tampered program.applied journal events', () => {
+    const event = validateProgramIntent(createInitialState(), {
+      kind: 'applyProgram',
+      document,
+    });
+    const base = {
+      ...event,
+      schemaVersion: LEARNING_SCHEMA_VERSION,
+      seq: 1,
+      recordedAt: iso(t0),
+    } as LearningJournalRecord;
+    expect(() =>
+      reduceEvent(createInitialState(), {
+        ...base,
+        payload: { ...base.payload, digest: 'f'.repeat(64) },
+      } as LearningJournalRecord),
+    ).toThrow(/mismatched digest/);
+    expect(() =>
+      reduceEvent(createInitialState(), {
+        ...base,
+        payload: { ...base.payload, program: 'Bad' },
+      } as LearningJournalRecord),
+    ).toThrow(/invalid/);
   });
 });
