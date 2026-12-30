@@ -10,6 +10,7 @@ import { metrics } from '@ophinion/ui/tokens';
 import { ShellRoutes } from './settings';
 import {
   ShellFrame,
+  useMessages,
   ShellSidebar,
   useLayout,
   useTheme,
@@ -49,6 +50,7 @@ function focusWorkspace(): void {
 }
 
 export const AppShell = observer(function AppShell() {
+  const t = useMessages();
   const model = useShellModel();
   const router = useRouter();
   const pathname = usePathname();
@@ -195,7 +197,10 @@ export const AppShell = observer(function AppShell() {
     const Icon = icons[destination.id];
     return {
       id: destination.id,
-      label: destination.label,
+      label:
+        destination.id === 'sessions' || destination.id === 'graph' || destination.id === 'settings'
+          ? t(destination.id)
+          : destination.label,
       selected: model.selectedDestinationId === destination.id,
       icon:
         destination.icon ??

@@ -29,6 +29,7 @@ import { useLayout, type LayoutInsets } from '../../../environment';
 import { motion, useReducedMotion } from '../../../motion';
 import { radii, spacing, typography, type Colors } from '../../../tokens';
 import { useTheme } from '../../../theme';
+import { useMessages } from '../../../messages';
 import { IconButton } from '../controls/button';
 import { DialogFadeOverlay } from './dialog-fade';
 import { DismissBackdrop } from './dismiss-backdrop';
@@ -252,6 +253,7 @@ function SheetHeader({
   panHandlers,
   colors,
 }: SheetHeaderProps) {
+  const t = useMessages();
   return (
     <View
       style={[
@@ -311,7 +313,7 @@ function SheetHeader({
             }}
           >
             <IconButton
-              label="Close"
+              label={t('close')}
               size="sm"
               onPress={onClose}
               icon={<X size={CLOSE_ICON_SIZE} color={colors.foregroundMuted} />}

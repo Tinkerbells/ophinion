@@ -29,9 +29,9 @@ import {
   Switch,
   Text,
   TutorAccessControl,
+  useMessages,
   useLayout,
   useTheme,
-  type ModelOption,
 } from '@ophinion/ui';
 
 import type { LlmSettingsModel } from '../llm/model';
@@ -45,60 +45,57 @@ import { ProviderDetail } from './model-settings/provider-detail';
 import { ProviderFormSheet } from './model-settings/provider-form-sheet';
 import { providerRowSummary } from './model-settings/model-settings-model';
 
-function resolveTutorModelId(
-  chosen: string | null,
-  active: string | undefined,
-  options: readonly ModelOption[],
-): string | undefined {
-  if (chosen !== null && options.some((option) => option.id === chosen)) return chosen;
-  if (active !== undefined && options.some((option) => option.id === active)) return active;
-  return (options.find((option) => option.status === 'ready') ?? options[0])?.id;
-}
-
 const TutorSection = observer(function TutorSection({ llm }: { readonly llm: LlmSettingsModel }) {
   const shell = useShellModel();
+  const t = useMessages();
   const options = llm.modelOptions;
-  const [chosenModelId, setChosenModelId] = useState<string | null>(null);
   const providersSeenRef = useRef(false);
-  const currentId = resolveTutorModelId(chosenModelId, shell.activeModelSelection.modelId, options);
-  const current = currentId === undefined ? undefined : options.find((o) => o.id === currentId);
+  const currentId = shell.activeModelSelection.modelId;
+  const current = options.find((option) => option.id === currentId);
   useEffect(() => {
     if (!llm.connected || currentId === undefined) return;
     const force = providersSeenRef.current;
     providersSeenRef.current = true;
     void shell.ensureTutorAccess(currentId, force);
   }, [currentId, llm.connected, llm.daemonId, llm.providers, shell]);
-  if (currentId === undefined || current === undefined) return null;
+  if (!options.length) return null;
   const access = shell.tutorAccessFor(currentId);
   return (
     <SettingsGroup>
       <Stack gap={4}>
+        <Text variant="caption" muted>
+          {t('tutorScope')}
+        </Text>
         <ModelSelector
           models={options}
-          selection={{ modelId: currentId }}
+          busy={shell.activeBusy}
+          selection={shell.activeModelSelection}
           onChange={(next) => {
-            if (next.modelId !== undefined) setChosenModelId(next.modelId);
+            if (shell.activeSessionId === null) shell.selectHomeModel(next);
+            else void shell.selectModel(shell.activeSessionId, next);
           }}
           onOpenPicker={() => void llm.openCatalog()}
         />
-        <TutorAccessControl
-          key={currentId}
-          testID={`tutor-access-${currentId}`}
-          modelLabel={current.label}
-          access={access}
-          loading={shell.tutorAccessLoadingFor(currentId)}
-          busy={shell.tutorAccessBusyFor(currentId)}
-          error={shell.tutorAccessErrorFor(currentId)}
-          onChange={(enabled) => {
-            void shell.setTutorAccess(currentId, enabled);
-          }}
-          onRetry={() => void shell.refreshTutorAccess(currentId)}
-        />
-        {access?.enabled ? (
+        {current && currentId ? (
+          <TutorAccessControl
+            key={currentId}
+            testID={`tutor-access-${currentId}`}
+            modelLabel={current.label}
+            access={access}
+            loading={shell.tutorAccessLoadingFor(currentId)}
+            busy={shell.tutorAccessBusyFor(currentId)}
+            error={shell.tutorAccessErrorFor(currentId)}
+            onChange={(enabled) => {
+              void shell.setTutorAccess(currentId, enabled);
+            }}
+            onRetry={() => void shell.refreshTutorAccess(currentId)}
+          />
+        ) : null}
+        {current && currentId && access?.enabled ? (
           <Stack gap={3}>
             <Switch
-              label={`Allow widget discovery for ${current.label}`}
-              description="Let the tutor look up installed exercises and code traces. Lookups can add model calls."
+              label={t('allowWidgetDiscovery', { name: current.label })}
+              description={t('allowWidgetDiscoveryHelp')}
               checked={access.discoverWidgets === true}
               disabled={
                 shell.tutorAccessBusyFor(currentId) || shell.tutorAccessLoadingFor(currentId)
@@ -107,13 +104,13 @@ const TutorSection = observer(function TutorSection({ llm }: { readonly llm: Llm
             />
             {access.discoverWidgets && !access.widgets?.length ? (
               <Text variant="caption" muted>
-                No compatible widgets are available on this route.
+                {t('noCompatibleWidgets')}
               </Text>
             ) : null}
             {access.widgets?.length ? (
               <Switch
-                label="Use specialist widgets in this window"
-                description="Turn off to read these questions as text and answer manually."
+                label={t('useSpecialistWidgets')}
+                description={t('useSpecialistWidgetsHelp')}
                 checked={learningWidgets.enabled}
                 onCheckedChange={learningWidgets.setEnabled}
               />
@@ -137,17 +134,16 @@ const ProvidersSection = observer(function ProvidersSection({
   readonly onAdd: () => void;
 }) {
   const colors = useTheme();
+  const t = useMessages();
   const addDisabled =
     !llm.connected ||
     llm.providerTypesLoading ||
     !llm.providerTypesLoaded ||
     llm.providerTypes.length === 0;
   const selectedProvider = providerId === null ? null : llm.providerView(providerId);
-  const emptyProvidersMessage = llm.connected
-    ? 'Add a provider to make models available in chat.'
-    : 'No model providers are connected yet.';
+  const emptyProvidersMessage = llm.connected ? t('addHelp') : t('noConnection');
   const emptyProviders = llm.catalogEmpty ? (
-    <EmptyState title="No providers configured" message={emptyProvidersMessage} />
+    <EmptyState title={t('noProviders')} message={emptyProvidersMessage} />
   ) : (
     <Text variant="label" muted>
       {emptyProvidersMessage}
@@ -156,7 +152,7 @@ const ProvidersSection = observer(function ProvidersSection({
   return (
     <Stack gap={3}>
       <Inline gap={3}>
-        <Text variant="sectionTitle">Providers</Text>
+        <Text variant="sectionTitle">{t('providers')}</Text>
         <Button
           icon={<Plus size={metrics.iconSize.sm} color={colors.foreground} />}
           size="sm"
@@ -164,20 +160,20 @@ const ProvidersSection = observer(function ProvidersSection({
           onPress={onAdd}
           disabled={addDisabled}
         >
-          Add provider
+          {t('addProvider')}
         </Button>
       </Inline>
       {llm.providerTypesLoading ? (
         <Text variant="caption" muted>
-          Loading provider types.
+          {t('loadingProviderTypes')}
         </Text>
       ) : null}
       {llm.providerTypesError !== null ? (
         <Stack gap={2}>
-          <Alert title="Provider types unavailable" message={llm.providerTypesError} />
+          <Alert title={t('providerTypesUnavailable')} message={llm.providerTypesError} />
           <Inline gap={2}>
             <Button size="sm" variant="outline" onPress={() => void llm.loadProviderTypes(true)}>
-              Retry provider types
+              {t('retryProviderTypes')}
             </Button>
           </Inline>
         </Stack>
@@ -187,16 +183,19 @@ const ProvidersSection = observer(function ProvidersSection({
       ) : (
         <Stack gap={0}>
           {llm.providers.map((view) => {
-            const summary = providerRowSummary({
-              enabled: view.enabled,
-              status: view.status,
-              typeLabel: view.typeLabel,
-              configType: view.config.type,
-              modelCount: view.models.length,
-              stale: view.stale,
-              refreshing: view.refreshing,
-              connected: view.connected,
-            });
+            const summary = providerRowSummary(
+              {
+                enabled: view.enabled,
+                status: view.status,
+                typeLabel: view.typeLabel,
+                configType: view.config.type,
+                modelCount: view.models.length,
+                stale: view.stale,
+                refreshing: view.refreshing,
+                connected: view.connected,
+              },
+              t,
+            );
             const selected = providerId === view.configId;
             return (
               <PressRow
@@ -217,7 +216,7 @@ const ProvidersSection = observer(function ProvidersSection({
         <Stack gap={3}>
           <Inline gap={2}>
             <Button variant="quiet" size="sm" onPress={() => onSelect(null)}>
-              Back to models
+              {t('backToModels')}
             </Button>
           </Inline>
           <ProviderDetail
@@ -230,11 +229,11 @@ const ProvidersSection = observer(function ProvidersSection({
       ) : null}
       {providerId !== null && selectedProvider === null ? (
         <Stack gap={3}>
-          <Text variant="sectionTitle">Provider unavailable</Text>
-          <Text muted>This provider configuration is no longer present on the daemon.</Text>
+          <Text variant="sectionTitle">{t('providerUnavailable')}</Text>
+          <Text muted>{t('providerUnavailableMessage')}</Text>
           <Inline gap={2}>
             <Button variant="outline" onPress={() => onSelect(null)}>
-              Clear selection
+              {t('clearSelection')}
             </Button>
           </Inline>
         </Stack>
@@ -246,6 +245,7 @@ const ProvidersSection = observer(function ProvidersSection({
 export const ModelSettingsScreen = observer(function ModelSettingsScreen() {
   const llm = useLlmModel();
   const { compact } = useLayout();
+  const t = useMessages();
   const [providerId, setProviderId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
 
@@ -261,7 +261,7 @@ export const ModelSettingsScreen = observer(function ModelSettingsScreen() {
   const models = (
     <Stack gap={3}>
       <Inline gap={2}>
-        <Text variant="sectionTitle">All models</Text>
+        <Text variant="sectionTitle">{t('allModels')}</Text>
       </Inline>
       <ModelBrowser llm={llm} />
     </Stack>
@@ -276,7 +276,7 @@ export const ModelSettingsScreen = observer(function ModelSettingsScreen() {
           </SettingsGroup>
           {llm.catalogError !== null ? (
             <Stack gap={2}>
-              <Alert title="Provider catalog unavailable" message={llm.catalogError} />
+              <Alert title={t('providerCatalogUnavailable')} message={llm.catalogError} />
               <Inline gap={2}>
                 <Button
                   size="sm"
@@ -284,13 +284,13 @@ export const ModelSettingsScreen = observer(function ModelSettingsScreen() {
                   onPress={() => void llm.openCatalog()}
                   disabled={!llm.connected}
                 >
-                  Retry
+                  {t('retry')}
                 </Button>
               </Inline>
             </Stack>
           ) : null}
           {llm.catalogLoading ? (
-            <LoadingState label="Loading providers" />
+            <LoadingState label={t('loadingProviders')} />
           ) : (
             <>
               <SettingsGroup>
@@ -301,14 +301,14 @@ export const ModelSettingsScreen = observer(function ModelSettingsScreen() {
                   onAdd={() => setCreateOpen(true)}
                 />
               </SettingsGroup>
+              <TutorSection llm={llm} />
               {llm.providers.length > 0 ? (
                 <SettingsGroup>
-                  <Text variant="sectionTitle">Default route</Text>
+                  <Text variant="sectionTitle">{t('defaultRoute')}</Text>
                   <DefaultRouteForm llm={llm} />
                 </SettingsGroup>
               ) : null}
               {llm.providers.length > 0 && providerId === null ? models : null}
-              <TutorSection llm={llm} />
             </>
           )}
         </Stack>

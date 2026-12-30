@@ -653,6 +653,27 @@ describe('LlmSettingsModel catalog mapping', () => {
     expect(uncheckedView?.checkedAt).toBeNull();
     expect(uncheckedView?.unchecked).toBe(true);
     expect(uncheckedView?.freshnessReason).toBe('unchecked');
+    expect(model.modelOptions[0]).toMatchObject({
+      status: 'unavailable',
+      unavailableReason: 'stale',
+    });
+    expect(model.modelOptions[1]).toMatchObject({ status: 'ready', stale: true });
+  });
+
+  test('age alone does not block a live model, but unsynced rows cannot be selected', async () => {
+    const expired = providerSnapshot('p1', {
+      catalog: {
+        models: [{ id: 'm', label: 'Model', supportsTools: true }],
+        fetchedAt: '2026-12-25T00:00:00.000Z',
+      },
+    });
+    const { connection, model } = await makeModel({
+      providers: [expired],
+      providerStatus: 'stale',
+    });
+    expect(model.modelOptions[0]?.status).toBe('unavailable');
+    connection.setProviders([expired], 'ready');
+    expect(model.modelOptions[0]).toMatchObject({ status: 'ready', stale: true });
   });
 
   test('keeps last non-empty rows while refreshing and coalesces concurrent opens', async () => {

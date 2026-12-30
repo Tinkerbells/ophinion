@@ -5,6 +5,7 @@ import Check from 'lucide-react-native/icons/check';
 import { dark, light, paper, metrics, radii, type Appearance, type Colors } from '../../../tokens';
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
+import { useMessages } from '../../../messages';
 import { Text } from '../layout';
 import { PressHighlight } from './button';
 
@@ -95,6 +96,8 @@ function Miniature({ colors: c, half }: { colors: Colors; half?: 'left' | 'right
 }
 
 const modes = ['system', 'light', 'dark'] as const;
+const MODE_LABELS = { system: 'modeSystem', light: 'modeLight', dark: 'modeDark' } as const;
+const THEME_LABELS = { notion: 'themeNotion', paper: 'themePaper' } as const;
 export function AppearancePicker({
   lightTheme,
   value,
@@ -106,6 +109,7 @@ export function AppearancePicker({
 }) {
   const { compact } = useLayout();
   const colors = useTheme();
+  const t = useMessages();
   const day = lightTheme === 'paper' ? paper : light;
 
   const usingPaper =
@@ -113,11 +117,11 @@ export function AppearancePicker({
   const standard = usingPaper ? 'light' : value;
   return (
     <View className="gap-3">
-      <Text variant="sectionTitle">Color scheme</Text>
+      <Text variant="sectionTitle">{t('colorScheme')}</Text>
       <View className={compact ? 'flex-row gap-1' : 'flex-row gap-3'}>
         {modes.map((mode) => {
           const selected = value === mode || (value === 'paper' && mode === 'light');
-          const label = mode[0]!.toUpperCase() + mode.slice(1);
+          const label = t(MODE_LABELS[mode]);
           return (
             <PressHighlight
               key={mode}
@@ -158,23 +162,24 @@ export function AppearancePicker({
         })}
       </View>
       <View className="pt-4">
-        <Text variant="sectionTitle">Theme</Text>
+        <Text variant="sectionTitle">{t('theme')}</Text>
       </View>
       <View className="flex-row flex-wrap gap-2">
         {(
           [
-            ['Notion', colors.surface0 === dark.surface0 ? dark : light],
-            ['Paper', paper],
+            ['notion', colors.surface0 === dark.surface0 ? dark : light],
+            ['paper', paper],
           ] as const
-        ).map(([label, palette]) => {
-          const selected = (label === 'Paper') === usingPaper;
+        ).map(([key, palette]) => {
+          const label = t(THEME_LABELS[key]);
+          const selected = (key === 'paper') === usingPaper;
           return (
             <PressHighlight
-              key={label}
+              key={key}
               accessibilityLabel={label}
               accessibilityState={{ selected }}
               accessibilityCurrent={selected ? 'true' : undefined}
-              onPress={() => onChange(label === 'Paper' ? 'paper' : standard)}
+              onPress={() => onChange(key === 'paper' ? 'paper' : standard)}
               hoverStyle={null}
               highlightStyle={null}
               className="flex-1 gap-2 rounded-lg border border-border p-3"

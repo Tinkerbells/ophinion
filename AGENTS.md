@@ -2,10 +2,10 @@
 
 ## Language
 
-- Everything in the repository MUST be written in English: docs, OpenSpec artifacts, code, comments,
-  test names, commit messages, and any files written by agents.
-- NEVER write Russian or any other non-English text into repo files, including notes, TODOs,
-  temporary files, and UI copy.
+- Write repository files in English, including docs, OpenSpec artifacts, code, comments, test names,
+  commit messages, notes, temporary files, and default UI copy.
+- Only translated message values in `packages/ui/src/locales/*.json` may use other languages.
+  Keep message IDs in English. Do not put translated literals in components or tests.
 
 ## Direction
 

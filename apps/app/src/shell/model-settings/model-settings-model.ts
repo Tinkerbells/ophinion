@@ -22,6 +22,7 @@ import {
   type ProviderStatus,
   type ProviderTypeMetadata,
 } from '@ophinion/protocol/llm';
+import { englishTranslate, type Translate } from '@ophinion/ui/messages';
 import { validateProviderConfig } from '../../llm/validation';
 
 export type BadgeTone = 'success' | 'warning' | 'danger';
@@ -32,31 +33,37 @@ export interface ProviderStatusPresentation {
   readonly message: string;
 }
 
-export function providerStatusPresentation(status: ProviderStatus): ProviderStatusPresentation {
+export function providerStatusPresentation(
+  status: ProviderStatus,
+  t: Translate = englishTranslate,
+): ProviderStatusPresentation {
   switch (status) {
     case 'ready':
-      return { label: 'Ready', tone: 'success', message: 'The provider is ready.' };
+      return { label: t('providerReady'), tone: 'success', message: t('providerReadyMessage') };
     case 'unauthenticated':
       return {
-        label: 'Not authenticated',
+        label: t('providerNotAuthenticated'),
         tone: 'warning',
-        message: 'The provider requires authentication in its own tool or configuration.',
+        message: t('providerAuthMessage'),
       };
     case 'not_installed':
       return {
-        label: 'Not installed',
+        label: t('providerNotInstalled'),
         tone: 'warning',
-        message:
-          'The provider executable was not found. Install it outside Ophinion, then refresh.',
+        message: t('providerNotInstalledMessage'),
       };
     case 'unreachable':
       return {
-        label: 'Unreachable',
+        label: t('providerUnreachable'),
         tone: 'danger',
-        message: 'The provider could not be reached.',
+        message: t('providerUnreachableMessage'),
       };
     case 'disabled':
-      return { label: 'Disabled', tone: undefined, message: 'The provider is disabled.' };
+      return {
+        label: t('providerDisabled'),
+        tone: undefined,
+        message: t('providerDisabledMessage'),
+      };
   }
 }
 
@@ -73,24 +80,28 @@ export function filterProviderModels<T extends { readonly id: string; readonly l
   });
 }
 
-export function formatModelCount(count: number): string {
-  return `${count} model${count === 1 ? '' : 's'}`;
+export function formatModelCount(count: number, t: Translate = englishTranslate): string {
+  return t('modelCount', { count });
 }
 
 /** Formats a bounded last-checked label without inventing a timestamp when none exists. */
-export function formatCheckedAt(checkedAt: string | null, now = Date.now()): string {
-  if (checkedAt === null || checkedAt.length === 0) return 'Not checked yet';
+export function formatCheckedAt(
+  checkedAt: string | null,
+  now = Date.now(),
+  t: Translate = englishTranslate,
+): string {
+  if (checkedAt === null || checkedAt.length === 0) return t('checkedNotChecked');
   const parsed = Date.parse(checkedAt);
-  if (!Number.isFinite(parsed)) return 'Not checked yet';
+  if (!Number.isFinite(parsed)) return t('checkedNotChecked');
   const diff = Math.max(0, now - parsed);
   const minute = 60_000;
   const hour = 60 * minute;
   const day = 24 * hour;
-  if (diff < minute) return 'Checked just now';
-  if (diff < hour) return `Checked ${Math.floor(diff / minute)} min ago`;
-  if (diff < day) return `Checked ${Math.floor(diff / hour)} h ago`;
-  if (diff < 7 * day) return `Checked ${Math.floor(diff / day)} d ago`;
-  return `Checked ${new Date(parsed).toISOString().slice(0, 10)}`;
+  if (diff < minute) return t('checkedJustNow');
+  if (diff < hour) return t('checkedMinAgo', { count: Math.floor(diff / minute) });
+  if (diff < day) return t('checkedHoursAgo', { count: Math.floor(diff / hour) });
+  if (diff < 7 * day) return t('checkedDaysAgo', { count: Math.floor(diff / day) });
+  return t('checkedAtDate', { date: new Date(parsed).toISOString().slice(0, 10) });
 }
 
 export interface ProviderFreshnessInput {
@@ -112,37 +123,38 @@ export interface ProviderFreshnessPresentation {
 export function providerFreshnessPresentation(
   view: ProviderFreshnessInput,
   now = Date.now(),
+  t: Translate = englishTranslate,
 ): ProviderFreshnessPresentation {
   const badges: Array<{ label: string; tone: BadgeTone | undefined }> = [];
-  if (view.refreshing) badges.push({ label: 'Refreshing', tone: 'warning' });
-  if (view.testing) badges.push({ label: 'Testing', tone: 'warning' });
-  if (view.stale) badges.push({ label: 'Stale', tone: 'warning' });
-  if (view.unchecked) badges.push({ label: 'Not checked', tone: undefined });
-  if (!view.connected) badges.push({ label: 'Disconnected', tone: 'danger' });
+  if (view.refreshing) badges.push({ label: t('refreshing'), tone: 'warning' });
+  if (view.testing) badges.push({ label: t('testing'), tone: 'warning' });
+  if (view.stale) badges.push({ label: t('stale'), tone: 'warning' });
+  if (view.unchecked) badges.push({ label: t('notChecked'), tone: undefined });
+  if (!view.connected) badges.push({ label: t('disconnected'), tone: 'danger' });
   let detail: string;
   if (!view.connected) {
-    detail = 'Disconnected from the daemon. Showing the last known catalog.';
+    detail = t('freshnessDisconnected');
   } else if (view.refreshing || view.testing) {
-    detail = 'Existing rows stay visible until the check finishes.';
+    detail = t('freshnessChecking');
   } else {
     switch (view.freshnessReason) {
       case 'fresh':
-        detail = 'The catalog is current.';
+        detail = t('freshnessFresh');
         break;
       case 'stale-flag':
-        detail = 'Showing the last known catalog while it is revalidated.';
+        detail = t('freshnessStale');
         break;
       case 'expired':
-        detail = 'The catalog is due for a refresh.';
+        detail = t('freshnessExpired');
         break;
       case 'unchecked':
-        detail = 'This provider has not been checked yet.';
+        detail = t('freshnessUnchecked');
         break;
     }
   }
   return {
     badges,
-    checkedLabel: formatCheckedAt(view.checkedAt, now),
+    checkedLabel: formatCheckedAt(view.checkedAt, now, t),
     detail,
   };
 }
@@ -164,21 +176,26 @@ export interface ProviderRowSummaryInput {
   readonly connected: boolean;
 }
 
-export function providerRowSummary(view: ProviderRowSummaryInput): ProviderRowSummary {
-  const status = providerStatusPresentation(view.enabled ? view.status : 'disabled');
-  const parts = [view.typeLabel ?? view.configType, formatModelCount(view.modelCount)];
+export function providerRowSummary(
+  view: ProviderRowSummaryInput,
+  t: Translate = englishTranslate,
+): ProviderRowSummary {
+  const status = providerStatusPresentation(view.enabled ? view.status : 'disabled', t);
+  const parts = [view.typeLabel ?? view.configType, formatModelCount(view.modelCount, t)];
   let statusLabel = status.label;
   let tone = status.tone;
+  const staleLabel = t('stale');
+  const disconnectedLabel = t('disconnected');
   if (view.enabled && !view.connected) {
-    statusLabel = 'Disconnected';
+    statusLabel = disconnectedLabel;
     tone = 'danger';
   } else if (view.enabled && view.stale && view.status === 'ready') {
-    statusLabel = 'Stale';
+    statusLabel = staleLabel;
     tone = 'warning';
   }
-  if (view.stale && statusLabel !== 'Stale') parts.push('Stale');
-  if (view.refreshing) parts.push('Refreshing');
-  if (!view.connected && statusLabel !== 'Disconnected') parts.push('Disconnected');
+  if (view.stale && statusLabel !== staleLabel) parts.push(staleLabel);
+  if (view.refreshing) parts.push(t('refreshing'));
+  if (!view.connected && statusLabel !== disconnectedLabel) parts.push(disconnectedLabel);
   return { description: parts.join(' · '), statusLabel, tone };
 }
 
@@ -220,16 +237,19 @@ function rowMatchesQuery(
   return tokens.every((token) => haystack.includes(token));
 }
 
-function browserRowStatus(provider: ModelBrowserProviderInput): {
+function browserRowStatus(
+  provider: ModelBrowserProviderInput,
+  t: Translate = englishTranslate,
+): {
   label: string;
   tone: BadgeTone | undefined;
   reason: string | null;
 } {
   if (!provider.enabled || provider.status === 'disabled') {
-    return { label: 'Disabled', tone: undefined, reason: 'This model is disabled.' };
+    return { label: t('providerDisabled'), tone: undefined, reason: t('modelDisabledReason') };
   }
   if (provider.status !== 'ready') {
-    const presentation = providerStatusPresentation(provider.status);
+    const presentation = providerStatusPresentation(provider.status, t);
     return {
       label: presentation.label,
       tone: presentation.tone,
@@ -238,25 +258,24 @@ function browserRowStatus(provider: ModelBrowserProviderInput): {
   }
   if (provider.stale) {
     return {
-      label: 'Stale',
+      label: t('stale'),
       tone: 'warning',
-      reason: provider.connected
-        ? 'The provider catalog has not been refreshed yet.'
-        : 'Connect to the daemon to use this model.',
+      reason: provider.connected ? t('refreshProviderReason') : t('connectDaemonModel'),
     };
   }
-  return { label: 'Ready', tone: 'success', reason: null };
+  return { label: t('providerReady'), tone: 'success', reason: null };
 }
 
 /** Provider-grouped searchable model list for the Models destination. */
 export function buildModelBrowserGroups(
   providers: readonly ModelBrowserProviderInput[],
   query: string,
+  t: Translate = englishTranslate,
 ): readonly ModelBrowserGroup[] {
   const tokens = normalizedQuery(query).split(' ').filter(Boolean);
   const groups: Array<{ providerLabel: string; rows: ModelBrowserRow[] }> = [];
   for (const provider of providers) {
-    const status = browserRowStatus(provider);
+    const status = browserRowStatus(provider, t);
     const rows: ModelBrowserRow[] = [];
     for (const model of provider.models) {
       if (!rowMatchesQuery(provider, model, tokens)) continue;
@@ -394,18 +413,21 @@ export function visibleProviderFields(
 }
 
 /** Human-readable description including number bounds and step from metadata. */
-export function formatFieldDescription(field: ProviderConfigField): string | undefined {
+export function formatFieldDescription(
+  field: ProviderConfigField,
+  t: Translate = englishTranslate,
+): string | undefined {
   const parts: string[] = [];
   if (field.description) parts.push(field.description);
   if (field.kind === 'number') {
     if (field.min !== undefined && field.max !== undefined) {
-      parts.push(`Range ${field.min} to ${field.max}.`);
+      parts.push(t('fieldRange', { min: field.min, max: field.max }));
     } else if (field.min !== undefined) {
-      parts.push(`Minimum ${field.min}.`);
+      parts.push(t('fieldMinimum', { min: field.min }));
     } else if (field.max !== undefined) {
-      parts.push(`Maximum ${field.max}.`);
+      parts.push(t('fieldMaximum', { max: field.max }));
     }
-    if (field.step !== undefined) parts.push(`Step ${field.step}.`);
+    if (field.step !== undefined) parts.push(t('fieldStep', { step: field.step }));
   }
   return parts.length === 0 ? undefined : parts.join(' ');
 }
@@ -432,12 +454,13 @@ interface FieldValueResult {
 function parseFieldValue(
   field: Exclude<ProviderConfigField, { kind: 'secret' }>,
   raw: DraftSettingValue | undefined,
+  t: Translate,
 ): FieldValueResult {
   if (field.kind === 'toggle') return { value: raw === true };
   if (field.kind === 'select') {
     const value = typeof raw === 'string' ? raw : '';
     if (!field.options.some((option) => option.value === value)) {
-      return { error: 'Choose one of the allowed options.' };
+      return { error: t('errorChooseOption') };
     }
     return { value };
   }
@@ -446,21 +469,21 @@ function parseFieldValue(
     if (typeof raw === 'string') text = raw.trim();
     else if (raw !== undefined) text = String(raw);
     if (text.length === 0) {
-      return field.required === true ? { error: 'This field is required.' } : { omit: true };
+      return field.required === true ? { error: t('errorRequired') } : { omit: true };
     }
     const parsed = Number(text);
-    if (!Number.isFinite(parsed)) return { error: 'Enter a number.' };
+    if (!Number.isFinite(parsed)) return { error: t('errorNumber') };
     if (
       (field.min !== undefined && parsed < field.min) ||
       (field.max !== undefined && parsed > field.max)
     ) {
-      return { error: 'Enter a number within the allowed range.' };
+      return { error: t('errorNumberRange') };
     }
     return { value: parsed };
   }
   const text = typeof raw === 'string' ? raw : '';
   if (field.required === true && text.trim().length === 0) {
-    return { error: 'This field is required.' };
+    return { error: t('errorRequired') };
   }
   if (text.length === 0) return { omit: true };
   return { value: text };
@@ -470,6 +493,7 @@ function parseFieldValue(
 // eslint-disable-next-line sonarjs/cognitive-complexity -- validates metadata fields and curation
 export function buildProviderFormConfig(
   input: ProviderConfigBuildInput,
+  t: Translate = englishTranslate,
 ): ProviderConfigBuildResult {
   const { draft, metadata, existing, secretPresence } = input;
   const fields = metadata?.configFields ?? [];
@@ -488,7 +512,7 @@ export function buildProviderFormConfig(
   }
   for (const field of visible) {
     if (field.kind === 'secret') continue;
-    const result = parseFieldValue(field, draft.settings[field.key]);
+    const result = parseFieldValue(field, draft.settings[field.key], t);
     if (result.error !== undefined) {
       errors[`settings.${field.key}`] = result.error;
       continue;
@@ -498,9 +522,9 @@ export function buildProviderFormConfig(
   const id = draft.id.trim();
   const label = draft.label.trim();
   const type = metadata?.type ?? draft.type;
-  if (metadata === null) errors.type = 'Unknown provider type. It cannot be edited.';
-  if (id.length === 0) errors.id = 'Enter a provider id.';
-  if (label.length === 0) errors.label = 'Enter a provider name.';
+  if (metadata === null) errors.type = t('errorUnknownProviderType');
+  if (id.length === 0) errors.id = t('errorProviderId');
+  if (label.length === 0) errors.label = t('errorProviderName');
   const config: ProviderConfig = {
     id,
     type,
@@ -571,16 +595,17 @@ export function validateDefaultRouteInput(
   configId: string | null,
   model: string | null,
   providers: readonly RouteProviderInput[],
+  t: Translate = englishTranslate,
 ): DefaultRouteErrors {
   const providerId = configId?.trim() ?? '';
-  if (providerId.length === 0) return { provider: 'Choose an enabled provider.' };
+  if (providerId.length === 0) return { provider: t('errorChooseProvider') };
   const provider = providers.find((entry) => entry.configId === providerId);
   if (provider === undefined || !provider.enabled) {
-    return { provider: 'Choose an enabled provider.' };
+    return { provider: t('errorChooseProvider') };
   }
   const modelId = model?.trim() ?? '';
   if (modelId.length > 0 && !provider.models.some((entry) => entry.id === modelId)) {
-    return { model: 'Choose a model from this provider.' };
+    return { model: t('errorChooseModelFromProvider') };
   }
   return {};
 }
@@ -599,14 +624,15 @@ export interface ManualModelValidationResult {
 export function validateManualModelInput(
   input: ManualModelValidationInput,
   existingIds: readonly string[],
+  t: Translate = englishTranslate,
 ): ManualModelValidationResult {
   const id = input.id.trim();
   const label = input.label.trim();
   const errors: { id?: string; label?: string } = {};
-  if (id.length === 0) errors.id = 'Enter a model id.';
-  else if (id.length > LLM_MODEL_ID_MAX_LENGTH) errors.id = 'Model id is too long.';
-  else if (existingIds.includes(id)) errors.id = 'This model id already exists.';
-  if (label.length > LLM_LABEL_MAX_LENGTH) errors.label = 'Model label is too long.';
+  if (id.length === 0) errors.id = t('errorModelId');
+  else if (id.length > LLM_MODEL_ID_MAX_LENGTH) errors.id = t('errorModelIdTooLong');
+  else if (existingIds.includes(id)) errors.id = t('errorModelIdExists');
+  if (label.length > LLM_LABEL_MAX_LENGTH) errors.label = t('errorModelLabelTooLong');
   return {
     id,
     ...(label.length > 0 ? { label } : {}),

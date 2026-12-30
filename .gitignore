@@ -16,3 +16,4 @@ dist-storylite/
 !.env.example
 .idea/
 .vscode/
+core.*

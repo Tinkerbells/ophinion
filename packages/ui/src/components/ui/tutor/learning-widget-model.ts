@@ -8,6 +8,7 @@ import {
   type LearningWidgetContribution,
 } from '@ophinion/plugin-sdk/client';
 
+import type { Translate } from '../../../messages';
 import { learningWidgetRegistry } from './learning-widget-registry';
 
 export type SupportedLearningWidgetKind = 'ordering' | 'matching' | 'codeTrace';
@@ -219,9 +220,13 @@ export function setMatchingTarget(
   return next;
 }
 
-export function readableOptionLabel(option: LearningWidgetOptionView, index: number): string {
+export function readableOptionLabel(
+  option: LearningWidgetOptionView,
+  index: number,
+  t: Translate,
+): string {
   const label = option.label.trim();
-  return label.length > 0 ? label : `Option ${index + 1}`;
+  return label.length > 0 ? label : t('optionFallback', { index: index + 1 });
 }
 
 export function learningWidgetLabel(label: string, fallback: string): string {

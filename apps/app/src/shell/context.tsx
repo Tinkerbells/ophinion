@@ -12,6 +12,7 @@ import type { SharedHostSource } from '../learning/connection-source';
 import { DesktopBootstrap } from './desktop-bootstrap';
 import { learningWidgets } from './learning-widgets';
 import { ShellModel } from './model';
+import { LanguageProvider } from './language-provider';
 import type { WorkspaceSource } from './workspace-source';
 
 interface ShellContextValue {
@@ -59,7 +60,10 @@ export function ShellProvider({ children, source, desktop: providedDesktop }: Sh
     const stopTutorProviderTools = reaction(
       () =>
         llm.model.providers
-          .map((view) => `${view.configId}:${view.config.tools.enabled}`)
+          .map(
+            (view) =>
+              `${view.configId}:${view.config.tools.enabled}:${view.status}:${view.checkedAt}:${view.catalog.stale}`,
+          )
           .join('|'),
       (signature, previous) => {
         if (previous !== undefined && signature !== previous) model.invalidateTutorAccess();
@@ -78,7 +82,9 @@ export function ShellProvider({ children, source, desktop: providedDesktop }: Sh
 
   return (
     <ShellContext.Provider value={value}>
-      <LlmModelProvider model={llm.model}>{children}</LlmModelProvider>
+      <LanguageProvider>
+        <LlmModelProvider model={llm.model}>{children}</LlmModelProvider>
+      </LanguageProvider>
     </ShellContext.Provider>
   );
 }

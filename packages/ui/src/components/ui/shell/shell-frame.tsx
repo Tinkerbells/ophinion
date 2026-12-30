@@ -17,6 +17,7 @@ import { createContext, useContext, useRef, useMemo, type ReactNode, type RefObj
 import { View, type ViewStyle } from 'react-native';
 
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { shellMetrics } from '../../../tokens';
 import { RegionSlot } from './region-slot';
 import { resolveShellLayout, type ShellOverlay } from './layout';
@@ -64,6 +65,7 @@ export function ShellFrame({
   onCloseContext,
 }: ShellFrameProps) {
   const layout = useLayout();
+  const t = useMessages();
   const sidebarRef = useRef<View>(null);
   const contextRef = useRef<View>(null);
   const openers = useMemo(() => ({ sidebar: sidebarRef, context: contextRef }), []);
@@ -99,16 +101,16 @@ export function ShellFrame({
         openerRef={sidebarRef}
         side="left"
         width={sidebarWidth}
-        overlayTitle="Sessions and navigation"
+        overlayTitle={t('shellNav')}
         onDismiss={onCloseSidebar}
       >
-        <View role="navigation" aria-label="Sessions and navigation" style={CENTER_STYLE}>
+        <View role="navigation" aria-label={t('shellNav')} style={CENTER_STYLE}>
           {sidebar}
         </View>
       </RegionSlot>
       <View
         role="main"
-        aria-label="Workspace"
+        aria-label={t('shellWorkspace')}
         style={CENTER_STYLE}
         accessibilityElementsHidden={shell.overlay !== null}
         importantForAccessibility={shell.overlay ? 'no-hide-descendants' : 'auto'}
@@ -122,10 +124,10 @@ export function ShellFrame({
         openerRef={contextRef}
         side="right"
         width={contextWidth}
-        overlayTitle="Context"
+        overlayTitle={t('shellContext')}
         onDismiss={onCloseContext}
       >
-        <View role="complementary" aria-label="Context" style={CENTER_STYLE}>
+        <View role="complementary" aria-label={t('shellContext')} style={CENTER_STYLE}>
           {context}
         </View>
       </RegionSlot>

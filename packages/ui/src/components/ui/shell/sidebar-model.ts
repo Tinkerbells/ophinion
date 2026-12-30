@@ -9,6 +9,7 @@
  * Licensed under the Apache License, Version 2.0; see THIRD_PARTY_NOTICES.md.
  */
 
+import type { Translate } from '../../../messages';
 import type { ShellSessionSummary } from './types';
 
 export const SIDEBAR_RECENT_GROUP_KEY = 'recent';
@@ -58,8 +59,8 @@ export function groupSidebarSessions(
   return Array.from(groups.values());
 }
 
-export function sessionAccessibilityLabel(session: ShellSessionSummary): string {
-  return session.busy === true ? `${session.title}, busy` : session.title;
+export function sessionAccessibilityLabel(session: ShellSessionSummary, t: Translate): string {
+  return session.busy === true ? t('sessionBusyAria', { title: session.title }) : session.title;
 }
 
 export interface SidebarHistoryState {

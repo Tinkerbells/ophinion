@@ -6,12 +6,14 @@
   "description": "Design system: tokens, themes, semantic primitives, layout and density",
   "exports": {
     ".": "./src/index.ts",
+    "./messages": "./src/messages.ts",
     "./tokens": "./src/tokens/index.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@formatjs/intl": "6.2.3",
     "class-variance-authority": "0.7.1",
     "expo-clipboard": "~57.0.2",
     "expo-document-picker": "~57.0.3",

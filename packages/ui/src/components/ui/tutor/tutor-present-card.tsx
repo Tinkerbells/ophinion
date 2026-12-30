@@ -2,13 +2,15 @@
 
 import { View } from 'react-native';
 
+import { useMessages } from '../../../messages';
 import { StatusBadge } from '../feedback';
 import { Section, Stack, Text } from '../layout';
 import { MarkdownRenderer } from '../markdown';
-import { TUTOR_PRESENT_TITLES, WITH_ASSISTANCE_LABEL } from './copy';
+import { TUTOR_PRESENT_TITLES } from './copy';
 import type { TutorPresentCardProps } from './types';
 
 function PresentBody({ effect }: Pick<TutorPresentCardProps, 'effect'>) {
+  const t = useMessages();
   const text = effect.text.trim();
   const question = effect.question?.trim() ?? '';
   const example = effect.example?.trim() ?? '';
@@ -19,12 +21,12 @@ function PresentBody({ effect }: Pick<TutorPresentCardProps, 'effect'>) {
     <Stack gap={3}>
       {primary.length > 0 ? <MarkdownRenderer text={primary} /> : null}
       {showExample ? (
-        <Section title="Example">
+        <Section title={t('exampleSection')}>
           <MarkdownRenderer text={example} />
         </Section>
       ) : null}
       {showQuestion ? (
-        <Section title="Question">
+        <Section title={t('questionSection')}>
           <MarkdownRenderer text={question} />
         </Section>
       ) : null}
@@ -33,13 +35,14 @@ function PresentBody({ effect }: Pick<TutorPresentCardProps, 'effect'>) {
 }
 
 function PresentHeader({ effect }: Pick<TutorPresentCardProps, 'effect'>) {
-  const title = TUTOR_PRESENT_TITLES[effect.mode];
+  const t = useMessages();
+  const title = t(TUTOR_PRESENT_TITLES[effect.mode]);
   return (
     <Stack gap={2}>
       <Text variant="title">{title}</Text>
       {effect.assisted ? (
         <View className="flex-row flex-wrap gap-2">
-          <StatusBadge label={WITH_ASSISTANCE_LABEL} tone="warning" />
+          <StatusBadge label={t('withAssistance')} tone="warning" />
         </View>
       ) : null}
     </Stack>
@@ -47,7 +50,8 @@ function PresentHeader({ effect }: Pick<TutorPresentCardProps, 'effect'>) {
 }
 
 export function TutorPresentCard({ effect, hideBody = false }: TutorPresentCardProps) {
-  const title = TUTOR_PRESENT_TITLES[effect.mode];
+  const t = useMessages();
+  const title = t(TUTOR_PRESENT_TITLES[effect.mode]);
   return (
     <View
       role="article"

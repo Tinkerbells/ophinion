@@ -21,16 +21,15 @@ import Copy from 'lucide-react-native/icons/copy';
 import Split from 'lucide-react-native/icons/split';
 
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics } from '../../../tokens';
 import { PressHighlight } from '../controls/button';
 import { writeMessageClipboard } from './message-clipboard';
 import type { ShellMessage } from './types';
 
-export const COPY_MESSAGE_LABEL = 'Copy message';
-export const COPY_TURN_LABEL = 'Copy turn';
-export const COPIED_LABEL = 'Copied';
-export const FORK_CHAT_LABEL = 'Fork chat from here';
+const COPY_MESSAGE_MESSAGE = 'copyMessage' as const;
+const COPY_TURN_MESSAGE = 'copyTurn' as const;
 
 const COPIED_RESET_MS = 1500;
 
@@ -65,6 +64,7 @@ interface MessageCopyActionProps {
 
 function MessageCopyAction({ text, label }: MessageCopyActionProps) {
   const colors = useTheme();
+  const t = useMessages();
   const [copiedAt, setCopiedAt] = useState(0);
   const copied = copiedAt > 0;
   const writingRef = useRef(false);
@@ -93,7 +93,7 @@ function MessageCopyAction({ text, label }: MessageCopyActionProps) {
 
   return (
     <MessageActionButton
-      label={copied ? COPIED_LABEL : label}
+      label={copied ? t('copied') : label}
       icon={icon}
       onPress={() => void handlePress()}
     />
@@ -107,10 +107,11 @@ interface MessageForkActionProps {
 
 export function MessageForkAction({ messageId, onFork }: MessageForkActionProps) {
   const colors = useTheme();
+  const t = useMessages();
 
   return (
     <MessageActionButton
-      label={FORK_CHAT_LABEL}
+      label={t('forkChat')}
       icon={<Split size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
       onPress={() => onFork(messageId)}
     />
@@ -123,8 +124,9 @@ export interface MessageActionsProps {
 }
 
 export function MessageActions({ message, onForkMessage }: MessageActionsProps) {
+  const t = useMessages();
   const hasText = message.text.trim().length > 0;
-  const copyLabel = message.role === 'assistant' ? COPY_TURN_LABEL : COPY_MESSAGE_LABEL;
+  const copyLabel = t(message.role === 'assistant' ? COPY_TURN_MESSAGE : COPY_MESSAGE_MESSAGE);
   const onFork = message.role === 'assistant' ? onForkMessage : undefined;
 
   if (!hasText && onFork === undefined) return null;

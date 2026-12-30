@@ -30,6 +30,7 @@ import Settings from 'lucide-react-native/icons/settings';
 import Sparkles from 'lucide-react-native/icons/sparkles';
 
 import { useLayout } from '../../../environment';
+import { localizeMessage, useMessages, type Translate } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, typography } from '../../../tokens';
 import { Button, IconButton, PressHighlight } from '../controls/button';
@@ -106,16 +107,14 @@ const CONTEXT_GAP = 8;
 const MODEL_TRIGGER_MIN_LABEL_WIDTH = 92;
 const REASONING_LABEL_MIN_WIDTH = 340;
 
-const MODEL_REASON_FALLBACK = 'This model is currently unavailable.';
-
 const SLIDER_TRACK_HEIGHT = 28;
 const SLIDER_TRACK_INSET = 2;
 const SLIDER_THUMB_SIZE = SLIDER_TRACK_HEIGHT - SLIDER_TRACK_INSET * 2;
 const SLIDER_TRAVEL_EDGE = SLIDER_TRACK_INSET + SLIDER_THUMB_SIZE / 2;
 const SLIDER_DOT_SIZE = 6;
 
-function safeReason(raw: string | undefined): string {
-  return safeModelReason(raw, MODEL_REASON_FALLBACK);
+function safeReason(raw: string | undefined, t: Translate): string {
+  return localizeMessage(safeModelReason(raw, t('modelUnavailableFallback')), t);
 }
 
 function normalizeRankToken(raw: string): string {
@@ -209,7 +208,7 @@ function ProviderGlyph({ label, color }: { readonly label?: string; readonly col
   return <Bot size={PROVIDER_GLYPH_SIZE} color={color} />;
 }
 
-function resolveSelection(models: readonly ModelOption[], selection: ModelSelection) {
+function resolveSelection(models: readonly ModelOption[], selection: ModelSelection, t: Translate) {
   const selectedModel =
     selection.modelId === undefined
       ? undefined
@@ -219,16 +218,16 @@ function resolveSelection(models: readonly ModelOption[], selection: ModelSelect
   const effectiveLevel =
     selectedLevel !== undefined && levels.includes(selectedLevel) ? selectedLevel : levels[0];
   const showReasoning = selectedModel?.status === 'ready' && levels.length > 0;
-  const modelLabel = selectedModel?.label ?? 'Select a model';
+  const modelLabel = selectedModel?.label;
   const unavailableReason =
     selectedModel?.status === 'unavailable'
-      ? safeReason(selectedModel.unavailableReason)
+      ? safeReason(selectedModel.unavailableReason, t)
       : undefined;
   return {
     effectiveLevel,
     levels,
     modelLabel,
-    modelState: unavailableReason ? ', unavailable' : '',
+    modelState: unavailableReason ? t('unavailableSuffix') : '',
     selectedModel,
     showReasoning,
     unavailableReason,
@@ -236,6 +235,7 @@ function resolveSelection(models: readonly ModelOption[], selection: ModelSelect
 }
 
 interface SelectorTriggerProps {
+  hint?: string;
   icon?: ReactNode;
   value?: string;
   accessibilityLabel: string;
@@ -275,6 +275,8 @@ function SelectorTrigger(props: SelectorTriggerProps) {
       disabled={disabled}
       busy={busy}
       accessibilityLabel={accessibilityLabel}
+      tooltip={props.hint ?? accessibilityLabel}
+      accessibilityHint={props.hint}
       accessibilityState={{ expanded: open, disabled: disabled || busy, busy }}
       className={[
         'min-w-0 max-w-full flex-row items-center rounded-md border border-transparent',
@@ -368,6 +370,7 @@ interface ReasoningSliderProps {
 
 function ReasoningSlider({ label, choices, value, onChange }: ReasoningSliderProps) {
   const colors = useTheme();
+  const t = useMessages();
   const { controlHeight } = useLayout();
   const { focusedIndex, handleKeyDown, optionRefs, selectIndex, selectedIndex, setFocusedIndex } =
     useReasoningSelection(choices, value, onChange);
@@ -481,8 +484,8 @@ function ReasoningSlider({ label, choices, value, onChange }: ReasoningSliderPro
                   accessibilityLabel={choice.label}
                   accessibilityState={{ checked: selected }}
                   accessibilityActions={[
-                    { name: 'increment', label: 'Next option' },
-                    { name: 'decrement', label: 'Previous option' },
+                    { name: 'increment', label: t('nextOption') },
+                    { name: 'decrement', label: t('previousOption') },
                   ]}
                   onAccessibilityAction={(event) => {
                     if (event.nativeEvent.actionName === 'increment') {
@@ -603,8 +606,9 @@ interface ReasoningSheetControlProps {
 }
 
 function ReasoningSheetControl({ choices, value, onChange }: ReasoningSheetControlProps) {
+  const t = useMessages();
   const layout = resolveReasoningSheetLayout(choices);
-  const label = 'Reasoning level';
+  const label = t('reasoningLevel');
   if (layout === 'slider') {
     return <ReasoningSlider label={label} choices={choices} value={value} onChange={onChange} />;
   }
@@ -626,10 +630,11 @@ function ReasoningSheetControl({ choices, value, onChange }: ReasoningSheetContr
 
 /** Per-session model and reasoning selector. Writes only through `onChange`. */
 export function ModelSelector({ models, ...props }: ModelSelectorProps) {
+  const t = useMessages();
   if (models === null)
     return (
       <View className="w-full min-w-0">
-        <LoadingState label="Loading models" />
+        <LoadingState label={t('loadingModels')} />
       </View>
     );
   return <LoadedSelector {...props} models={models} />;
@@ -666,7 +671,7 @@ function useMenuState(input: {
     }
     const node: unknown = rootRef.current;
     if (typeof HTMLElement !== 'undefined' && node instanceof HTMLElement) {
-      node.querySelector<HTMLButtonElement>('button[aria-label="Configure"]')?.focus();
+      node.querySelector<HTMLElement>('button, [role="button"]')?.focus();
     }
   }, [inactive, models.length, openSignal, rootRef]);
 
@@ -693,6 +698,7 @@ function resolveToolbarPresentation(input: {
   readonly showReasoning: boolean;
   readonly effectiveLevel: string | undefined;
   readonly reasoningChoices: readonly ReasoningChoice[];
+  readonly t: Translate;
 }) {
   const { compact, controlHeight, contextSize, availableWidth, showReasoning } = input;
   const showReasoningTrigger = !compact && showReasoning;
@@ -706,7 +712,9 @@ function resolveToolbarPresentation(input: {
     showReasoningTrigger &&
     (availableWidth === null || availableWidth >= REASONING_LABEL_MIN_WIDTH);
   const reasoningLabel =
-    input.effectiveLevel === undefined ? 'Default' : formatReasoningLabel(input.effectiveLevel);
+    input.effectiveLevel === undefined
+      ? input.t('defaultReasoning')
+      : localizeMessage(formatReasoningLabel(input.effectiveLevel), input.t);
   const reasoningValue = input.effectiveLevel ?? input.reasoningChoices[0]?.value ?? '';
   return {
     reasoningLabel,
@@ -734,6 +742,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
   const layout = useLayout();
   const { compact, controlHeight, smallHeight } = layout;
   const composerConfiguration = useComposerConfiguration();
+  const t = useMessages();
   const configure = onConfigure ?? composerConfiguration?.onConfigure;
   const [availableWidth, setAvailableWidth] = useState<number | null>(null);
   const rootRef = useRef<View>(null);
@@ -750,7 +759,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
       : [];
   const displayModels: readonly ModelOption[] =
     missingModel.length === 0 ? models : [...missingModel, ...models];
-  const resolved = resolveSelection(displayModels, selection);
+  const resolved = resolveSelection(displayModels, selection, t);
   const inactive = disabled || busy;
   const { closeMenu, openMenu, openMenuFor, setOpenMenu } = useMenuState({
     models: displayModels,
@@ -787,37 +796,48 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
       <View ref={rootRef} className="w-full min-w-0 flex-row flex-wrap items-center gap-2">
         <View className="min-w-0 max-w-full shrink">
           <Text variant="caption" muted>
-            No models are configured for this session.
+            {t('noModels')}
           </Text>
         </View>
         {configure ? (
-          <Button variant="outline" size="sm" onPress={configure} disabled={inactive}>
-            Configure
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={configure}
+            disabled={inactive}
+            hint={t('modelHint')}
+          >
+            {t('configure')}
           </Button>
         ) : null}
       </View>
     );
   }
 
-  const modelOptions: readonly AnchoredMenuOption[] = groupModelOptions(displayModels).flatMap(
-    (group) =>
-      group.models.map((model) => ({
-        value: model.id,
-        label: model.label,
-        group: group.providerLabel,
-        searchText: `${model.id} ${group.providerLabel}`,
-        description:
-          model.status === 'unavailable'
-            ? `Unavailable: ${safeReason(model.unavailableReason)}`
-            : undefined,
-        badge: model.stale ? { label: 'Stale', tone: 'warning' as const } : undefined,
-        disabled: model.status !== 'ready',
-      })),
+  const modelOptions: readonly AnchoredMenuOption[] = groupModelOptions(
+    displayModels,
+    '',
+    t('otherModels'),
+  ).flatMap((group) =>
+    group.models.map((model) => ({
+      value: model.id,
+      label: model.label,
+      group: group.providerLabel,
+      searchText: `${model.id} ${group.providerLabel}`,
+      description:
+        model.status === 'unavailable'
+          ? t('unavailableModelDescription', {
+              reason: safeReason(model.unavailableReason, t),
+            })
+          : undefined,
+      badge: model.stale ? { label: t('stale'), tone: 'warning' as const } : undefined,
+      disabled: model.status !== 'ready',
+    })),
   );
   const thinkingIcon = <Brain size={metrics.iconSize.sm} color={colors.foreground} />;
   const reasoningChoices: readonly ReasoningChoice[] = resolved.levels.map((level) => ({
     value: level,
-    label: formatReasoningLabel(level),
+    label: localizeMessage(formatReasoningLabel(level), t),
   }));
   const reasoningOptions: readonly AnchoredMenuOption[] = reasoningChoices.map((choice) => ({
     ...choice,
@@ -838,6 +858,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
     showReasoning: resolved.showReasoning,
     effectiveLevel: resolved.effectiveLevel,
     reasoningChoices,
+    t,
   });
   const reasoningSheetExtra =
     resolved.showReasoning && reasoningChoices.length > 0 ? (
@@ -859,8 +880,11 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
             trigger={
               <SelectorTrigger
                 icon={<ProviderGlyph label={providerLabel} color={colors.foregroundMuted} />}
-                value={resolved.modelLabel}
-                accessibilityLabel={`Model: ${resolved.modelLabel}${resolved.modelState}`}
+                value={resolved.modelLabel ?? t('select')}
+                hint={t('modelHint')}
+                accessibilityLabel={
+                  t('modelName', { name: resolved.modelLabel ?? t('select') }) + resolved.modelState
+                }
                 open={openMenu === 'model'}
                 disabled={disabled}
                 busy={busy}
@@ -869,16 +893,16 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
                 onPress={() => openMenuFor('model')}
               />
             }
-            label="Model"
+            label={t('model')}
             options={modelOptions}
             value={selection.modelId}
             onSelect={selectModel}
             searchable
-            searchLabel="Search models"
+            searchLabel={t('searchModels')}
             searchAction={
               configure && (
                 <IconButton
-                  label="Model settings"
+                  label={t('modelSettings')}
                   size="sm"
                   icon={<Settings size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
                   onPress={() => {
@@ -888,8 +912,8 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
                 />
               )
             }
-            searchPlaceholder="Model or provider"
-            emptyMessage="No matching models"
+            searchPlaceholder={t('modelQuery')}
+            emptyMessage={t('noMatch')}
           />
           {showReasoningTrigger ? (
             <AnchoredMenu
@@ -899,7 +923,8 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
                 <SelectorTrigger
                   icon={<Brain size={PROVIDER_GLYPH_SIZE} color={colors.foregroundMuted} />}
                   value={reasoningLabel}
-                  accessibilityLabel={`Reasoning: ${reasoningLabel}`}
+                  hint={t('reasoningHint')}
+                  accessibilityLabel={t('reasoningAccessibility', { label: reasoningLabel })}
                   open={openMenu === 'reasoning'}
                   disabled={disabled}
                   busy={busy}
@@ -908,7 +933,7 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
                   onPress={() => openMenuFor('reasoning')}
                 />
               }
-              label="Reasoning level"
+              label={t('reasoningLevel')}
               options={reasoningOptions}
               value={resolved.effectiveLevel}
               onSelect={selectReasoningLevel}
@@ -922,23 +947,31 @@ function LoadedSelector(props: ModelSelectorProps & { models: readonly ModelOpti
       </View>
       {resolved.unavailableReason ? (
         <View className="min-w-0 flex-row flex-wrap items-center gap-2">
-          <StatusBadge label="Unavailable" tone="danger" />
-          {resolved.selectedModel?.stale ? <StatusBadge label="Stale" tone="warning" /> : null}
+          <StatusBadge label={t('unavailable')} tone="danger" />
+          {resolved.selectedModel?.stale ? <StatusBadge label={t('stale')} tone="warning" /> : null}
           <View className="min-w-0 max-w-full shrink">
             <Text variant="caption" muted>
-              {resolved.unavailableReason}
+              {resolved.selectedModel?.unavailableReason === 'stale'
+                ? t('staleHelp')
+                : resolved.unavailableReason}
             </Text>
           </View>
           {configure ? (
-            <Button variant="outline" size="sm" onPress={configure} disabled={inactive}>
-              Configure
+            <Button
+              variant="outline"
+              size="sm"
+              onPress={configure}
+              disabled={inactive}
+              hint={t('modelHint')}
+            >
+              {t('configure')}
             </Button>
           ) : null}
         </View>
       ) : null}
       {selection.modelId === undefined ? (
         <Text variant="caption" muted>
-          Choose a model for this session.
+          {t('choose')}
         </Text>
       ) : null}
     </View>

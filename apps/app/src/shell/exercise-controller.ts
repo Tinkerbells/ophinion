@@ -15,6 +15,7 @@ import {
   type StudyStep,
 } from '@ophinion/protocol/llm';
 import type { ExerciseCommand, ExerciseControls } from '@ophinion/ui';
+import { translateActive } from '@ophinion/ui/messages';
 import { actionBound, makeObservable, observable, runInAction } from 'mobx';
 import { learningWidgets } from './learning-widgets';
 import { chatId } from './session-history';
@@ -171,36 +172,32 @@ export function exerciseClarification(step: StudyStep): string {
   if (activity === undefined) return '';
   const item = currentItem(activity);
   const test = activity.kind === 'test';
-  const suffix = test
-    ? ' Answers, hints and verdicts stay hidden until you submit the test.'
-    : ' Use the card actions for a hint or reveal.';
+  const suffix = test ? translateActive('clarSuffixTest') : translateActive('clarSuffixActions');
   switch (activity.stage) {
     case 'answer': {
       const format = item?.format ?? 'answer';
-      if (format === 'choice') return `Single choice: select one option, then submit.${suffix}`;
-      if (format === 'multiChoice')
-        return `Multiple selection: select every option that applies, then submit.${suffix}`;
-      if (format === 'ordering')
-        return `Ordering: arrange all steps in the required order, then submit.${suffix}`;
-      return `Write your answer, then submit.${suffix}`;
+      if (format === 'choice') return translateActive('clarSingleChoice') + suffix;
+      if (format === 'multiChoice') return translateActive('clarMultiChoice') + suffix;
+      if (format === 'ordering') return translateActive('clarOrdering') + suffix;
+      return translateActive('clarWrite') + suffix;
     }
     case 'reasoning':
       return test
-        ? `Reasoning: explain your thinking for this part in your own words, then submit.${suffix}`
-        : 'Reasoning: explain this part in your own words, then submit.';
+        ? translateActive('clarReasoningTest') + suffix
+        : translateActive('clarReasoning');
     case 'scaffold':
-      return 'Scaffold: fill in the missing step in your own words, then submit. Use Show hint for help.';
+      return translateActive('clarScaffold');
     case 'worked':
-      return 'Worked example: read the worked example, then continue with the scaffold when ready.';
+      return translateActive('clarWorked');
     case 'feedback':
-      return 'Feedback: review the explanation, then confirm a rating or choose another action.';
+      return translateActive('clarFeedback');
     case 'summary':
-      return 'Test summary: review the answered and unanswered items, then choose Review answers or finish the test.';
+      return translateActive('clarSummary');
     case 'review':
-      return 'Review: compare your answer with the reference, then confirm a rating or dismiss the item.';
+      return translateActive('clarReview');
     case 'finished':
     case 'cancelled':
-      return 'This exercise is finished.';
+      return translateActive('clarFinished');
   }
 }
 
@@ -618,7 +615,7 @@ export class ExerciseController {
           title: 'Answer required',
           message:
             this.draftFor(sessionId, step).length > answerLimit(target.stage)
-              ? `Keep your answer to ${answerLimit(target.stage)} characters or fewer.`
+              ? translateActive('answerTooLongNumber', { max: answerLimit(target.stage) })
               : EXERCISE_ANSWER_REQUIRED_MESSAGE,
         };
     runInAction(() => {

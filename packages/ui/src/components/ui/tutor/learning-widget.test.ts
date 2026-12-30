@@ -10,6 +10,7 @@ import {
   setMatchingTarget,
   type LearningWidgetOptionView,
 } from './learning-widget-model';
+import { englishTranslate } from '../../../messages';
 
 const orderingOptions: readonly LearningWidgetOptionView[] = [
   { id: 'linear', label: 'linear' },
@@ -139,8 +140,10 @@ describe('matching widget state', () => {
 
 describe('learning widget labels', () => {
   test('blank option labels get a stable positional fallback', () => {
-    expect(readableOptionLabel({ id: 'a', label: '  $\\log n$  ' }, 0)).toBe('$\\log n$');
-    expect(readableOptionLabel({ id: 'a', label: '   ' }, 1)).toBe('Option 2');
+    expect(readableOptionLabel({ id: 'a', label: '  $\\log n$  ' }, 0, englishTranslate)).toBe(
+      '$\\log n$',
+    );
+    expect(readableOptionLabel({ id: 'a', label: '   ' }, 1, englishTranslate)).toBe('Option 2');
   });
 
   test('blank block labels get a kind fallback', () => {

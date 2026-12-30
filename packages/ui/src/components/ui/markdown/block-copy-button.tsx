@@ -16,6 +16,7 @@ import Check from 'lucide-react-native/icons/check';
 import Copy from 'lucide-react-native/icons/copy';
 
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, spacing } from '../../../tokens';
 import { PressHighlight } from '../controls/button';
@@ -52,6 +53,7 @@ export interface BlockCopyButtonProps {
 export function BlockCopyButton({ onCopy, label, testID }: BlockCopyButtonProps) {
   const colors = useTheme();
   const layout = useLayout();
+  const t = useMessages();
   const [copied, setCopied] = useState(false);
   const copiedAt = useRef(0);
   const writing = useRef(false);
@@ -70,7 +72,7 @@ export function BlockCopyButton({ onCopy, label, testID }: BlockCopyButtonProps)
       if (!written) return;
       copiedAt.current += 1;
       setCopied(true);
-      AccessibilityInfo.announceForAccessibility('Copied');
+      AccessibilityInfo.announceForAccessibility(t('copied'));
     } catch {
       // A refused clipboard write keeps the control available for another attempt.
     } finally {
@@ -88,7 +90,7 @@ export function BlockCopyButton({ onCopy, label, testID }: BlockCopyButtonProps)
     >
       <PressHighlight
         onPress={() => void handlePress()}
-        accessibilityLabel={copied ? 'Copied' : label}
+        accessibilityLabel={copied ? t('copied') : label}
         testID={testID}
         className="items-center justify-center rounded-md border border-transparent bg-surface2"
         style={{ width: controlSize, height: controlSize }}

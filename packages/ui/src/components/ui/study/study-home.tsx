@@ -3,6 +3,7 @@
 
 import { useState, type ReactNode } from 'react';
 import { View } from 'react-native';
+import { localizeMessage, useMessages } from '../../../messages';
 
 import { Button } from '../controls/button';
 import { Field } from '../controls/field';
@@ -12,9 +13,8 @@ import { Inline, Section, Stack, Text } from '../layout';
 import { AdaptiveModalSheet } from '../overlays';
 import {
   EMPTY_NOTICE_COPY,
-  STUDY_ACTIONS_LABEL,
-  STUDY_MASTERY_LABELS,
-  STUDY_REASON_LABELS,
+  STUDY_MASTERY_MESSAGES,
+  STUDY_REASON_MESSAGES,
   studyReasonTone,
 } from './copy';
 import type {
@@ -57,6 +57,7 @@ export function StudyActionBar({
   disabled = false,
   disabledReason,
 }: StudyActionBarProps) {
+  const t = useMessages();
   const reason = disabledReason?.trim() ? disabledReason.trim() : null;
   const locked = busy || disabled || reason !== null;
   const primary = resolvePrimaryAction(hasResume, startLabel, onStart, onContinue);
@@ -66,28 +67,28 @@ export function StudyActionBar({
         <Inline gap={2}>
           {primary !== null ? (
             <Button onPress={primary.onPress} busy={busy} disabled={locked}>
-              {primary.label}
+              {t(primary.label === 'Continue' ? 'continue' : 'startAction')}
             </Button>
           ) : null}
           {onNext !== undefined ? (
             <Button variant="outline" onPress={onNext} disabled={locked}>
-              Next
+              {t('next')}
             </Button>
           ) : null}
           {onReview !== undefined ? (
             <Button variant="outline" onPress={onReview} disabled={locked}>
-              Review
+              {t('review')}
             </Button>
           ) : null}
           {onCheckLevel !== undefined ? (
             <Button variant="outline" onPress={onCheckLevel} disabled={locked}>
-              Check my level
+              {t('level')}
             </Button>
           ) : null}
         </Inline>
         {reason !== null ? (
           <Text variant="caption" muted>
-            {reason}
+            {localizeMessage(reason, t)}
           </Text>
         ) : null}
       </Stack>
@@ -102,6 +103,7 @@ function EmptyNoticeActions({
   onFinish,
   disabled,
 }: Pick<StudyEmptyNoticeProps, 'onRefresh' | 'refreshing' | 'onStart' | 'onFinish' | 'disabled'>) {
+  const t = useMessages();
   if (onRefresh === undefined && onFinish === undefined && onStart === undefined) return null;
   const locked = disabled === true || refreshing === true;
   return (
@@ -113,17 +115,17 @@ function EmptyNoticeActions({
           busy={refreshing}
           disabled={disabled === true || refreshing === true}
         >
-          Refresh
+          {t('refreshAction')}
         </Button>
       ) : null}
       {onStart !== undefined ? (
         <Button variant="outline" onPress={onStart} disabled={locked}>
-          Start
+          {t('startAction')}
         </Button>
       ) : null}
       {onFinish !== undefined ? (
         <Button variant="outline" onPress={onFinish} disabled={locked}>
-          Finish
+          {t('finish')}
         </Button>
       ) : null}
     </Inline>
@@ -140,18 +142,21 @@ export function StudyEmptyNotice({
   onStart,
   disabled = false,
 }: StudyEmptyNoticeProps) {
+  const t = useMessages();
   const copy = EMPTY_NOTICE_COPY[reason];
   const prerequisites = (unmetPrerequisites ?? []).filter((item) => item.trim().length > 0);
   const nextReview = nextReviewAt?.trim() ? nextReviewAt.trim() : null;
   return (
     <Stack gap={3}>
-      <Text variant="title">{copy.title}</Text>
+      <Text variant="title">{t(copy.title)}</Text>
       <Text muted measure>
-        {copy.message}
+        {t(copy.message)}
       </Text>
-      {nextReview !== null ? <Text variant="label">{`Next review: ${nextReview}`}</Text> : null}
+      {nextReview !== null ? (
+        <Text variant="label">{t('nextReview', { date: nextReview })}</Text>
+      ) : null}
       {prerequisites.length > 0 ? (
-        <Text variant="label">{`Unmet prerequisites: ${prerequisites.join(', ')}`}</Text>
+        <Text variant="label">{t('unmetPrerequisites', { list: prerequisites.join(', ') })}</Text>
       ) : null}
       <EmptyNoticeActions
         onRefresh={onRefresh}
@@ -173,12 +178,13 @@ function FirstConceptBadges({
   readonly confirmed: boolean;
   readonly refreshFailed: boolean;
 }) {
+  const t = useMessages();
   return (
     <Inline gap={2}>
-      {refreshing ? <StatusBadge label="Refreshing plan" tone="warning" /> : null}
-      {confirmed ? <StatusBadge label="Confirmed in plan" tone="success" /> : null}
+      {refreshing ? <StatusBadge label={t('refreshingPlan')} tone="warning" /> : null}
+      {confirmed ? <StatusBadge label={t('confirmedInPlan')} tone="success" /> : null}
       {!confirmed && !refreshing && refreshFailed ? (
-        <StatusBadge label="Awaiting plan confirmation" tone="warning" />
+        <StatusBadge label={t('awaitingPlanConfirmation')} tone="warning" />
       ) : null}
     </Inline>
   );
@@ -193,14 +199,15 @@ function FirstConceptRefreshFailure({
   readonly refreshing: boolean;
   readonly onRetryRefresh?: () => void;
 }) {
+  const t = useMessages();
   if (message === null) return null;
   return (
     <Stack gap={2}>
-      <Alert title="Concept saved, but your plan could not refresh" message={message} />
+      <Alert title={t('conceptSavedPlanNotRefreshed')} message={message} />
       {onRetryRefresh !== undefined ? (
         <Inline gap={2}>
           <Button variant="accent" onPress={onRetryRefresh} busy={refreshing} disabled={refreshing}>
-            Retry refresh
+            {t('retryRefresh')}
           </Button>
         </Inline>
       ) : null}
@@ -225,6 +232,7 @@ function FirstConceptSaved({
   refreshError,
   onRetryRefresh,
 }: FirstConceptSavedProps) {
+  const t = useMessages();
   return (
     <Stack gap={3}>
       <FirstConceptBadges
@@ -232,15 +240,15 @@ function FirstConceptSaved({
         confirmed={confirmed}
         refreshFailed={refreshError !== null}
       />
-      <Section title="Concept title">
-        <Text measure>{title.trim().length > 0 ? title : 'No title entered.'}</Text>
+      <Section title={t('conceptTitleLabel')}>
+        <Text measure>{title.trim().length > 0 ? title : t('noTitleEntered')}</Text>
       </Section>
-      <Section title="Reference (optional)">
-        <Text measure>{reference.trim().length > 0 ? reference : 'No reference provided.'}</Text>
+      <Section title={t('referenceOptional')}>
+        <Text measure>{reference.trim().length > 0 ? reference : t('noReferenceProvided')}</Text>
       </Section>
       {confirmed ? (
         <Text muted measure>
-          Your concept is confirmed in the plan. Start learning when you are ready.
+          {t('conceptConfirmedInPlan')}
         </Text>
       ) : null}
       <FirstConceptRefreshFailure
@@ -275,32 +283,33 @@ function FirstConceptFields({
   readonly referenceError?: string | null;
   readonly error?: string | null;
 }) {
+  const t = useMessages();
   return (
     <Stack gap={3}>
       <Text muted measure>
-        A reference is optional and stays hidden until you reveal it.
+        {t('referenceOptionalHelp')}
       </Text>
-      {error ? <Alert title="Concept not saved" message={error} /> : null}
+      {error ? <Alert title={t('conceptNotSaved')} message={error} /> : null}
       <Field
-        label="Concept title"
+        label={t('conceptTitleLabel')}
         value={title}
         onChangeText={onTitleChange}
         error={titleError}
         editable={!locked}
-        placeholder="Name the concept you want to learn."
+        placeholder={t('conceptTitlePlaceholder')}
       />
       <Field
-        label="Reference (optional)"
+        label={t('referenceOptional')}
         multiline
         value={reference}
         onChangeText={onReferenceChange}
         error={referenceError}
         editable={!locked}
-        placeholder="Add the explanation you want to recall later."
+        placeholder={t('referencePlaceholder')}
       />
       <Inline gap={2}>
         <Button onPress={onSubmit} busy={busy} disabled={locked}>
-          Save concept
+          {t('saveConcept')}
         </Button>
       </Inline>
     </Stack>
@@ -325,12 +334,13 @@ export function StudyFirstConceptForm({
   refreshError,
   onRetryRefresh,
 }: StudyFirstConceptFormProps) {
+  const t = useMessages();
   const locked = disabled || busy;
   const reason = disabledReason?.trim() ? disabledReason.trim() : null;
   const refreshMessage = refreshError?.trim() ? refreshError : null;
   return (
     <Stack gap={4}>
-      <Text variant="title">{saved ? 'Concept saved' : 'Create your first concept'}</Text>
+      <Text variant="title">{saved ? t('conceptSaved') : t('createFirstConcept')}</Text>
       {saved ? (
         <FirstConceptSaved
           title={title}
@@ -356,7 +366,7 @@ export function StudyFirstConceptForm({
       )}
       {reason !== null ? (
         <Text variant="caption" muted>
-          {reason}
+          {localizeMessage(reason, t)}
         </Text>
       ) : null}
     </Stack>
@@ -401,16 +411,16 @@ function PlacementHeader({
   onRefresh,
   onCancel,
 }: PlacementHeaderProps) {
+  const t = useMessages();
   const locked = disabled || busy;
   const refreshLocked = refreshing || loading || locked;
   return (
     <Stack gap={2}>
       <Text variant="title" focusOnMount={focusHeading}>
-        Choose a concept to diagnose
+        {t('chooseConceptDiagnose')}
       </Text>
       <Text muted measure>
-        Pick a concept, assess what you already know and record a diagnostic placement. Correct
-        placement masters known material; partial or incorrect placement schedules re-explanation.
+        {t('placementHelp')}
       </Text>
       <Inline gap={2}>
         {onRefresh !== undefined ? (
@@ -421,23 +431,23 @@ function PlacementHeader({
             busy={refreshing}
             disabled={refreshLocked}
           >
-            Refresh
+            {t('refreshAction')}
           </Button>
         ) : null}
         {onCancel !== undefined ? (
           <Button size="sm" variant="quiet" onPress={onCancel} disabled={locked}>
-            Cancel
+            {t('cancel')}
           </Button>
         ) : null}
       </Inline>
       {busy ? (
         <Inline gap={2}>
-          <StatusBadge label="Starting diagnostic" tone="warning" />
+          <StatusBadge label={t('startingDiagnostic')} tone="warning" />
         </Inline>
       ) : null}
       {disabledReason !== null ? (
         <Text variant="caption" muted>
-          {disabledReason}
+          {localizeMessage(disabledReason, t)}
         </Text>
       ) : null}
     </Stack>
@@ -452,17 +462,18 @@ interface PlacementAlertsProps {
 }
 
 function PlacementAlerts({ error, refreshError, refreshing, onRefresh }: PlacementAlertsProps) {
+  const t = useMessages();
   if (error === null && refreshError === null) return null;
   return (
     <Stack gap={2}>
       {error !== null ? <Alert title={error.title} message={error.message} /> : null}
       {refreshError !== null ? (
-        <Alert title="Concepts could not refresh" message={refreshError} />
+        <Alert title={t('conceptsCouldNotRefresh')} message={refreshError} />
       ) : null}
       {onRefresh !== undefined ? (
         <Inline gap={2}>
           <Button variant="outline" onPress={onRefresh} busy={refreshing} disabled={refreshing}>
-            Retry refresh
+            {t('retryRefresh')}
           </Button>
         </Inline>
       ) : null}
@@ -485,20 +496,21 @@ function PlacementGroups({
   busyConceptId,
   onSelect,
 }: PlacementGroupsProps) {
+  const t = useMessages();
   return (
     <>
       {groups.map((group) => (
         <Section key={group.topic} title={group.topic}>
           <Stack gap={0}>
             {group.concepts.map((concept) => {
-              const mastery = STUDY_MASTERY_LABELS[concept.mastery];
+              const mastery = t(STUDY_MASTERY_MESSAGES[concept.mastery]);
               const rowBusy = busyConceptId === concept.id;
               return (
                 <PressRow
                   key={concept.id}
                   wrap
                   label={`${concept.title} — ${mastery}`}
-                  description={`Topic: ${concept.topic}`}
+                  description={t('topicLabel', { topic: concept.topic })}
                   selected={selectedId === concept.id}
                   disabled={rowLocked || rowBusy}
                   onPress={() => onSelect(concept.id)}
@@ -513,12 +525,13 @@ function PlacementGroups({
 }
 
 function PlacementEmpty({ emptyContent }: { readonly emptyContent?: ReactNode }) {
+  const t = useMessages();
   if (emptyContent !== undefined) return <>{emptyContent}</>;
   return (
     <Stack gap={2}>
-      <Text variant="title">No concepts to place yet</Text>
+      <Text variant="title">{t('noConceptsToPlace')}</Text>
       <Text muted measure>
-        Add concepts in Graph or create your first concept before running placement.
+        {t('placementEmptyHelp')}
       </Text>
     </Stack>
   );
@@ -551,10 +564,11 @@ function PlacementBody({
   busyConceptId,
   onSelect,
 }: PlacementBodyProps) {
+  const t = useMessages();
   if (loading) {
     return (
       <View style={{ minHeight: 160 }}>
-        <LoadingState label="Loading concepts" />
+        <LoadingState label={t('loadingConcepts')} />
       </View>
     );
   }
@@ -644,6 +658,7 @@ function HomeErrorNotice({
   readonly onRefresh?: () => void;
   readonly refreshing: boolean;
 }) {
+  const t = useMessages();
   if (error === null) return null;
   return (
     <Stack gap={2}>
@@ -651,7 +666,7 @@ function HomeErrorNotice({
       {onRefresh !== undefined ? (
         <Inline gap={2}>
           <Button variant="outline" onPress={onRefresh} busy={refreshing} disabled={refreshing}>
-            Retry refresh
+            {t('retryRefresh')}
           </Button>
         </Inline>
       ) : null}
@@ -668,17 +683,15 @@ function HomeStaleNotice({
   readonly onRefresh?: () => void;
   readonly refreshing: boolean;
 }) {
+  const t = useMessages();
   if (!stale) return null;
   return (
     <Stack gap={2}>
-      <Alert
-        title="Disconnected"
-        message="Showing the last known study state. Reconnect to continue."
-      />
+      <Alert title={t('disconnected')} message={t('disconnectedStudyMessage')} />
       {onRefresh !== undefined ? (
         <Inline gap={2}>
           <Button variant="outline" onPress={onRefresh} busy={refreshing} disabled={refreshing}>
-            Refresh
+            {t('refreshAction')}
           </Button>
         </Inline>
       ) : null}
@@ -687,13 +700,18 @@ function HomeStaleNotice({
 }
 
 function HomeResumeBlock({ resume }: { readonly resume: StudyHomeResume | null }) {
+  const t = useMessages();
   if (resume === null) return null;
   return (
     <Stack gap={1}>
-      <Text variant="title">Continue learning</Text>
+      <Text variant="title">{t('continueLearning')}</Text>
       <Text variant="large">{resume.conceptTitle}</Text>
       <Text variant="caption" muted>
-        {`Session: ${resume.sessionTitle} · ${STUDY_REASON_LABELS[resume.reason]} · ${resume.topic}`}
+        {t('sessionSummary', {
+          session: resume.sessionTitle,
+          reason: t(STUDY_REASON_MESSAGES[resume.reason]),
+          topic: resume.topic,
+        })}
       </Text>
     </Stack>
   );
@@ -704,18 +722,19 @@ function HomeRecommendationBlock({
 }: {
   readonly recommendation: StudyHomeRecommendation | null;
 }) {
+  const t = useMessages();
   if (recommendation === null) return null;
   return (
     <Stack gap={1}>
-      <Text variant="title">Next up</Text>
+      <Text variant="title">{t('nextUp')}</Text>
       <Text variant="large">{recommendation.title}</Text>
       <Inline gap={2}>
         <StatusBadge
-          label={STUDY_REASON_LABELS[recommendation.reason]}
+          label={t(STUDY_REASON_MESSAGES[recommendation.reason])}
           tone={studyReasonTone(recommendation.reason)}
         />
         <Text variant="caption" muted>
-          {`Topic: ${recommendation.topic}`}
+          {t('topicLabel', { topic: recommendation.topic })}
         </Text>
       </Inline>
     </Stack>
@@ -761,6 +780,7 @@ function HomeActionsContent({
   refreshing,
   onFinish,
 }: HomeActionsContentProps) {
+  const t = useMessages();
   const dueReviewRecommendation = resume === null && recommendation?.reason === 'review';
   const hasSecondary = onNext !== undefined || onReview !== undefined || onCheckLevel !== undefined;
   return (
@@ -782,8 +802,9 @@ function HomeActionsContent({
             onPress={onOpenActions}
             disabled={busy || loading || (disabledReason?.trim().length ?? 0) > 0}
             testID="study-home-actions"
+            hint={t('studyHint')}
           >
-            {STUDY_ACTIONS_LABEL}
+            {t('study')}
           </Button>
         </Inline>
       ) : null}
@@ -825,6 +846,7 @@ export function StudyHomePanel({
   placementPicker,
 }: StudyHomePanelProps) {
   const [actionsOpen, setActionsOpen] = useState(false);
+  const t = useMessages();
   const activeResume = resume ?? null;
   const activeRecommendation = recommendation ?? null;
   const errorNotice = error ?? null;
@@ -838,13 +860,13 @@ export function StudyHomePanel({
   if (showLoading) {
     content = (
       <View style={{ minHeight: 160 }}>
-        <LoadingState label="Loading study plan" />
+        <LoadingState label={t('loadingStudyPlan')} />
       </View>
     );
   } else if (graphEmpty && firstConcept !== undefined && firstConcept !== null) {
     content = (
       <Stack gap={3}>
-        <Text variant="title">No concepts yet</Text>
+        <Text variant="title">{t('emptyNoConceptsTitle')}</Text>
         <StudyFirstConceptForm {...firstConcept} />
       </Stack>
     );
@@ -887,30 +909,30 @@ export function StudyHomePanel({
       </Stack>
       <AdaptiveModalSheet
         open={actionsOpen}
-        title={STUDY_ACTIONS_LABEL}
+        title={t('study')}
         onClose={() => setActionsOpen(false)}
       >
         <Stack gap={1}>
           {onNext !== undefined ? (
             <PressRow
-              label="Next"
-              description="Start the next eligible study item."
+              label={t('next')}
+              description={t('nextHint')}
               disabled={secondaryLocked}
               onPress={() => runAction(onNext)}
             />
           ) : null}
           {onReview !== undefined ? (
             <PressRow
-              label="Review"
-              description="Start a due review."
+              label={t('review')}
+              description={t('reviewHint')}
               disabled={secondaryLocked}
               onPress={() => runAction(onReview)}
             />
           ) : null}
           {onCheckLevel !== undefined ? (
             <PressRow
-              label="Check my level"
-              description="Choose a concept for a diagnostic."
+              label={t('level')}
+              description={t('levelHint')}
               disabled={secondaryLocked}
               onPress={() => runAction(onCheckLevel)}
             />

@@ -27,6 +27,7 @@ import Plus from 'lucide-react-native/icons/plus';
 import X from 'lucide-react-native/icons/x';
 
 import { useLayout } from '../../../environment';
+import { useMessages, type Translate } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, typography } from '../../../tokens';
 import { PressHighlight } from '../controls/button';
@@ -35,7 +36,6 @@ import { useSurfaceMotion } from './surface-motion';
 import { Text } from '../layout';
 import { AdaptiveModalSheet } from '../overlays';
 import {
-  ATTACHMENT_PICK_ERROR,
   attachmentDisplayName,
   attachmentTypeLabel,
   isImageAttachment,
@@ -46,9 +46,6 @@ import {
 
 export type { ComposerAttachment } from './composer-attachment-picker';
 
-const ADD_ATTACHMENT_LABEL = 'Add attachment';
-const ADD_IMAGE_LABEL = 'Add image';
-const UPLOAD_FILES_LABEL = 'Upload files';
 const MENU_OFFSET = 8;
 const MENU_MIN_WIDTH = 220;
 const CHIP_MAX_WIDTH = 260;
@@ -58,11 +55,11 @@ const FIT_TOLERANCE = 0.5;
 
 const ACTIONS: readonly {
   readonly kind: AttachmentPickerKind;
-  readonly label: string;
+  readonly labelId: 'addImage' | 'uploadFiles';
   readonly icon: typeof ImageIcon;
 }[] = [
-  { kind: 'image', label: ADD_IMAGE_LABEL, icon: ImageIcon },
-  { kind: 'file', label: UPLOAD_FILES_LABEL, icon: Paperclip },
+  { kind: 'image', labelId: 'addImage', icon: ImageIcon },
+  { kind: 'file', labelId: 'uploadFiles', icon: Paperclip },
 ];
 
 type FocusableNode = { focus?: () => void };
@@ -74,11 +71,11 @@ function focusNode(node: unknown): void {
   if (typeof focus === 'function') focus.call(node);
 }
 
-function attachmentCountLabel(count: number): string {
-  return count === 1 ? '1 attachment' : `${count} attachments`;
+function attachmentCountLabel(count: number, t: Translate): string {
+  return t('attachmentCount', { count });
 }
 
-function describeAttachmentKinds(items: readonly ComposerAttachment[]): string {
+function describeAttachmentKinds(items: readonly ComposerAttachment[], t: Translate): string {
   const groups: { readonly kind: string; count: number }[] = [];
   for (const item of items) {
     const label = isImageAttachment(item)
@@ -90,7 +87,8 @@ function describeAttachmentKinds(items: readonly ComposerAttachment[]): string {
   }
   return groups
     .map(({ kind, count }) => {
-      if (kind === 'image') return count === 1 ? '1 image' : `${count} images`;
+      if (kind === 'image') return t('imageCount', { count });
+      if (kind === 'file') return t('fileCount', { count });
       return `${count} ${kind}`;
     })
     .join(', ');
@@ -152,6 +150,7 @@ function AttachmentChip({
   onRemoveBlur,
 }: AttachmentChipProps) {
   const colors = useTheme();
+  const t = useMessages();
   const { smallHeight } = useLayout();
   const name = attachmentDisplayName(attachment);
   const image = isImageAttachment(attachment);
@@ -201,7 +200,7 @@ function AttachmentChip({
         ref={(node) => removeButtonRef?.(node as unknown as FocusableNode | null)}
         accessibilityRole="button"
         accessibilityLabel={
-          image ? `Remove image attachment ${name}` : `Remove file attachment ${name}`
+          image ? t('removeImageAttachment', { name }) : t('removeFileAttachment', { name })
         }
         hitSlop={8}
         onPress={onRemove}
@@ -243,9 +242,10 @@ function AttachmentSummary({
   readonly onPress: () => void;
 }) {
   const colors = useTheme();
+  const t = useMessages();
   const { smallHeight } = useLayout();
-  const countLabel = attachmentCountLabel(items.length);
-  const kindsLabel = describeAttachmentKinds(items);
+  const countLabel = attachmentCountLabel(items.length, t);
+  const kindsLabel = describeAttachmentKinds(items, t);
   return (
     <PressHighlight
       onPress={onPress}
@@ -297,6 +297,7 @@ export interface AttachmentListProps {
 
 /** Draft attachments: removable chips, or a compact summary on phone when chips overflow. */
 export function AttachmentList({ items, onChange, onFocusFallback }: AttachmentListProps) {
+  const t = useMessages();
   const layout = useLayout();
   const itemsRef = useRef(items);
   itemsRef.current = items;
@@ -381,7 +382,7 @@ export function AttachmentList({ items, onChange, onFocusFallback }: AttachmentL
         <AttachmentSummary items={items} onPress={() => setListOpen(true)} />
         <AdaptiveModalSheet
           open={listOpen}
-          title={attachmentCountLabel(items.length)}
+          title={attachmentCountLabel(items.length, t)}
           onClose={() => setListOpen(false)}
         >
           <View className="flex-row flex-wrap gap-2">{chips(false)}</View>
@@ -474,6 +475,7 @@ export interface AttachmentButtonProps {
 /** Quiet plus button opening local image/file pickers; no server upload occurs. */
 export function AttachmentButton({ items, onChange, disabled = false }: AttachmentButtonProps) {
   const layout = useLayout();
+  const t = useMessages();
   const { smallHeight, compact } = layout;
   const colors = useTheme();
   const [open, setOpen] = useState(false);
@@ -584,7 +586,7 @@ export function AttachmentButton({ items, onChange, disabled = false }: Attachme
       if (picked.length === 0) return;
       onChangeRef.current([...itemsRef.current, ...picked]);
     } catch {
-      setError(ATTACHMENT_PICK_ERROR);
+      setError(t('attachmentPickError'));
     } finally {
       pickingRef.current = false;
     }
@@ -598,14 +600,14 @@ export function AttachmentButton({ items, onChange, disabled = false }: Attachme
 
   const menuAccessibilityProps = {
     role: 'menu',
-    accessibilityLabel: ADD_ATTACHMENT_LABEL,
+    accessibilityLabel: t('addAttachment'),
     onKeyDown: handleMenuKeyDown,
   } as unknown as ViewProps;
   const rows = (sheet: boolean) =>
     ACTIONS.map((action, index) => (
       <AttachmentActionRow
         key={action.kind}
-        label={action.label}
+        label={t(action.labelId)}
         icon={action.icon}
         rowHeight={smallHeight}
         sheet={sheet}
@@ -626,7 +628,7 @@ export function AttachmentButton({ items, onChange, disabled = false }: Attachme
           ref={triggerRef}
           onPress={toggleMenu}
           disabled={disabled}
-          accessibilityLabel={ADD_ATTACHMENT_LABEL}
+          accessibilityLabel={t('addAttachment')}
           accessibilityState={{ expanded: open, disabled }}
           testID="composer-attachment-button"
           className="items-center justify-center rounded-full border border-transparent"
@@ -662,11 +664,7 @@ export function AttachmentButton({ items, onChange, disabled = false }: Attachme
           </AnimatedView>
         ) : null}
         {compact ? (
-          <AdaptiveModalSheet
-            open={open}
-            title={ADD_ATTACHMENT_LABEL}
-            onClose={() => setOpen(false)}
-          >
+          <AdaptiveModalSheet open={open} title={t('addAttachment')} onClose={() => setOpen(false)}>
             <View {...menuAccessibilityProps} className="gap-1">
               {rows(true)}
             </View>

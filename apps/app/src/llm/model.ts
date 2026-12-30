@@ -597,14 +597,16 @@ export class LlmSettingsModel {
           continue;
         }
         const disconnected = !view.connected || !this.connected;
-        const ready = view.enabled && view.status === 'ready' && !view.stale && !disconnected;
+        // A live provider may expose configured models without a discovery timestamp.
+        // Only an unsynced store or explicitly unverified rows are display-only.
+        const verified = view.syncStatus === 'ready' && view.catalog.stale !== true;
+        const ready = view.enabled && view.status === 'ready' && verified && !disconnected;
         let unavailableReason: string | undefined;
         if (!ready) {
           if (!view.enabled || view.status === 'disabled') unavailableReason = 'disabled';
           else if (view.status !== 'ready') unavailableReason = view.status;
           else if (disconnected) unavailableReason = 'disconnected';
-          else if (view.stale) unavailableReason = 'stale';
-          else unavailableReason = view.status;
+          else unavailableReason = 'stale';
         }
         const thinking =
           model.thinkingOptions && model.thinkingOptions.length > 0

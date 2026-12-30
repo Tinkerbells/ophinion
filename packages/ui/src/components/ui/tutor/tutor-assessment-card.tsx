@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { View } from 'react-native';
 
+import { useMessages, type Translate } from '../../../messages';
 import { Button } from '../controls/button';
 import {
   SegmentedControl,
@@ -20,15 +21,10 @@ import {
   OUTDATED_SUGGESTION_TITLE,
   TUTOR_OUTCOME_LABELS,
   TUTOR_OUTCOME_TONES,
-  WITH_ASSISTANCE_LABEL,
 } from './copy';
 import type { TutorActiveStep, TutorAssessmentCardProps } from './types';
 
-const OUTCOME_OPTIONS: readonly SegmentedControlOption<StudyOutcome>[] = [
-  { label: 'Correct', value: 'correct' },
-  { label: 'Partial', value: 'partial' },
-  { label: 'Incorrect', value: 'incorrect' },
-];
+const OUTCOME_VALUES: readonly StudyOutcome[] = ['correct', 'partial', 'incorrect'];
 
 function suggestionIsOutdated(
   activeStep: TutorActiveStep | null | undefined,
@@ -40,8 +36,8 @@ function suggestionIsOutdated(
   return activeStep.id !== stepId || activeStep.revision !== revision;
 }
 
-function confirmLabel(outcome: StudyOutcome): string {
-  return `Confirm ${TUTOR_OUTCOME_LABELS[outcome].toLowerCase()}`;
+function confirmLabel(outcome: StudyOutcome, t: Translate): string {
+  return t('confirmOutcome', { outcome: t(TUTOR_OUTCOME_LABELS[outcome]).toLowerCase() });
 }
 
 interface AssessmentActionsProps {
@@ -66,6 +62,10 @@ function AssessmentActions({
   onConfirm,
   onDismiss,
 }: AssessmentActionsProps) {
+  const t = useMessages();
+  const outcomeOptions: readonly SegmentedControlOption<StudyOutcome>[] = OUTCOME_VALUES.map(
+    (value) => ({ label: t(TUTOR_OUTCOME_LABELS[value]), value }),
+  );
   const [changing, setChanging] = useState(false);
   const [selected, setSelected] = useState<StudyOutcome>(suggested);
   const segmentedRef = useRef<SegmentedControlHandle>(null);
@@ -117,7 +117,7 @@ function AssessmentActions({
     return (
       <Inline gap={2}>
         <Button variant="quiet" onPress={onDismiss}>
-          Dismiss
+          {t('dismissAction')}
         </Button>
       </Inline>
     );
@@ -129,22 +129,22 @@ function AssessmentActions({
         <>
           <SegmentedControl
             ref={segmentedRef}
-            label="Choose outcome"
-            options={OUTCOME_OPTIONS}
+            label={t('chooseOutcome')}
+            options={outcomeOptions}
             value={selected}
             onChange={setSelected}
             disabled={locked}
           />
           <Inline gap={2}>
             <Button variant="accent" onPress={() => confirm(selected)} disabled={locked}>
-              {confirmLabel(selected)}
+              {confirmLabel(selected, t)}
             </Button>
             <Button variant="quiet" onPress={cancelChange} disabled={locked}>
-              Cancel
+              {t('cancel')}
             </Button>
             {onDismiss !== undefined ? (
               <Button variant="quiet" onPress={onDismiss}>
-                Dismiss
+                {t('dismissAction')}
               </Button>
             ) : null}
           </Inline>
@@ -152,14 +152,14 @@ function AssessmentActions({
       ) : (
         <Inline gap={2}>
           <Button variant="accent" onPress={() => confirm(suggested)} disabled={locked}>
-            {confirmLabel(suggested)}
+            {confirmLabel(suggested, t)}
           </Button>
           <Button ref={changeRef} variant="outline" onPress={openCorrection} disabled={locked}>
-            Change
+            {t('changeAction')}
           </Button>
           {onDismiss !== undefined ? (
             <Button variant="quiet" onPress={onDismiss}>
-              Dismiss
+              {t('dismissAction')}
             </Button>
           ) : null}
         </Inline>
@@ -179,17 +179,18 @@ function SuggestionHeader({
   readonly outdated: boolean;
   readonly busy: boolean;
 }) {
+  const t = useMessages();
   return (
     <Stack gap={2}>
-      <Text variant="title">Tutor assessment suggestion</Text>
+      <Text variant="title">{t('tutorAssessmentTitle')}</Text>
       <Inline gap={2}>
         <StatusBadge
-          label={`Suggested outcome: ${TUTOR_OUTCOME_LABELS[outcome]}`}
+          label={t('suggestedOutcome', { outcome: t(TUTOR_OUTCOME_LABELS[outcome]) })}
           tone={TUTOR_OUTCOME_TONES[outcome]}
         />
-        {assisted ? <StatusBadge label={WITH_ASSISTANCE_LABEL} tone="warning" /> : null}
-        {outdated ? <StatusBadge label="Outdated" tone="warning" /> : null}
-        {busy ? <StatusBadge label="Saving" tone="warning" /> : null}
+        {assisted ? <StatusBadge label={t('withAssistance')} tone="warning" /> : null}
+        {outdated ? <StatusBadge label={t('outdatedBadge')} tone="warning" /> : null}
+        {busy ? <StatusBadge label={t('saving')} tone="warning" /> : null}
       </Inline>
     </Stack>
   );
@@ -202,15 +203,16 @@ function SuggestionDetails({
   readonly rationale: string;
   readonly misconception?: string;
 }) {
+  const t = useMessages();
   const rationaleText = rationale.trim();
   const misconceptionText = misconception?.trim() ?? '';
   return (
     <>
-      <Section title="Rationale">
-        <Text measure>{rationaleText.length > 0 ? rationaleText : 'No rationale provided.'}</Text>
+      <Section title={t('rationaleSection')}>
+        <Text measure>{rationaleText.length > 0 ? rationaleText : t('noRationale')}</Text>
       </Section>
       {misconceptionText.length > 0 ? (
-        <Section title="Misconception">
+        <Section title={t('misconceptionSection')}>
           <Text measure>{misconceptionText}</Text>
         </Section>
       ) : null}
@@ -229,6 +231,7 @@ export function TutorAssessmentCard({
   onConfirm,
   onDismiss,
 }: TutorAssessmentCardProps) {
+  const t = useMessages();
   const cardKey = `${messageId}:${effect.stepId}:${effect.revision}:${effect.outcome}`;
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   if (dismissedKey === cardKey) return null;
@@ -244,7 +247,7 @@ export function TutorAssessmentCard({
   return (
     <View
       role="article"
-      accessibilityLabel="Tutor assessment suggestion"
+      accessibilityLabel={t('tutorAssessmentTitle')}
       className="w-full min-w-0 gap-3 rounded-xl border border-border bg-surface1 p-4"
     >
       <SuggestionHeader
@@ -255,12 +258,12 @@ export function TutorAssessmentCard({
       />
       <SuggestionDetails rationale={effect.rationale} misconception={effect.misconception} />
       <Text variant="caption" muted>
-        {ASSESSMENT_SUGGESTION_NOTE}
+        {t(ASSESSMENT_SUGGESTION_NOTE)}
       </Text>
       {error ? <Alert title={error.title} message={error.message} /> : null}
       {notice ? <Alert title={notice.title} message={notice.message} /> : null}
       {outdated ? (
-        <Alert title={OUTDATED_SUGGESTION_TITLE} message={OUTDATED_SUGGESTION_MESSAGE} />
+        <Alert title={t(OUTDATED_SUGGESTION_TITLE)} message={t(OUTDATED_SUGGESTION_MESSAGE)} />
       ) : null}
       {reason !== null ? (
         <Text variant="caption" muted>

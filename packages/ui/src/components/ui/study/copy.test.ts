@@ -2,20 +2,20 @@ import { describe, expect, test } from 'vitest';
 
 import type { LearningDocument } from '@ophinion/protocol/llm';
 
+import { englishTranslate } from '../../../messages';
 import {
   canRevealStep,
   EMPTY_NOTICE_COPY,
-  NO_REFERENCE_MESSAGE,
   showsAssessment,
   showsBegin,
   showsDocumentReveal,
   showsMenuReveal,
   showsOutcomeActions,
   showsSkip,
-  STUDY_MASTERY_LABELS,
-  STUDY_OUTCOME_LABELS,
+  STUDY_MASTERY_MESSAGES,
+  STUDY_OUTCOME_MESSAGES,
   STUDY_OUTCOME_TONES,
-  STUDY_REASON_LABELS,
+  STUDY_REASON_MESSAGES,
 } from './copy';
 import type { StudyStep } from './types';
 
@@ -129,18 +129,26 @@ describe('generated document reveal rules', () => {
 
 describe('study labels', () => {
   test('reason, outcome and mastery labels are stable', () => {
-    expect(STUDY_REASON_LABELS).toEqual({
+    expect(
+      Object.fromEntries(
+        Object.entries(STUDY_REASON_MESSAGES).map(([key, id]) => [key, englishTranslate(id)]),
+      ),
+    ).toEqual({
       new: 'New',
       review: 'Review',
       relearn: 'Relearn',
       diagnostic: 'Diagnostic',
     });
-    expect(STUDY_OUTCOME_LABELS).toEqual({
-      correct: 'Correct',
-      partial: 'Partial',
-      incorrect: 'Incorrect',
-    });
-    expect(STUDY_MASTERY_LABELS).toEqual({
+    expect(
+      Object.fromEntries(
+        Object.entries(STUDY_OUTCOME_MESSAGES).map(([key, id]) => [key, englishTranslate(id)]),
+      ),
+    ).toEqual({ correct: 'Correct', partial: 'Partial', incorrect: 'Incorrect' });
+    expect(
+      Object.fromEntries(
+        Object.entries(STUDY_MASTERY_MESSAGES).map(([key, id]) => [key, englishTranslate(id)]),
+      ),
+    ).toEqual({
       unseen: 'Unseen',
       learning: 'Learning',
       reviewing: 'Reviewing',
@@ -160,10 +168,10 @@ describe('study labels', () => {
       'no_reviews',
       'nothing_due',
     ]);
-    expect(EMPTY_NOTICE_COPY.no_concepts.title).toBe('No concepts yet');
-    expect(EMPTY_NOTICE_COPY.no_reviews.title).toBe('No reviews due');
-    expect(EMPTY_NOTICE_COPY.nothing_due.title).toBe('Nothing is due right now');
-    expect(EMPTY_NOTICE_COPY.exhausted.title).toBe('No eligible items left');
-    expect(NO_REFERENCE_MESSAGE).toBe('No reference provided for this concept.');
+    expect(englishTranslate(EMPTY_NOTICE_COPY.no_concepts.title)).toBe('No concepts yet');
+    expect(englishTranslate(EMPTY_NOTICE_COPY.no_reviews.title)).toBe('No reviews due');
+    expect(englishTranslate(EMPTY_NOTICE_COPY.nothing_due.title)).toBe('Nothing is due right now');
+    expect(englishTranslate(EMPTY_NOTICE_COPY.exhausted.title)).toBe('No eligible items left');
+    expect(englishTranslate('noReference')).toBe('No reference provided for this concept.');
   });
 });

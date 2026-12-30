@@ -4,6 +4,7 @@ import { ScrollView, View, type ViewProps } from 'react-native';
 import SquareSlash from 'lucide-react-native/icons/square-slash';
 
 import { useLayout } from '../../../environment';
+import { useMessages, type MessageId } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, radii, spacing } from '../../../tokens';
 import { PressHighlight } from '../controls/button';
@@ -19,26 +20,33 @@ export interface ComposerSlashMenuProps {
 const LIST_PROPS = { role: 'listbox' } as unknown as ViewProps;
 const MENU_MAX_HEIGHT = 260;
 
-function optionLabel(command: SlashCommandDefinition): string {
-  return `/${command.name}. ${command.description}. Usage: ${command.usage}`;
-}
+const DESCRIPTIONS: Record<string, MessageId> = {
+  program: 'slashProgramDescription',
+  learn: 'slashLearnDescription',
+  next: 'slashNextDescription',
+  review: 'slashReviewDescription',
+  placement: 'slashPlacementDescription',
+};
 
-function commandArguments(command: SlashCommandDefinition): string {
+const USAGES: Record<string, MessageId> = {
+  program: 'slashProgramUsage',
+};
+
+function commandArguments(command: SlashCommandDefinition, usage: string): string {
   const prefix = `/${command.name}`;
-  const rest = command.usage.startsWith(prefix)
-    ? command.usage.slice(prefix.length)
-    : command.usage;
+  const rest = usage.startsWith(prefix) ? usage.slice(prefix.length) : usage;
   return rest.trim();
 }
 
 export function ComposerSlashMenu({ commands, selectedIndex, onSelect }: ComposerSlashMenuProps) {
   const { controlHeight, touch } = useLayout();
   const colors = useTheme();
+  const t = useMessages();
   if (commands.length === 0) return null;
   return (
     <View
       {...LIST_PROPS}
-      accessibilityLabel="Slash commands"
+      accessibilityLabel={t('slashCommands')}
       className="w-full min-w-0 overflow-hidden border border-border bg-surface0"
       style={{
         borderRadius: radii.lg,
@@ -52,13 +60,21 @@ export function ComposerSlashMenu({ commands, selectedIndex, onSelect }: Compose
       >
         {commands.map((command, index) => {
           const selected = index === selectedIndex;
-          const args = commandArguments(command);
+          const descriptionId = DESCRIPTIONS[command.name];
+          const usageId = USAGES[command.name];
+          const description = descriptionId ? t(descriptionId) : command.description;
+          const usage = usageId ? t(usageId) : command.usage;
+          const args = commandArguments(command, usage);
           return (
             <PressHighlight
               key={command.name}
               role="option"
               ariaSelected={selected}
-              accessibilityLabel={optionLabel(command)}
+              accessibilityLabel={t('slashOptionLabel', {
+                name: command.name,
+                description,
+                usage,
+              })}
               accessibilityState={{ selected }}
               onPress={() => onSelect(command)}
               className={[
@@ -84,7 +100,7 @@ export function ComposerSlashMenu({ commands, selectedIndex, onSelect }: Compose
                 ) : null}
                 <View className="min-w-0 flex-1 overflow-hidden">
                   <Text variant="caption" muted numberOfLines={1}>
-                    {command.description}
+                    {description}
                   </Text>
                 </View>
               </View>

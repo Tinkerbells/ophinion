@@ -18,6 +18,7 @@ import {
   Stack,
   Text,
   type FieldInputHandle,
+  useMessages,
 } from '@ophinion/ui';
 import type { Route } from '@ophinion/protocol/llm';
 
@@ -41,6 +42,7 @@ export const DefaultRouteForm = observer(function DefaultRouteForm({ llm }: Defa
   const providerRef = useRef<FieldInputHandle | null>(null);
   const modelRef = useRef<FieldInputHandle | null>(null);
   const saving = llm.routingSaving;
+  const t = useMessages();
 
   useEffect(() => {
     const route = llm.routing?.defaultRoute;
@@ -57,17 +59,20 @@ export const DefaultRouteForm = observer(function DefaultRouteForm({ llm }: Defa
     value: provider.configId,
   }));
   if (providerId.length > 0 && !providerOptions.some((option) => option.value === providerId)) {
-    providerOptions.push({ label: `${providerId} (unavailable)`, value: providerId });
+    providerOptions.push({
+      label: t('optionUnavailable', { value: providerId }),
+      value: providerId,
+    });
   }
   const modelOptions = [
-    { label: 'Provider default', value: '' },
+    { label: t('providerDefault'), value: '' },
     ...(selectedProvider?.models ?? []).map((model) => ({
       label: model.label.length > 0 ? model.label : model.id,
       value: model.id,
     })),
   ];
   if (modelId.length > 0 && !modelOptions.some((option) => option.value === modelId)) {
-    modelOptions.push({ label: `${modelId} (not in catalog)`, value: modelId });
+    modelOptions.push({ label: t('optionNotInCatalog', { value: modelId }), value: modelId });
   }
   const canChoose = llm.connected && !saving;
   const canSave = canChoose && enabledProviders.length > 0;
@@ -104,6 +109,7 @@ export const DefaultRouteForm = observer(function DefaultRouteForm({ llm }: Defa
         enabled: provider.enabled,
         models: provider.models,
       })),
+      t,
     );
     if (validation.provider !== undefined || validation.model !== undefined) {
       setErrors(validation);
@@ -131,34 +137,35 @@ export const DefaultRouteForm = observer(function DefaultRouteForm({ llm }: Defa
       <Stack gap={3}>
         {currentRoute !== undefined ? (
           <Text variant="caption" muted>
-            {`Current default: ${llm.providerView(currentRoute.configId)?.label ?? currentRoute.configId} · ${currentRoute.model ?? 'Provider default'}`}
+            {t('currentRoute', {
+              provider: llm.providerView(currentRoute.configId)?.label ?? currentRoute.configId,
+              model: currentRoute.model ?? t('providerDefault'),
+            })}
           </Text>
         ) : (
           <Text variant="caption" muted>
-            No default route is configured. New chat tasks use the daemon's routing rules.
+            {t('noRoute')}
           </Text>
         )}
-        {enabledProviders.length === 0 ? (
-          <Text muted>Enable a provider before choosing a default route.</Text>
-        ) : null}
+        {enabledProviders.length === 0 ? <Text muted>{t('enableProvider')}</Text> : null}
         <SelectField
-          label="Default provider"
+          label={t('defaultProvider')}
           value={providerId.length > 0 ? providerId : null}
           options={providerOptions}
           onChange={chooseProvider}
-          placeholder="Choose a provider"
+          placeholder={t('chooseProvider')}
           error={errors.provider ?? null}
           disabled={!canChoose}
           inputRef={providerRef}
         />
         <SelectField
-          label="Default model"
+          label={t('defaultModel')}
           searchable
           value={modelId}
           options={modelOptions}
           onChange={chooseModel}
-          placeholder="Provider default"
-          description="Use Provider default to follow the provider’s model choice."
+          placeholder={t('providerDefault')}
+          description={t('routeHelp')}
           error={errors.model ?? null}
           disabled={!canChoose || selectedProvider === null}
           inputRef={modelRef}
@@ -166,13 +173,13 @@ export const DefaultRouteForm = observer(function DefaultRouteForm({ llm }: Defa
       </Stack>
       {message !== null || llm.routingError !== null ? (
         <Alert
-          title="Default route not saved"
-          message={message ?? llm.routingError ?? 'Check the route and try again.'}
+          title={t('defaultRouteNotSaved')}
+          message={message ?? llm.routingError ?? t('checkRoute')}
         />
       ) : null}
       <Inline gap={2}>
         <Button onPress={() => void save()} busy={saving} disabled={!canSave || saving}>
-          Save default route
+          {t('routeSave')}
         </Button>
       </Inline>
     </Stack>

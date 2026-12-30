@@ -21,6 +21,7 @@ import {
   type Ref,
 } from 'react';
 import { ScrollView, View } from 'react-native';
+import { useMessages } from '../../../messages';
 import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import Plus from 'lucide-react-native/icons/plus';
@@ -42,6 +43,7 @@ import { Inline, Stack, Text } from '../layout';
 import { AdaptiveModalSheet } from '../overlays';
 import {
   createSidebarHistoryState,
+  SIDEBAR_RECENT_GROUP_KEY,
   groupSidebarSessions,
   isSidebarGroupExpanded,
   normalizeSidebarQuery,
@@ -80,9 +82,6 @@ export interface ShellSidebarProps {
   searchInputRef?: Ref<SearchInputHandle>;
 }
 
-const HISTORY_ERROR_FALLBACK =
-  'Session history could not be loaded. Check the local service, then try again.';
-
 const SIDEBAR_ROW_CLASS = 'flex-row items-center gap-2 rounded-lg px-3';
 const SIDEBAR_HOVER_CLASS = 'bg-sidebarHover';
 const SIDEBAR_SELECTED_CLASS = 'bg-sidebarSelected';
@@ -100,6 +99,7 @@ function SessionRow({
 }) {
   const { controlHeight, touch } = useLayout();
   const colors = useTheme();
+  const t = useMessages();
   const busy = session.busy === true;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -115,7 +115,7 @@ function SessionRow({
     >
       <PressHighlight
         onPress={() => onSelectSession(session.id)}
-        accessibilityLabel={sessionAccessibilityLabel(session)}
+        accessibilityLabel={sessionAccessibilityLabel(session, t)}
         accessibilityState={{ selected: active, busy }}
         accessibilityCurrent={active ? 'true' : undefined}
         testID={`session-row-${session.id}`}
@@ -136,7 +136,7 @@ function SessionRow({
       {onRequestDelete ? (
         <View pointerEvents={revealed ? 'auto' : 'none'} style={{ opacity: revealed ? 1 : 0 }}>
           <IconButton
-            label={`Delete ${session.title}`}
+            label={t('deleteSessionAria', { title: session.title })}
             size="sm"
             icon={<Trash2 size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
             onPress={() => onRequestDelete(session.id)}
@@ -158,11 +158,13 @@ function SessionGroupHeader({
 }) {
   const colors = useTheme();
   const { smallHeight } = useLayout();
+  const t = useMessages();
+  const label = group.key === SIDEBAR_RECENT_GROUP_KEY ? t('recent') : group.label;
 
   return (
     <PressHighlight
       onPress={onToggle}
-      accessibilityLabel={group.label}
+      accessibilityLabel={label}
       accessibilityState={{ expanded }}
       testID={`session-group-${group.key}`}
       className={SIDEBAR_ROW_CLASS}
@@ -174,7 +176,7 @@ function SessionGroupHeader({
     >
       <View className="min-w-0 flex-1">
         <Text variant="label" muted>
-          {group.label}
+          {label}
         </Text>
       </View>
       <View accessible={false} className="items-center justify-center">
@@ -233,19 +235,20 @@ function OlderSessions({
   readonly onLoad: () => void;
   readonly showEnd: boolean;
 }) {
+  const t = useMessages();
   if (!hasOlder && !loading && !error) {
     return showEnd ? (
       <Text variant="caption" muted>
-        End of saved history
+        {t('historyEnd')}
       </Text>
     ) : null;
   }
   return (
     <Stack gap={2}>
-      {error ? <Alert title="Older sessions unavailable" message={error} /> : null}
+      {error ? <Alert title={t('olderSessionsUnavailable')} message={error} /> : null}
       <Inline>
         <Button variant="outline" size="sm" busy={loading} onPress={onLoad}>
-          Load older sessions
+          {t('loadOlderSessions')}
         </Button>
       </Inline>
     </Stack>
@@ -265,10 +268,9 @@ function SessionDeletion({
 }) {
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const t = useMessages();
   const busy = session.busy === true;
-  const reason = busy
-    ? 'Wait for the current response to finish or stop it before deleting this session.'
-    : failed && (error ?? 'The session could not be deleted. Try again.');
+  const reason = busy ? t('sessionDeleteBusy') : failed && (error ?? t('sessionDeleteFailed'));
 
   async function confirm() {
     if (pending || busy) return;
@@ -282,23 +284,23 @@ function SessionDeletion({
   return (
     <AdaptiveModalSheet
       open
-      title="Delete session"
+      title={t('deleteSession')}
       dismissible={!pending}
       onClose={onClose}
       footer={
         <Inline gap={2}>
           <Button variant="quiet" disabled={pending} onPress={onClose}>
-            Cancel
+            {t('cancel')}
           </Button>
           <Button busy={pending} disabled={busy} onPress={() => void confirm()}>
-            Delete session
+            {t('deleteSession')}
           </Button>
         </Inline>
       }
     >
       <Stack gap={3}>
-        <Text>{`Delete “${session.title}” and its saved transcript? This cannot be undone.`}</Text>
-        {reason ? <Alert title="Session not deleted" message={reason} /> : null}
+        <Text>{t('deleteSessionBody', { title: session.title })}</Text>
+        {reason ? <Alert title={t('sessionNotDeleted')} message={reason} /> : null}
       </Stack>
     </AdaptiveModalSheet>
   );
@@ -325,6 +327,7 @@ export function ShellSidebar({
   destinations = [],
   searchInputRef,
 }: ShellSidebarProps) {
+  const t = useMessages();
   const colors = useTheme();
   const query = normalizeSidebarQuery(searchValue);
   const searching = query.length > 0;
@@ -422,23 +425,15 @@ export function ShellSidebar({
   function renderHistory() {
     if (visibleSessions.length === 0) {
       if (!ready) return null;
-      return (
-        <EmptyState
-          title="No sessions yet"
-          message="Choose New session to start a conversation. Saved chats stay in history after you reload."
-        />
-      );
+      return <EmptyState title={t('noSessionsYet')} message={t('noSessionsYetMessage')} />;
     }
     if (groups.length === 0) {
       return (
         <Stack gap={3}>
-          <EmptyState
-            title="No matching sessions"
-            message="Try another title or clear the search to see all loaded sessions."
-          />
+          <EmptyState title={t('noMatchingSessions')} message={t('noMatchingSessionsMessage')} />
           <View className="items-start">
             <Button variant="outline" size="sm" onPress={() => onSearchChange('')}>
-              Clear search
+              {t('clearSearchText')}
             </Button>
           </View>
         </Stack>
@@ -459,10 +454,10 @@ export function ShellSidebar({
             testID="new-session"
             icon={<Plus size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
           >
-            New session
+            {t('newSession')}
           </Button>
           <IconButton
-            label="Search sessions"
+            label={t('searchSessions')}
             size="sm"
             onPress={focusSearch}
             icon={<Search size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
@@ -470,11 +465,11 @@ export function ShellSidebar({
         </View>
         {showSearch ? (
           <SearchField
-            label="Search sessions"
+            label={t('searchSessions')}
             value={searchValue}
             onChangeText={onSearchChange}
-            placeholder="Search by session title"
-            clearLabel="Clear session search"
+            placeholder={t('searchBySessionTitle')}
+            clearLabel={t('clearSearchLabel')}
             testID="session-search"
             inputRef={searchFieldRef}
           />
@@ -482,17 +477,17 @@ export function ShellSidebar({
       </View>
       <ScrollView className="flex-1" keyboardShouldPersistTaps="handled">
         <View className="gap-4 px-3 pb-3">
-          {status === 'loading' ? <LoadingState label="Loading sessions" /> : null}
+          {status === 'loading' ? <LoadingState label={t('loadingSessions')} /> : null}
           {status === 'error' ? (
             <Stack gap={3}>
               <Alert
-                title="Session history unavailable"
-                message={sessionsError ?? HISTORY_ERROR_FALLBACK}
+                title={t('sessionHistoryUnavailable')}
+                message={sessionsError ?? t('historyErrorFallback')}
               />
               {onRetry ? (
                 <Inline>
                   <Button variant="outline" size="sm" onPress={onRetry}>
-                    Try again
+                    {t('tryAgain')}
                   </Button>
                 </Inline>
               ) : null}

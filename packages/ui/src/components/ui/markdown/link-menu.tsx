@@ -20,6 +20,7 @@ import {
 } from 'react';
 import type { LinkContextMenuEvent } from 'react-native-enriched-markdown';
 
+import { useMessages } from '../../../messages';
 import { Button } from '../controls/button';
 import { Alert } from '../feedback';
 import { Text } from '../layout';
@@ -87,6 +88,7 @@ function LinkMenuSheet({
   readonly onClose: () => void;
 }) {
   const host = useMarkdownHost();
+  const t = useMessages();
   const [notice, setNotice] = useState<string | null>(null);
   const open = subject !== null && subject.mode === 'navigate';
   const label = subject?.kind === 'link' ? subject.url : '';
@@ -104,8 +106,8 @@ function LinkMenuSheet({
       }
       onClose();
     } catch {
-      setNotice('Could not open this link.');
-      host.onNotice?.('Could not open this link.');
+      setNotice(t('couldNotOpenLink'));
+      host.onNotice?.(t('couldNotOpenLink'));
     }
   }
 
@@ -116,20 +118,20 @@ function LinkMenuSheet({
       setNotice(null);
       onClose();
     } else {
-      setNotice('Could not copy this link.');
-      host.onNotice?.('Could not copy this link.');
+      setNotice(t('couldNotCopyLink'));
+      host.onNotice?.(t('couldNotCopyLink'));
     }
   }
 
   return (
-    <AdaptiveModalSheet open={subject !== null} title="Link" onClose={onClose}>
+    <AdaptiveModalSheet open={subject !== null} title={t('link')} onClose={onClose}>
       <Stack gap={3}>
-        {notice ? <Alert title="Link action unavailable" message={notice} /> : null}
+        {notice ? <Alert title={t('linkUnavailable')} message={notice} /> : null}
         <Text variant="body">{label}</Text>
         <Inline gap={2}>
-          {open ? <Button onPress={() => void handleOpen()}>Open link</Button> : null}
+          {open ? <Button onPress={() => void handleOpen()}>{t('openLink')}</Button> : null}
           <Button variant="outline" onPress={() => void handleCopy()}>
-            Copy link
+            {t('copyLink')}
           </Button>
         </Inline>
       </Stack>

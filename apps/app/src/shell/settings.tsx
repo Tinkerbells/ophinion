@@ -17,11 +17,13 @@ import {
   Stack,
   Text,
   useLayout,
+  useMessages,
   useTheme,
 } from '@ophinion/ui';
 import { metrics } from '@ophinion/ui/tokens';
 import { ReadingEditor } from '../reading/reading-screen';
 import { ModelSettingsScreen } from './model-settings-screen';
+import { LanguageSettings } from './language-provider';
 
 const sections = [
   {
@@ -54,24 +56,27 @@ function SettingsNavigation({ active }: { active?: string }) {
   const colors = useTheme();
   const router = useRouter();
   const [query, setQuery] = useState('');
+  const t = useMessages();
+  const search = query.trim().toLowerCase();
+  const showLanguage = (t('language') + ' language locale').toLowerCase().includes(search);
   const matches = sections.filter((item) =>
-    `${item.label} ${item.keywords}`.toLowerCase().includes(query.trim().toLowerCase()),
+    [t(item.name), item.label, item.keywords].join(' ').toLowerCase().includes(search),
   );
   return (
     <Pane fill={false} padding={3}>
       <Stack gap={4}>
         <SearchField
-          label="Search settings"
+          label={t('searchSettings')}
           compactLabel
-          placeholder="Search"
+          placeholder={t('search')}
           value={query}
           onChangeText={setQuery}
         />
         <Stack gap={1}>
-          {matches.map(({ name, label, icon: Icon }) => (
+          {matches.map(({ name, icon: Icon }) => (
             <PressRow
               key={name}
-              label={label}
+              label={t(name)}
               wrap
               navigation
               selected={active === name}
@@ -94,9 +99,10 @@ function SettingsNavigation({ active }: { active?: string }) {
               }}
             />
           ))}
-          {matches.length === 0 && (
+          {showLanguage && <LanguageSettings />}
+          {matches.length === 0 && !showLanguage && (
             <Text variant="label" muted>
-              No matches. Try “theme” or “models”.
+              {t('noSettings')}
             </Text>
           )}
         </Stack>
@@ -122,6 +128,7 @@ const SettingsFrame = observer(function SettingsFrame({
   const colors = useTheme();
   const section = sections.find((item) => route === `settings/${item.name}`);
   const current = section ?? sections[0];
+  const t = useMessages();
   function close() {
     if (fromIndex && !compact && state.index === 1) router.dismissTo('/');
     else if (fromIndex && !compact) router.dismiss(2);
@@ -135,12 +142,12 @@ const SettingsFrame = observer(function SettingsFrame({
           <Pane padding={2} fill={false}>
             <Inline>
               <IconButton
-                label={section ? 'Back to settings' : 'Close settings'}
+                label={t(section ? 'backSettings' : 'closeSettings')}
                 icon={<ArrowLeft size={metrics.iconSize.md} color={colors.foreground} />}
                 onPress={section && !fromIndex ? () => router.replace('/settings') : close}
               />
               <Text variant="sectionTitle" focusOnMount key={route}>
-                {section?.label ?? 'Settings'}
+                {section ? t(section.name) : t('settings')}
               </Text>
             </Inline>
           </Pane>
@@ -149,7 +156,7 @@ const SettingsFrame = observer(function SettingsFrame({
       ) : (
         <AdaptiveModalSheet
           open
-          title={`Settings / ${current.label}`}
+          title={`${t('settings')} / ${t(current.name)}`}
           sidebar={<SettingsNavigation active={current.name} />}
           onClose={close}
         >

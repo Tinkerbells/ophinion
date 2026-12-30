@@ -7,6 +7,7 @@ import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import AlertCircle from 'lucide-react-native/icons/circle-alert';
 
 import { useLayout } from '../../../environment';
+import { localizeMessage, useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, spacing } from '../../../tokens';
 import { PressHighlight } from './button';
@@ -51,11 +52,13 @@ export function SelectField({
   testID,
 }: SelectFieldProps) {
   const colors = useTheme();
+  const t = useMessages();
   const { controlHeight } = useLayout();
   const [open, setOpen] = useState(false);
   const errorId = `select-error-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const errorText = error ? localizeMessage(error, t) : null;
   const selected = options.find((option) => option.value === value);
-  let selectedLabel = placeholder ?? 'Choose an option';
+  let selectedLabel = placeholder ?? t('chooseOption');
   if (selected !== undefined) selectedLabel = selected.label;
   let state: 'rest' | 'focused' | 'error' = 'rest';
   if (error) state = 'error';
@@ -78,7 +81,7 @@ export function SelectField({
       onPress={() => setOpen((current) => !current)}
       disabled={disabled}
       accessibilityLabel={`${label}: ${selectedLabel}`}
-      accessibilityHint={error ?? description}
+      accessibilityHint={errorText ?? description}
       accessibilityState={{ expanded: open, disabled }}
       testID={testID}
       className="min-w-0 flex-1 flex-row items-center gap-2 rounded-md px-0"
@@ -140,7 +143,7 @@ export function SelectField({
           fullWidthInset={spacing[3] + metrics.borderWidth}
         />
       </AnimatedView>
-      {error ? (
+      {errorText ? (
         <View
           accessibilityRole="alert"
           accessibilityLiveRegion="polite"
@@ -150,7 +153,7 @@ export function SelectField({
             <AlertCircle size={metrics.iconSize.sm} color={colors.statusDanger} />
           </View>
           <NativeText nativeID={errorId} className="flex-1 text-label text-statusDanger">
-            {error}
+            {errorText}
           </NativeText>
         </View>
       ) : null}

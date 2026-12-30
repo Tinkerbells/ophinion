@@ -10,7 +10,7 @@
 
 import { useState, type ReactNode } from 'react';
 import { observer } from 'mobx-react-lite';
-import { Inline, PressRow, SearchField, Stack, StatusBadge, Text } from '@ophinion/ui';
+import { Inline, PressRow, SearchField, Stack, StatusBadge, Text, useMessages } from '@ophinion/ui';
 
 import type { LlmSettingsModel } from '../../llm/model';
 import { buildModelBrowserGroups } from './model-settings-model';
@@ -21,6 +21,7 @@ export interface ModelBrowserProps {
 
 export const ModelBrowser = observer(function ModelBrowser({ llm }: ModelBrowserProps) {
   const [query, setQuery] = useState('');
+  const t = useMessages();
   const providers = llm.providers.map((view) => ({
     configId: view.configId,
     label: view.label,
@@ -30,12 +31,12 @@ export const ModelBrowser = observer(function ModelBrowser({ llm }: ModelBrowser
     connected: view.connected,
     models: view.models,
   }));
-  const groups = buildModelBrowserGroups(providers, query);
+  const groups = buildModelBrowserGroups(providers, query, t);
   let body: ReactNode;
   if (llm.providers.length === 0) {
-    body = <Text muted>Add a provider to see its models here.</Text>;
+    body = <Text muted>{t('browseHelp')}</Text>;
   } else if (groups.length === 0) {
-    body = <Text muted>No models match this search.</Text>;
+    body = <Text muted>{t('noResults')}</Text>;
   } else {
     body = (
       <Stack gap={5}>
@@ -45,7 +46,7 @@ export const ModelBrowser = observer(function ModelBrowser({ llm }: ModelBrowser
               <Stack gap={1}>
                 <Inline gap={2}>
                   <Text variant="sectionTitle">{group.providerLabel}</Text>
-                  {group.rows[0]?.statusLabel !== 'Ready' ? (
+                  {group.rows[0]?.statusLabel !== t('providerReady') ? (
                     <StatusBadge
                       label={group.rows[0]?.statusLabel ?? ''}
                       tone={group.rows[0]?.tone}
@@ -74,11 +75,11 @@ export const ModelBrowser = observer(function ModelBrowser({ llm }: ModelBrowser
   return (
     <Stack gap={3}>
       <SearchField
-        label="Search models"
+        label={t('searchModels')}
         value={query}
         onChangeText={setQuery}
-        placeholder="Search by model, id or provider"
-        clearLabel="Clear model search"
+        placeholder={t('searchHelp')}
+        clearLabel={t('clearSearch')}
       />
       {body}
     </Stack>

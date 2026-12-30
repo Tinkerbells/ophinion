@@ -15,6 +15,7 @@ import {
 } from '@ophinion/protocol/llm';
 
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, radii, spacing, type Colors } from '../../../tokens';
 import { Button } from '../controls/button';
@@ -25,16 +26,6 @@ import { MarkdownRenderer } from '../markdown';
 import { writeMessageClipboard } from '../shell/message-clipboard';
 import { LearningWidget } from '../tutor/learning-widget';
 import { learningWidgetAvailable } from '../tutor/learning-widget-model';
-import {
-  COPY_EXERCISE_LABEL,
-  EXERCISE_COPIED_LABEL,
-  EXAMPLE_SECTION_TITLE,
-  HINT_ACTION_LABEL,
-  NOT_SELECTED_OPTION_LABEL,
-  REVEAL_REFERENCE_LABEL,
-  SELECTED_OPTION_LABEL,
-  WIDGET_UNAVAILABLE_NOTE,
-} from './copy';
 import {
   activeLearningInteraction,
   blockFallbackText,
@@ -258,11 +249,13 @@ interface StaticOptionRowProps {
 
 function StaticOptionRow({ kind, label, selected, occurrenceKey }: StaticOptionRowProps) {
   const colors = useTheme();
+  const t = useMessages();
   const { controlHeight } = useLayout();
+  const selectedLabel = t(selected ? 'selectedOption' : 'notSelectedOption').toLowerCase();
   return (
     <View
       accessible
-      accessibilityLabel={`${label}, ${selected ? SELECTED_OPTION_LABEL.toLowerCase() : NOT_SELECTED_OPTION_LABEL.toLowerCase()}`}
+      accessibilityLabel={`${label}, ${selectedLabel}`}
       accessibilityState={{ checked: selected }}
       className="w-full min-w-0"
       style={optionRowStyle({
@@ -499,6 +492,7 @@ function SpecialistBlock({ block, selection, learning, widgets, disabled }: Spec
 }
 
 function CopyExerciseAction({ document }: { readonly document: LearningDocument }) {
+  const t = useMessages();
   const [copied, setCopied] = useState(false);
   const writingRef = useRef(false);
 
@@ -527,7 +521,7 @@ function CopyExerciseAction({ document }: { readonly document: LearningDocument 
         onPress={() => void handleCopy()}
         testID="learning-copy-exercise"
       >
-        {copied ? EXERCISE_COPIED_LABEL : COPY_EXERCISE_LABEL}
+        {copied ? t('copied') : t('copyExercise')}
       </Button>
     </Inline>
   );
@@ -556,6 +550,7 @@ export function LearningDocumentView({
   hideAnswerPrompt = false,
   onReveal,
 }: LearningDocumentViewProps) {
+  const t = useMessages();
   const active = activeLearningInteraction(step, learning);
   const selection = learningSelection(step, active);
   const locked = disabled || active?.disabled === true;
@@ -586,7 +581,7 @@ export function LearningDocumentView({
         );
       case 'example':
         return (
-          <Section title={EXAMPLE_SECTION_TITLE}>
+          <Section title={t('exampleSection')}>
             <MarkdownRenderer
               text={block.text}
               compact
@@ -606,7 +601,7 @@ export function LearningDocumentView({
               disabled={locked}
               testID={`learning-hint-${block.id}`}
             >
-              {HINT_ACTION_LABEL}
+              {t('hintAction')}
             </Button>
           </Inline>
         );
@@ -621,7 +616,7 @@ export function LearningDocumentView({
               disabled={locked}
               testID={`learning-reveal-${block.id}`}
             >
-              {REVEAL_REFERENCE_LABEL}
+              {t('revealReference')}
             </Button>
           </Inline>
         );
@@ -708,7 +703,7 @@ export function LearningDocumentView({
       {content}
       {showManualAdvice ? (
         <Text variant="caption" muted>
-          {WIDGET_UNAVAILABLE_NOTE}
+          {t('widgetUnavailableNote')}
         </Text>
       ) : null}
       <CopyExerciseAction document={document} />

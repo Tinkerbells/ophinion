@@ -9,6 +9,7 @@ import {
   reduceSidebarHistory,
   sessionAccessibilityLabel,
 } from './sidebar-model';
+import { englishTranslate } from '../../../messages';
 import type { ShellSessionSummary } from './types';
 
 const SESSIONS: readonly ShellSessionSummary[] = [
@@ -48,8 +49,10 @@ describe('sidebar session grouping', () => {
   });
 
   it('announces busy independently from the row title', () => {
-    expect(sessionAccessibilityLabel({ id: 'idle', title: 'Idle' })).toBe('Idle');
-    expect(sessionAccessibilityLabel({ id: 'busy', title: 'Busy', busy: true })).toBe('Busy, busy');
+    expect(sessionAccessibilityLabel({ id: 'idle', title: 'Idle' }, englishTranslate)).toBe('Idle');
+    expect(
+      sessionAccessibilityLabel({ id: 'busy', title: 'Busy', busy: true }, englishTranslate),
+    ).toBe('Busy, busy');
   });
 });
 

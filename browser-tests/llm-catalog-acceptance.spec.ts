@@ -15,6 +15,7 @@ import {
 } from './llm-fixtures';
 import {
   openDestination,
+  chooseModel,
   catalogModelLabel,
   openProviderRow,
   providerModelRowAction,
@@ -326,6 +327,40 @@ test('stale catalog survives daemon restart, failed refresh keeps rows, and expl
   await expectNoLeaksInDaemonLog(daemon.dataDir, [daemon.token, ...sensitive]);
 });
 
+test('the tutor picker changes the chat model without granting tool access', async ({
+  page,
+  daemon,
+  provider,
+}) => {
+  await configureHttpProvider(daemon, {
+    id: 'http-main',
+    label: 'Main',
+    baseUrl: provider.baseUrl,
+    model: 'alpha',
+    toolsEnabled: true,
+  });
+  await daemonSettingsRequest(daemon, 'setGrant', {
+    target: 'caller',
+    callerId: 'local',
+    grants: ['llm.generate'],
+  });
+  await page.goto('/settings/models');
+  await page.getByRole('textbox', { name: 'Daemon endpoint' }).fill(daemon.endpoint);
+  await page.getByLabel('Access token', { exact: true }).fill(daemon.token);
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(page.getByTestId('connection-status')).toHaveText('Connected');
+  await chooseModel(page, 'Beta Model');
+  await expect(
+    page.getByRole('switch', { name: 'Allow tutor tools for Beta Model' }),
+  ).toHaveAttribute('aria-checked', 'false');
+  await openDestination(page, 'Session workspace');
+  const model = page.getByRole('button', { name: 'Model: Beta Model' });
+  await expect(model).toBeVisible();
+  await model.hover();
+  await expect(page.getByRole('tooltip')).toContainText('Choose the model for this session');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+});
 test('opening the picker while stale coalesces to one refresh and keeps rows visible', async ({
   page,
   daemon,

@@ -13,6 +13,7 @@ import { ActivityIndicator, View, type TextStyle } from 'react-native';
 import { useReducedMotion } from '../../../motion';
 import { useTheme } from '../../../theme';
 import { typography, type Colors } from '../../../tokens';
+import { useLocalizeText } from '../../../messages';
 
 function textStyle(
   size: keyof typeof typography.fontSize,
@@ -50,14 +51,17 @@ export interface AlertProps {
 
 export function Alert({ title, message }: AlertProps) {
   const colors = useTheme();
+  const localize = useLocalizeText();
   return (
     <View
       accessibilityRole="alert"
       className="gap-1 rounded-lg border border-border bg-surface1 p-4"
     >
-      <NativeText style={[ALERT_TITLE_STYLE, { color: colors.foreground }]}>{title}</NativeText>
+      <NativeText style={[ALERT_TITLE_STYLE, { color: colors.foreground }]}>
+        {localize(title)}
+      </NativeText>
       <NativeText style={[ALERT_MESSAGE_STYLE, { color: colors.foregroundMuted }]}>
-        {message}
+        {localize(message)}
       </NativeText>
     </View>
   );
@@ -88,6 +92,7 @@ export interface StatusBadgeProps {
 
 export function StatusBadge({ label, tone, testID }: StatusBadgeProps) {
   const colors = useTheme();
+  const localize = useLocalizeText();
   const resolved = tone ?? 'neutral';
   return (
     <View
@@ -98,7 +103,7 @@ export function StatusBadge({ label, tone, testID }: StatusBadgeProps) {
       ].join(' ')}
     >
       <NativeText style={[BADGE_LABEL_STYLE, { color: colors[BADGE_TONE_COLORS[resolved]] }]}>
-        {label}
+        {localize(label)}
       </NativeText>
     </View>
   );
@@ -111,11 +116,13 @@ export interface LoadingStateProps {
 export function LoadingState({ label }: LoadingStateProps) {
   const colors = useTheme();
   const reduced = useReducedMotion();
+  const localize = useLocalizeText();
+  const localized = localize(label);
   return (
     <View
       accessible
       accessibilityRole="progressbar"
-      accessibilityLabel={label}
+      accessibilityLabel={localized}
       accessibilityState={{ busy: true }}
       aria-busy
       accessibilityLiveRegion="polite"
@@ -123,7 +130,7 @@ export function LoadingState({ label }: LoadingStateProps) {
     >
       {!reduced && <ActivityIndicator size="small" color={colors.accent} />}
       <NativeText style={[LOADING_LABEL_STYLE, { color: colors.foregroundMuted }]}>
-        {label}
+        {localized}
       </NativeText>
     </View>
   );
@@ -138,11 +145,14 @@ export interface EmptyStateProps {
 
 export function EmptyState({ title, message, action }: EmptyStateProps) {
   const colors = useTheme();
+  const localize = useLocalizeText();
   return (
     <View className="flex-1 items-center justify-center gap-2 p-6">
-      <NativeText style={[EMPTY_TITLE_STYLE, { color: colors.foreground }]}>{title}</NativeText>
+      <NativeText style={[EMPTY_TITLE_STYLE, { color: colors.foreground }]}>
+        {localize(title)}
+      </NativeText>
       <NativeText style={[EMPTY_MESSAGE_STYLE, { color: colors.foregroundMuted }]}>
-        {message}
+        {localize(message)}
       </NativeText>
       {action ? <View className="w-full items-center gap-2 pt-2">{action}</View> : null}
     </View>

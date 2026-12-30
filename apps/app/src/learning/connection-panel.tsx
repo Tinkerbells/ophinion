@@ -13,6 +13,7 @@ import {
   Stack,
   StatusBadge,
   Text,
+  useMessages,
 } from '@ophinion/ui';
 import type { PracticeConnectionStatus } from '../practice/connection';
 import { connectionPresentation, desktopConnectionPresentation } from './connection-presentation';
@@ -49,18 +50,19 @@ export const ConnectionPanel = observer(function ConnectionPanel({
   focusHeading,
   description,
 }: ConnectionPanelProps) {
-  const badge = connectionPresentation(model.connectionStatus);
+  const t = useMessages();
+  const badge = connectionPresentation(model.connectionStatus, t);
   const busy = model.connecting || model.connectionStatus === 'connecting';
   const failure = model.connectError ?? model.connectionError;
 
   if (model.desktop) {
-    const view = desktopConnectionPresentation(model.connectionStatus, failure);
+    const view = desktopConnectionPresentation(model.connectionStatus, failure, t);
     return (
       <Pane scroll>
         <Stack gap={5}>
           <Stack gap={2}>
             <Text variant="title" focusOnMount={focusHeading}>
-              Desktop daemon connection
+              {t('desktopDaemonConnection')}
             </Text>
             <Inline gap={2}>
               <StatusBadge label={badge.label} tone={badge.tone} />
@@ -77,8 +79,7 @@ export const ConnectionPanel = observer(function ConnectionPanel({
             <EmptyState title={view.emptyTitle} message={view.emptyMessage} />
           ) : null}
           <Text variant="caption" muted>
-            The desktop host connects this window automatically. The connection stays open until the
-            window closes.
+            {t('desktopAutoConnect')}
           </Text>
         </Stack>
       </Pane>
@@ -90,7 +91,7 @@ export const ConnectionPanel = observer(function ConnectionPanel({
       <Stack gap={5}>
         <Stack gap={2}>
           <Text variant="title" focusOnMount={focusHeading}>
-            Connect to your daemon
+            {t('connectToDaemonTitle')}
           </Text>
           <Inline gap={2}>
             <StatusBadge label={badge.label} tone={badge.tone} />
@@ -101,31 +102,30 @@ export const ConnectionPanel = observer(function ConnectionPanel({
         </Stack>
         <Stack gap={3}>
           <Field
-            label="Daemon endpoint"
+            label={t('endpoint')}
             value={model.endpointDraft}
             onChangeText={model.setEndpointDraft}
             placeholder="ws://127.0.0.1:4317"
           />
           <Field
-            label="Access token"
+            label={t('token')}
             secureTextEntry
             value={model.tokenDraft}
             onChangeText={model.setTokenDraft}
           />
         </Stack>
-        {failure ? <Alert title="Connection failed" message={failure} /> : null}
+        {failure ? <Alert title={t('failed')} message={failure} /> : null}
         <Inline gap={2}>
           <Button
             onPress={() => model.connect()}
             busy={busy}
             disabled={busy || model.writeInFlight}
           >
-            Connect
+            {t('connect')}
           </Button>
         </Inline>
         <Text variant="caption" muted>
-          Loopback ws:// or trusted secure wss:// endpoints only. The token stays in memory for this
-          session.
+          {t('tokenHelp')}
         </Text>
       </Stack>
     </Pane>

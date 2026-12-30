@@ -3,6 +3,7 @@
 
 import { useState } from 'react';
 import { View } from 'react-native';
+import { useMessages, type MessageId, type Translate } from '../../../messages';
 import type {
   ExerciseActivity,
   ExerciseItem,
@@ -121,8 +122,8 @@ const RATING_TONES: Record<ExerciseRating, StatusBadgeTone> = {
   incorrect: 'danger',
 };
 
-function statusLabel(status: ExerciseItemStatus): string {
-  return status === 'unanswered' ? EXERCISE_UNANSWERED_LABEL : EXERCISE_VERDICT_LABELS[status];
+function statusLabel(status: ExerciseItemStatus, t: Translate): string {
+  return t(status === 'unanswered' ? EXERCISE_UNANSWERED_LABEL : EXERCISE_VERDICT_LABELS[status]);
 }
 
 function statusTone(status: ExerciseItemStatus): StatusBadgeTone | undefined {
@@ -136,6 +137,7 @@ function ExerciseItemHeader({
   readonly item: ExerciseItem;
   readonly focusHeading?: boolean;
 }) {
+  const t = useMessages();
   return (
     <View className="min-w-0 gap-2">
       <View testID="exercise-item-title">
@@ -144,26 +146,26 @@ function ExerciseItemHeader({
         </Text>
       </View>
       <Inline gap={2}>
-        <StatusBadge label={EXERCISE_MODE_LABELS[item.mode]} testID="exercise-item-mode" />
-        <StatusBadge label={EXERCISE_FORMAT_LABELS[item.format]} testID="exercise-item-format" />
-        <StatusBadge label={EXERCISE_ORIGIN_LABELS[item.origin]} testID="exercise-origin" />
+        <StatusBadge label={t(EXERCISE_MODE_LABELS[item.mode])} testID="exercise-item-mode" />
+        <StatusBadge label={t(EXERCISE_FORMAT_LABELS[item.format])} testID="exercise-item-format" />
+        <StatusBadge label={t(EXERCISE_ORIGIN_LABELS[item.origin])} testID="exercise-origin" />
         {item.repeat ? (
-          <StatusBadge label={EXERCISE_REPEAT_LABEL} testID="exercise-repeat" />
+          <StatusBadge label={t(EXERCISE_REPEAT_LABEL)} testID="exercise-repeat" />
         ) : null}
         <StatusBadge
-          label={exerciseAssistanceLabel(item.assistance)}
+          label={exerciseAssistanceLabel(item.assistance, t)}
           testID="exercise-assistance"
         />
         {item.rating !== undefined ? (
           <StatusBadge
-            label={`Rated: ${EXERCISE_RATING_LABELS[item.rating]}`}
+            label={t('ratedLabel', { rating: t(EXERCISE_RATING_LABELS[item.rating]) })}
             tone={RATING_TONES[item.rating]}
             testID="exercise-rating"
           />
         ) : null}
         {item.dismissed === true ? (
           <StatusBadge
-            label={EXERCISE_DISMISSED_LABEL}
+            label={t(EXERCISE_DISMISSED_LABEL)}
             tone="warning"
             testID="exercise-dismissed"
           />
@@ -171,7 +173,9 @@ function ExerciseItemHeader({
       </Inline>
       {item.source !== undefined && item.source.trim().length > 0 ? (
         <View testID="exercise-source">
-          <Text variant="caption" muted>{`Source: ${item.source}`}</Text>
+          <Text variant="caption" muted>
+            {t('sourceLabel', { source: item.source })}
+          </Text>
         </View>
       ) : null}
     </View>
@@ -231,14 +235,15 @@ function ExerciseHelp({
   readonly item: ExerciseItem;
 }) {
   const help = activity.help?.trim() ?? '';
+  const t = useMessages();
   if (help.length === 0 || !exerciseHelpVisible(activity)) return null;
-  let title = EXERCISE_HINT_SECTION_TITLE;
+  let title: MessageId = EXERCISE_HINT_SECTION_TITLE;
   if (activity.stage === 'worked') title = EXERCISE_WORKED_SECTION_TITLE;
   else if (activity.stage === 'scaffold') title = EXERCISE_SCAFFOLD_SECTION_TITLE;
   else if (item.assistance === 'revealed') title = EXERCISE_REFERENCE_SECTION_TITLE;
   return (
     <View testID="exercise-help">
-      <Section title={title}>
+      <Section title={t(title)}>
         <MarkdownRenderer
           text={help}
           destinations="https"
@@ -250,6 +255,7 @@ function ExerciseHelp({
 }
 
 function ExerciseScaffoldAnswer({ activity }: { readonly activity: ExerciseActivity }) {
+  const t = useMessages();
   const answer = activity.scaffoldAnswer?.trim() ?? '';
   if (activity.kind !== 'practice' || answer.length === 0) return null;
   if (
@@ -263,7 +269,7 @@ function ExerciseScaffoldAnswer({ activity }: { readonly activity: ExerciseActiv
   }
   return (
     <View testID="exercise-scaffold-answer">
-      <Section title={EXERCISE_SCAFFOLD_ANSWER_SECTION_TITLE}>
+      <Section title={t(EXERCISE_SCAFFOLD_ANSWER_SECTION_TITLE)}>
         <Text measure>{answer}</Text>
       </Section>
     </View>
@@ -277,6 +283,7 @@ function ExerciseAnswer({
   readonly activity: ExerciseActivity;
   readonly item: ExerciseItem;
 }) {
+  const t = useMessages();
   const answer = item.answer?.trim() ?? '';
   if (answer.length === 0) return null;
   if (
@@ -289,7 +296,7 @@ function ExerciseAnswer({
   }
   return (
     <View testID="exercise-answer">
-      <Section title={EXERCISE_ANSWER_SECTION_TITLE}>
+      <Section title={t(EXERCISE_ANSWER_SECTION_TITLE)}>
         <Text measure>{answer}</Text>
       </Section>
     </View>
@@ -307,6 +314,7 @@ function ExerciseReasoning({
   readonly controls?: ExerciseControls;
   readonly locked: boolean;
 }) {
+  const t = useMessages();
   if (item.reasoning.length === 0) return null;
   const reasoningStage = activity.stage === 'reasoning';
   const submittedReasoning = item.reasons.some((reason) => reason.trim().length > 0);
@@ -324,12 +332,12 @@ function ExerciseReasoning({
   const boundedPart = Math.min(Math.max(activity.part, 0), item.reasoning.length - 1);
   return (
     <View testID="exercise-reasoning">
-      <Section title={EXERCISE_REASONING_SECTION_TITLE}>
+      <Section title={t(EXERCISE_REASONING_SECTION_TITLE)}>
         <Stack gap={2}>
           {reasoningStage ? (
             <View testID="exercise-reasoning-progress">
               <Text variant="caption" muted>
-                {exerciseReasoningProgressLabel(boundedPart, item.reasoning.length)}
+                {exerciseReasoningProgressLabel(boundedPart, item.reasoning.length, t)}
               </Text>
             </View>
           ) : null}
@@ -348,7 +356,7 @@ function ExerciseReasoning({
                 {submitted.length > 0 ? <Text measure>{submitted}</Text> : null}
                 {current ? (
                   <Text variant="caption" muted>
-                    {EXERCISE_REASONING_HINT_COPY}
+                    {t(EXERCISE_REASONING_HINT_COPY)}
                   </Text>
                 ) : null}
                 {canRevise && controls !== undefined ? (
@@ -360,7 +368,7 @@ function ExerciseReasoning({
                       onPress={() => controls.onMove({ kind: 'revise', part: index })}
                       testID={`exercise-revise-${index}`}
                     >
-                      {exerciseReviseLabel(index)}
+                      {exerciseReviseLabel(index, t)}
                     </Button>
                   </Inline>
                 ) : null}
@@ -374,6 +382,7 @@ function ExerciseReasoning({
 }
 
 function ExerciseFeedback({ item }: { readonly item: ExerciseItem }) {
+  const t = useMessages();
   const feedback = item.feedback;
   if (feedback === undefined) return null;
   const detail = feedback.detail?.trim() ?? '';
@@ -382,14 +391,14 @@ function ExerciseFeedback({ item }: { readonly item: ExerciseItem }) {
     <View testID="exercise-feedback" className="min-w-0 gap-2">
       <Inline gap={2}>
         <StatusBadge
-          label={EXERCISE_VERDICT_LABELS[feedback.verdict]}
+          label={t(EXERCISE_VERDICT_LABELS[feedback.verdict])}
           tone={VERDICT_TONES[feedback.verdict]}
           testID="exercise-feedback-verdict"
         />
       </Inline>
       {detail.length > 0 ? (
         <View testID="exercise-feedback-detail">
-          <Section title={EXERCISE_EXPLANATION_SECTION_TITLE}>
+          <Section title={t(EXERCISE_EXPLANATION_SECTION_TITLE)}>
             <MarkdownRenderer
               text={detail}
               destinations="https"
@@ -400,7 +409,7 @@ function ExerciseFeedback({ item }: { readonly item: ExerciseItem }) {
       ) : null}
       {reference.length > 0 ? (
         <View testID="exercise-feedback-reference">
-          <Section title={EXERCISE_REFERENCE_SECTION_TITLE}>
+          <Section title={t(EXERCISE_REFERENCE_SECTION_TITLE)}>
             <MarkdownRenderer
               text={reference}
               destinations="https"
@@ -424,6 +433,7 @@ function ExerciseRatingButtons({
   readonly controls?: ExerciseControls;
   readonly locked: boolean;
 }) {
+  const t = useMessages();
   if (controls === undefined || !exerciseCanRate(activity, item)) return null;
   return (
     <Inline gap={2}>
@@ -434,7 +444,7 @@ function ExerciseRatingButtons({
         onPress={() => controls.onMove({ kind: 'rate', outcome: 'correct' })}
         testID="exercise-rate-correct"
       >
-        {EXERCISE_RATE_CORRECT_LABEL}
+        {t(EXERCISE_RATE_CORRECT_LABEL)}
       </Button>
       <Button
         variant="outline"
@@ -443,7 +453,7 @@ function ExerciseRatingButtons({
         onPress={() => controls.onMove({ kind: 'rate', outcome: 'partial' })}
         testID="exercise-rate-partial"
       >
-        {EXERCISE_RATE_PARTIAL_LABEL}
+        {t(EXERCISE_RATE_PARTIAL_LABEL)}
       </Button>
       <Button
         variant="outline"
@@ -452,7 +462,7 @@ function ExerciseRatingButtons({
         onPress={() => controls.onMove({ kind: 'rate', outcome: 'incorrect' })}
         testID="exercise-rate-incorrect"
       >
-        {EXERCISE_RATE_INCORRECT_LABEL}
+        {t(EXERCISE_RATE_INCORRECT_LABEL)}
       </Button>
     </Inline>
   );
@@ -493,10 +503,11 @@ function ExerciseFeedbackActions({
   readonly locked: boolean;
   readonly onCancel: () => void;
 }) {
+  const t = useMessages();
   const actions: ExerciseActionButtonProps[] = [];
   if (exerciseCanGuide(activity)) {
     actions.push({
-      label: EXERCISE_GUIDE_LABEL,
+      label: t(EXERCISE_GUIDE_LABEL),
       testID: 'exercise-guide',
       variant: 'accent',
       disabled: locked,
@@ -505,7 +516,7 @@ function ExerciseFeedbackActions({
   }
   if (exerciseCanIndependent(activity)) {
     actions.push({
-      label: EXERCISE_INDEPENDENT_LABEL,
+      label: t(EXERCISE_INDEPENDENT_LABEL),
       testID: 'exercise-independent',
       variant: 'outline',
       disabled: locked,
@@ -514,7 +525,7 @@ function ExerciseFeedbackActions({
   }
   if (exerciseCanRetry(activity, item)) {
     actions.push({
-      label: EXERCISE_RETRY_LABEL,
+      label: t(EXERCISE_RETRY_LABEL),
       testID: 'exercise-retry',
       variant: 'outline',
       disabled: locked,
@@ -523,7 +534,7 @@ function ExerciseFeedbackActions({
   }
   if (exerciseCanTransfer(activity, item)) {
     actions.push({
-      label: EXERCISE_TRANSFER_LABEL,
+      label: t(EXERCISE_TRANSFER_LABEL),
       testID: 'exercise-transfer',
       variant: 'outline',
       disabled: locked,
@@ -532,7 +543,7 @@ function ExerciseFeedbackActions({
   }
   if (exerciseCanDispute(activity, item)) {
     actions.push({
-      label: EXERCISE_DISPUTE_LABEL,
+      label: t(EXERCISE_DISPUTE_LABEL),
       testID: 'exercise-dispute',
       variant: 'quiet',
       disabled: locked,
@@ -541,7 +552,7 @@ function ExerciseFeedbackActions({
   }
   if (exerciseCanDismiss(activity, item)) {
     actions.push({
-      label: EXERCISE_DISMISS_LABEL,
+      label: t(EXERCISE_DISMISS_LABEL),
       testID: 'exercise-dismiss',
       variant: 'quiet',
       disabled: locked,
@@ -550,7 +561,7 @@ function ExerciseFeedbackActions({
   }
   if (exerciseCanCancel(activity)) {
     actions.push({
-      label: EXERCISE_CANCEL_LABEL,
+      label: t(EXERCISE_CANCEL_LABEL),
       testID: 'exercise-cancel',
       variant: 'quiet',
       disabled: locked,
@@ -578,10 +589,11 @@ function ExerciseHelpActions({
   readonly controls: ExerciseControls;
   readonly locked: boolean;
 }) {
+  const t = useMessages();
   const actions: ExerciseActionButtonProps[] = [];
   if (exerciseCanHint(activity, item)) {
     actions.push({
-      label: EXERCISE_HINT_LABEL,
+      label: t(EXERCISE_HINT_LABEL),
       testID: 'exercise-hint',
       variant: 'outline',
       disabled: locked,
@@ -590,7 +602,7 @@ function ExerciseHelpActions({
   }
   if (exerciseCanReveal(activity, item)) {
     actions.push({
-      label: EXERCISE_REVEAL_LABEL,
+      label: t(EXERCISE_REVEAL_LABEL),
       testID: 'exercise-reveal',
       variant: 'outline',
       disabled: locked,
@@ -646,23 +658,24 @@ function ExerciseTestNavigation({
   readonly locked: boolean;
   readonly onSubmit: () => void;
 }) {
+  const t = useMessages();
   const total = activity.items.length;
   const answered = exerciseAnsweredCount(activity.items);
   return (
     <View className="min-w-0 gap-2">
       <View testID="exercise-test-withheld">
         <Text variant="caption" muted>
-          {EXERCISE_TEST_WITHHELD_COPY}
+          {t(EXERCISE_TEST_WITHHELD_COPY)}
         </Text>
       </View>
       <View testID="exercise-position">
         <Text variant="caption" muted>
-          {exercisePositionLabel(activity.index, total)}
+          {exercisePositionLabel(activity.index, total, t)}
         </Text>
       </View>
       <View testID="exercise-answered-count">
         <Text variant="caption" muted>
-          {exerciseAnsweredLabel(answered, total)}
+          {exerciseAnsweredLabel(answered, total, t)}
         </Text>
       </View>
       <Inline gap={2}>
@@ -673,7 +686,7 @@ function ExerciseTestNavigation({
           onPress={() => controls.onMove({ kind: 'navigate', index: activity.index - 1 })}
           testID="exercise-previous"
         >
-          {EXERCISE_PREVIOUS_LABEL}
+          {t(EXERCISE_PREVIOUS_LABEL)}
         </Button>
         <Button
           variant="outline"
@@ -682,7 +695,7 @@ function ExerciseTestNavigation({
           onPress={() => controls.onMove({ kind: 'navigate', index: activity.index + 1 })}
           testID="exercise-next"
         >
-          {EXERCISE_NEXT_LABEL}
+          {t(EXERCISE_NEXT_LABEL)}
         </Button>
         <Button
           variant="outline"
@@ -691,7 +704,7 @@ function ExerciseTestNavigation({
           onPress={onSubmit}
           testID="exercise-submit-test"
         >
-          {EXERCISE_SUBMIT_TEST_LABEL}
+          {t(EXERCISE_SUBMIT_TEST_LABEL)}
         </Button>
       </Inline>
     </View>
@@ -699,12 +712,13 @@ function ExerciseTestNavigation({
 }
 
 function ExerciseReviewProgress({ activity }: { readonly activity: ExerciseActivity }) {
+  const t = useMessages();
   const progress = exerciseReviewProgress(activity);
   if (progress === null) return null;
   return (
     <View testID="exercise-review-progress">
       <Text variant="caption" muted>
-        {exerciseReviewProgressLabel(progress.position, progress.total)}
+        {exerciseReviewProgressLabel(progress.position, progress.total, t)}
       </Text>
     </View>
   );
@@ -719,33 +733,39 @@ function ExerciseSummary({
   readonly controls?: ExerciseControls;
   readonly locked: boolean;
 }) {
+  const t = useMessages();
   const counts = exerciseSummaryCounts(activity.items);
   return (
     <View testID="exercise-summary" className="min-w-0 gap-3">
-      <Section title={EXERCISE_STAGE_LABELS.summary}>
+      <Section title={t(EXERCISE_STAGE_LABELS.summary)}>
         <Stack gap={1}>
           <View testID="exercise-summary-correct">
             <Text>
-              {exerciseSummaryCountLabel(EXERCISE_VERDICT_LABELS.correct, counts.correct)}
+              {exerciseSummaryCountLabel(t(EXERCISE_VERDICT_LABELS.correct), counts.correct)}
             </Text>
           </View>
           <View testID="exercise-summary-incorrect">
             <Text>
-              {exerciseSummaryCountLabel(EXERCISE_VERDICT_LABELS.incorrect, counts.incorrect)}
+              {exerciseSummaryCountLabel(t(EXERCISE_VERDICT_LABELS.incorrect), counts.incorrect)}
             </Text>
           </View>
           <View testID="exercise-summary-pending">
             <Text>
-              {exerciseSummaryCountLabel(EXERCISE_VERDICT_LABELS.pending, counts.pending)}
+              {exerciseSummaryCountLabel(t(EXERCISE_VERDICT_LABELS.pending), counts.pending)}
             </Text>
           </View>
           <View testID="exercise-summary-unavailable">
             <Text>
-              {exerciseSummaryCountLabel(EXERCISE_VERDICT_LABELS.unavailable, counts.unavailable)}
+              {exerciseSummaryCountLabel(
+                t(EXERCISE_VERDICT_LABELS.unavailable),
+                counts.unavailable,
+              )}
             </Text>
           </View>
           <View testID="exercise-summary-unanswered">
-            <Text>{exerciseSummaryCountLabel(EXERCISE_UNANSWERED_LABEL, counts.unanswered)}</Text>
+            <Text>
+              {exerciseSummaryCountLabel(t(EXERCISE_UNANSWERED_LABEL), counts.unanswered)}
+            </Text>
           </View>
         </Stack>
       </Section>
@@ -761,7 +781,7 @@ function ExerciseSummary({
             >
               <View testID={`exercise-summary-position-${index}`}>
                 <Text variant="caption" muted>
-                  {exercisePositionLabel(index, activity.items.length)}
+                  {exercisePositionLabel(index, activity.items.length, t)}
                 </Text>
               </View>
               <Text variant="label">{item.title}</Text>
@@ -773,15 +793,15 @@ function ExerciseSummary({
                 </View>
               ) : null}
               <Inline gap={2}>
-                <StatusBadge label={statusLabel(status)} tone={statusTone(status)} />
+                <StatusBadge label={statusLabel(status, t)} tone={statusTone(status)} />
                 {item.rating !== undefined ? (
                   <StatusBadge
-                    label={`Rated: ${EXERCISE_RATING_LABELS[item.rating]}`}
+                    label={t('ratedLabel', { rating: t(EXERCISE_RATING_LABELS[item.rating]) })}
                     tone={RATING_TONES[item.rating]}
                   />
                 ) : null}
                 {item.dismissed === true ? (
-                  <StatusBadge label={EXERCISE_DISMISSED_LABEL} tone="warning" />
+                  <StatusBadge label={t(EXERCISE_DISMISSED_LABEL)} tone="warning" />
                 ) : null}
               </Inline>
             </View>
@@ -796,7 +816,7 @@ function ExerciseSummary({
             onPress={() => controls.onMove({ kind: 'review' })}
             testID="exercise-review"
           >
-            {EXERCISE_REVIEW_ANSWERS_LABEL}
+            {t(EXERCISE_REVIEW_ANSWERS_LABEL)}
           </Button>
         </Inline>
       ) : null}
@@ -813,6 +833,7 @@ function ExercisePreviousWork({
   readonly activity: ExerciseActivity;
   readonly widgets: readonly string[];
 }) {
+  const t = useMessages();
   const [expanded, setExpanded] = useState(false);
   const previous = exercisePreviousItems(activity);
   if (previous.length === 0) return null;
@@ -820,7 +841,10 @@ function ExercisePreviousWork({
   return (
     <View testID="exercise-previous-work">
       <Disclosure
-        label={`${EXERCISE_PREVIOUS_WORK_SECTION_TITLE} (${previous.length})`}
+        label={t('exercisePreviousToggle', {
+          label: t(EXERCISE_PREVIOUS_WORK_SECTION_TITLE),
+          count: previous.length,
+        })}
         expanded={expanded}
         onToggle={() => setExpanded((value) => !value)}
         testID="exercise-previous-toggle"
@@ -873,6 +897,7 @@ export function ExerciseActivityView({
   disabledReason,
   focusHeading = false,
 }: ExerciseActivityViewProps) {
+  const t = useMessages();
   const [dialog, setDialog] = useState<{
     readonly key: string;
     readonly kind: 'cancel' | 'submit';
@@ -920,9 +945,11 @@ export function ExerciseActivityView({
         <>
           <View testID="exercise-cancelled">
             <Text variant="body" measure>
-              {activity.kind === 'test'
-                ? EXERCISE_CANCELLED_TEST_COPY
-                : EXERCISE_CANCELLED_PRACTICE_COPY}
+              {t(
+                activity.kind === 'test'
+                  ? EXERCISE_CANCELLED_TEST_COPY
+                  : EXERCISE_CANCELLED_PRACTICE_COPY,
+              )}
             </Text>
           </View>
           {item === undefined ? null : (
@@ -956,7 +983,7 @@ export function ExerciseActivityView({
       return (
         <View testID="exercise-empty">
           <Text variant="body" measure>
-            {EXERCISE_EMPTY_COPY}
+            {t(EXERCISE_EMPTY_COPY)}
           </Text>
         </View>
       );
@@ -996,7 +1023,7 @@ export function ExerciseActivityView({
           {activity.stage === 'scaffold' ? (
             <View testID="exercise-scaffold-hint">
               <Text variant="caption" muted>
-                {EXERCISE_SCAFFOLD_HINT_COPY}
+                {t(EXERCISE_SCAFFOLD_HINT_COPY)}
               </Text>
             </View>
           ) : null}
@@ -1033,58 +1060,64 @@ export function ExerciseActivityView({
   return (
     <View testID="exercise-activity" className="min-w-0 gap-3">
       <Inline gap={2}>
-        <StatusBadge label={EXERCISE_KIND_LABELS[activity.kind]} testID="exercise-kind" />
-        <StatusBadge label={EXERCISE_STAGE_LABELS[activity.stage]} testID="exercise-stage" />
-        {step.readOnly === true ? <StatusBadge label="Read-only snapshot" /> : null}
-        {busy || liveControls?.busy === true ? <StatusBadge label="Saving" tone="warning" /> : null}
+        <StatusBadge label={t(EXERCISE_KIND_LABELS[activity.kind])} testID="exercise-kind" />
+        <StatusBadge label={t(EXERCISE_STAGE_LABELS[activity.stage])} testID="exercise-stage" />
+        {step.readOnly === true ? <StatusBadge label={t('readOnlySnapshot')} /> : null}
+        {busy || liveControls?.busy === true ? (
+          <StatusBadge label={t('saving')} tone="warning" />
+        ) : null}
       </Inline>
       {notice.length > 0 ? (
         <View testID="exercise-notice">
-          <Alert title={EXERCISE_NOTICE_TITLE} message={notice} />
+          <Alert title={t(EXERCISE_NOTICE_TITLE)} message={notice} />
         </View>
       ) : null}
       {renderBody()}
 
       <AdaptiveModalSheet
         open={activeDialog === 'submit'}
-        title={EXERCISE_SUBMIT_TEST_TITLE}
+        title={t(EXERCISE_SUBMIT_TEST_TITLE)}
         onClose={closeDialog}
         footer={
           <Inline gap={2}>
             <Button variant="outline" onPress={closeDialog}>
-              {EXERCISE_KEEP_WORKING_LABEL}
+              {t(EXERCISE_KEEP_WORKING_LABEL)}
             </Button>
             <Button disabled={locked} onPress={handleSubmitTest} testID="exercise-submit-confirm">
-              {unanswered > 0 ? EXERCISE_SUBMIT_ANYWAY_LABEL : EXERCISE_SUBMIT_TEST_LABEL}
+              {t(unanswered > 0 ? EXERCISE_SUBMIT_ANYWAY_LABEL : EXERCISE_SUBMIT_TEST_LABEL)}
             </Button>
           </Inline>
         }
       >
         <Text measure>
-          {unanswered > 0 ? exerciseGapWarning(unanswered) : exerciseSubmitConfirmation(total)}
+          {unanswered > 0
+            ? exerciseGapWarning(unanswered, t)
+            : exerciseSubmitConfirmation(total, t)}
         </Text>
       </AdaptiveModalSheet>
 
       <AdaptiveModalSheet
         open={activeDialog === 'cancel'}
-        title={
-          activity.kind === 'test' ? EXERCISE_CANCEL_TEST_TITLE : EXERCISE_CANCEL_PRACTICE_TITLE
-        }
+        title={t(
+          activity.kind === 'test' ? EXERCISE_CANCEL_TEST_TITLE : EXERCISE_CANCEL_PRACTICE_TITLE,
+        )}
         onClose={closeDialog}
         footer={
           <Inline gap={2}>
             <Button variant="outline" onPress={closeDialog}>
-              {EXERCISE_KEEP_WORKING_LABEL}
+              {t(EXERCISE_KEEP_WORKING_LABEL)}
             </Button>
             <Button disabled={locked} onPress={handleCancel} testID="exercise-cancel-confirm">
-              {activity.kind === 'test'
-                ? EXERCISE_CANCEL_TEST_CONFIRM_LABEL
-                : EXERCISE_CANCEL_PRACTICE_CONFIRM_LABEL}
+              {t(
+                activity.kind === 'test'
+                  ? EXERCISE_CANCEL_TEST_CONFIRM_LABEL
+                  : EXERCISE_CANCEL_PRACTICE_CONFIRM_LABEL,
+              )}
             </Button>
           </Inline>
         }
       >
-        <Text measure>{EXERCISE_CANCEL_BODY}</Text>
+        <Text measure>{t(EXERCISE_CANCEL_BODY)}</Text>
       </AdaptiveModalSheet>
     </View>
   );

@@ -19,6 +19,7 @@ import Maximize2 from 'lucide-react-native/icons/maximize-2';
 import Minimize2 from 'lucide-react-native/icons/minimize-2';
 
 import { useFontStyle } from '../../../theme/fonts';
+import { useMessages } from '../../../messages';
 import { useLayout } from '../../../environment';
 import { useTheme } from '../../../theme';
 import { metrics, type Colors } from '../../../tokens';
@@ -115,6 +116,7 @@ export function ComposerInput({
   slashPaletteOpen = false,
   onSlashCommandKey,
 }: ComposerInputProps) {
+  const t = useMessages();
   const colors = useTheme();
   const layout = useLayout();
   const font = useFontStyle('prompt');
@@ -215,13 +217,17 @@ export function ComposerInput({
     font,
   });
 
+  const askKey = layout.compact ? 'askShort' : 'ask';
+  let resolvedPlaceholder = layout.compact ? compactPlaceholder : placeholder;
+  if (resolvedPlaceholder === COMPOSER_PLACEHOLDER) resolvedPlaceholder = t(askKey);
+  else if (resolvedPlaceholder === 'Ask a question…') resolvedPlaceholder = t('askShort');
   const textInput = (
     <TextInput
       ref={inputRef}
       accessibilityLabel={label}
       value={value}
       onChangeText={onChangeText}
-      placeholder={layout.compact ? compactPlaceholder : placeholder}
+      placeholder={resolvedPlaceholder}
       placeholderTextColor={colors.foregroundMuted}
       multiline
       numberOfLines={1}
@@ -246,7 +252,7 @@ export function ComposerInput({
         <View className="flex-row justify-end">
           <PressHighlight
             onPress={onExitExpanded}
-            accessibilityLabel="Exit fullscreen"
+            accessibilityLabel={t('exitFullscreen')}
             className="items-center justify-center rounded-full border border-transparent"
             style={{ width: layout.controlHeight, height: layout.controlHeight }}
           >
@@ -267,14 +273,14 @@ export function ComposerInput({
       {showFocusHint ? (
         <View pointerEvents="none" className="pl-2 pt-1">
           <Text variant="caption" muted>
-            {COMPOSER_FOCUS_HINT}
+            {t('focus')}
           </Text>
         </View>
       ) : null}
       {showExpand ? (
         <PressHighlight
           onPress={onEnterExpanded}
-          accessibilityLabel="Fullscreen"
+          accessibilityLabel={t('fullscreen')}
           className="absolute right-0 top-0 items-center justify-center rounded-full border border-transparent"
           style={{ width: layout.controlHeight, height: layout.controlHeight }}
         >

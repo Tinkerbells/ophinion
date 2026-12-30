@@ -1,4 +1,5 @@
 import './react-native-web-props';
+export * from './messages';
 export * from './motion';
 export * from './theme';
 export * from './environment';

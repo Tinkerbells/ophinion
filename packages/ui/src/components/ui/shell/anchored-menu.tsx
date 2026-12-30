@@ -23,6 +23,7 @@ import {
 } from 'react-native';
 import Check from 'lucide-react-native/icons/check';
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, spacing } from '../../../tokens';
 import { AnimatedView } from '../controls/control-motion';
@@ -113,10 +114,11 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     searchable = false,
     searchLabel,
     searchPlaceholder,
-    emptyMessage = 'No matches',
+    emptyMessage,
     fullWidth = false,
     fullWidthInset = 0,
   } = props;
+  const t = useMessages();
   const layout = useLayout();
   const { compact, controlHeight, height: viewportHeight, insets, keyboardInset, width } = layout;
   const colors = useTheme();
@@ -149,7 +151,9 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     () => (searchable ? filterMenuOptions(options, query) : options),
     [searchable, options, query],
   );
-  const resolvedSearchLabel = searchLabel ?? `Search ${label.toLowerCase()}`;
+  const resolvedSearchLabel =
+    searchLabel ?? t('anchoredMenuSearch', { label: label.toLowerCase() });
+  const resolvedEmptyMessage = emptyMessage ?? t('anchoredMenuNoMatches');
   useEffect(() => {
     if (!open) setQuery('');
   }, [open]);
@@ -395,7 +399,7 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
         value={query}
         onChangeText={setQuery}
         placeholder={searchPlaceholder}
-        clearLabel={`Clear ${resolvedSearchLabel}`}
+        clearLabel={t('clearField', { label: resolvedSearchLabel })}
         onKeyDown={typeof document === 'undefined' ? undefined : handleSearchKeyDown}
       />
     </View>
@@ -404,7 +408,7 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
     searchable && items !== false && visibleOptions.length === 0 ? (
       <View accessible={false} className="px-3 py-3">
         <Text variant="caption" muted>
-          {emptyMessage}
+          {resolvedEmptyMessage}
         </Text>
       </View>
     ) : null;

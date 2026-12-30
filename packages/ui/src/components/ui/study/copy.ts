@@ -11,6 +11,7 @@ import type {
   ExerciseStage,
   ExerciseVerdict,
 } from '@ophinion/protocol/llm';
+import type { MessageId, Translate } from '../../../messages';
 import type { StatusBadgeTone } from '../feedback';
 import type {
   StudyEmptyReason,
@@ -22,24 +23,24 @@ import type {
 } from './types';
 import { documentHasRevealBlock } from './learning-document-logic';
 
-export const STUDY_REASON_LABELS: Record<StudyReason, string> = {
-  new: 'New',
-  review: 'Review',
-  relearn: 'Relearn',
-  diagnostic: 'Diagnostic',
+export const STUDY_REASON_MESSAGES: Record<StudyReason, MessageId> = {
+  new: 'reasonNew',
+  review: 'reasonReview',
+  relearn: 'reasonRelearn',
+  diagnostic: 'reasonDiagnostic',
 };
 
-export const STUDY_OUTCOME_LABELS: Record<StudyOutcome, string> = {
-  correct: 'Correct',
-  partial: 'Partial',
-  incorrect: 'Incorrect',
+export const STUDY_OUTCOME_MESSAGES: Record<StudyOutcome, MessageId> = {
+  correct: 'outcomeCorrect',
+  partial: 'outcomePartial',
+  incorrect: 'outcomeIncorrect',
 };
 
-export const STUDY_MASTERY_LABELS: Record<StudyMastery, string> = {
-  unseen: 'Unseen',
-  learning: 'Learning',
-  reviewing: 'Reviewing',
-  mastered: 'Mastered',
+export const STUDY_MASTERY_MESSAGES: Record<StudyMastery, MessageId> = {
+  unseen: 'masteryUnseen',
+  learning: 'masteryLearning',
+  reviewing: 'masteryReviewing',
+  mastered: 'masteryMastered',
 };
 
 export const STUDY_OUTCOME_TONES: Record<StudyOutcome, StatusBadgeTone> = {
@@ -48,51 +49,18 @@ export const STUDY_OUTCOME_TONES: Record<StudyOutcome, StatusBadgeTone> = {
   incorrect: 'danger',
 };
 
-export const NO_REFERENCE_MESSAGE = 'No reference provided for this concept.';
-
-export const STUDY_ACTIONS_LABEL = 'Study actions';
-export const ASK_QUESTION_LABEL = 'Ask a question';
-export const BACK_TO_ANSWER_LABEL = 'Back to answer';
-export const SUBMIT_FEEDBACK_LABEL = 'Submit for feedback';
-export const SUBMIT_MANUALLY_LABEL = 'Submit manually';
-export const SEND_CHAT_LABEL = 'Send';
-export const ANSWER_INPUT_LABEL = 'Answer';
-export const MESSAGE_INPUT_LABEL = 'Message';
-export const REVEAL_REFERENCE_LABEL = 'Reveal reference';
-export const HINT_ACTION_LABEL = 'Hint';
-export const EXAMPLE_SECTION_TITLE = 'Example';
-export const WIDGET_UNAVAILABLE_NOTE =
-  'This interactive step is unavailable here. Answer in the composer below.';
-export const SELECTED_OPTION_LABEL = 'Selected';
-export const NOT_SELECTED_OPTION_LABEL = 'Not selected';
-export const COPY_EXERCISE_LABEL = 'Copy exercise';
-export const EXERCISE_COPIED_LABEL = 'Copied';
-
-export function feedbackDisclosure(modelId: string): string {
-  return `Shares your answer with ${modelId}. Fees may apply.`;
+export function feedbackDisclosure(modelId: string, t: Translate): string {
+  return t('feedbackDisclosure', { model: modelId });
 }
 
 export const EMPTY_NOTICE_COPY: Record<
   StudyEmptyReason,
-  { readonly title: string; readonly message: string }
+  { readonly title: MessageId; readonly message: MessageId }
 > = {
-  no_concepts: {
-    title: 'No concepts yet',
-    message: 'Create your first concept in chat to start learning.',
-  },
-  no_reviews: {
-    title: 'No reviews due',
-    message:
-      'No concepts are scheduled for review right now. Start new material or check your level.',
-  },
-  nothing_due: {
-    title: 'Nothing is due right now',
-    message: 'No current item is eligible. Refresh to check again or finish the session.',
-  },
-  exhausted: {
-    title: 'No eligible items left',
-    message: 'Nothing else is available in this pass. Refresh or finish the session.',
-  },
+  no_concepts: { title: 'emptyNoConceptsTitle', message: 'emptyNoConceptsMessage' },
+  no_reviews: { title: 'emptyNoReviewsTitle', message: 'emptyNoReviewsMessage' },
+  nothing_due: { title: 'emptyNothingDueTitle', message: 'emptyNothingDueMessage' },
+  exhausted: { title: 'emptyExhaustedTitle', message: 'emptyExhaustedMessage' },
 };
 
 export function studyReasonTone(reason: StudyReason): StatusBadgeTone | undefined {
@@ -140,133 +108,132 @@ export function showsMenuReveal(step: StudyStep, interactive: boolean): boolean 
   return step.tutorRequest?.document === undefined && canRevealStep(step, interactive);
 }
 
-export const EXERCISE_KIND_LABELS: Record<ExerciseActivityKind, string> = {
-  practice: 'Practice',
-  test: 'Test',
+export const EXERCISE_KIND_LABELS: Record<ExerciseActivityKind, MessageId> = {
+  practice: 'exerciseKindPractice',
+  test: 'exerciseKindTest',
 };
 
-export const EXERCISE_STAGE_LABELS: Record<ExerciseStage, string> = {
-  worked: 'Worked example',
-  scaffold: 'Scaffold',
-  answer: 'Answer',
-  reasoning: 'Reasoning',
-  feedback: 'Feedback',
-  summary: 'Summary',
-  review: 'Review',
-  finished: 'Finished',
-  cancelled: 'Cancelled',
+export const EXERCISE_STAGE_LABELS: Record<ExerciseStage, MessageId> = {
+  worked: 'stageWorked',
+  scaffold: 'stageScaffold',
+  answer: 'stageAnswer',
+  reasoning: 'stageReasoning',
+  feedback: 'stageFeedback',
+  summary: 'stageSummary',
+  review: 'stageReview',
+  finished: 'stageFinished',
+  cancelled: 'stageCancelled',
 };
 
-export const EXERCISE_MODE_LABELS: Record<ExerciseMode, string> = {
-  recall: 'Recall',
-  diagnostic: 'Diagnostic',
-  explain: 'Explain',
-  code_reading: 'Code reading',
+export const EXERCISE_MODE_LABELS: Record<ExerciseMode, MessageId> = {
+  recall: 'modeRecall',
+  diagnostic: 'modeDiagnosticCopy',
+  explain: 'modeExplain',
+  code_reading: 'modeCodeReading',
 };
 
-export const EXERCISE_FORMAT_LABELS: Record<ExerciseFormat, string> = {
-  answer: 'Free text',
-  choice: 'Single choice',
-  multiChoice: 'Multiple selection',
-  ordering: 'Ordering',
+export const EXERCISE_FORMAT_LABELS: Record<ExerciseFormat, MessageId> = {
+  answer: 'formatAnswer',
+  choice: 'formatChoice',
+  multiChoice: 'formatMultiChoice',
+  ordering: 'formatOrdering',
 };
 
-export const EXERCISE_ORIGIN_LABELS: Record<ExerciseOrigin, string> = {
-  manual: 'Manual',
-  sourced: 'Sourced',
-  generated: 'Generated',
+export const EXERCISE_ORIGIN_LABELS: Record<ExerciseOrigin, MessageId> = {
+  manual: 'originManual',
+  sourced: 'originSourced',
+  generated: 'originGenerated',
 };
 
-export const EXERCISE_VERDICT_LABELS: Record<ExerciseVerdict, string> = {
-  correct: 'Correct',
-  incorrect: 'Incorrect',
-  pending: 'Pending evaluation',
-  unavailable: 'Feedback unavailable',
+export const EXERCISE_VERDICT_LABELS: Record<ExerciseVerdict, MessageId> = {
+  correct: 'verdictCorrect',
+  incorrect: 'verdictIncorrect',
+  pending: 'verdictPending',
+  unavailable: 'verdictUnavailable',
 };
 
-export const EXERCISE_RATING_LABELS: Record<ExerciseRating, string> = {
-  correct: 'correct',
-  partial: 'partial',
-  incorrect: 'incorrect',
+export const EXERCISE_RATING_LABELS: Record<ExerciseRating, MessageId> = {
+  correct: 'ratingCorrect',
+  partial: 'ratingPartial',
+  incorrect: 'ratingIncorrect',
 };
 
-export function exerciseAssistanceLabel(assistance: ExerciseAssistance): string {
-  return `Assistance: ${assistance}`;
+export function exerciseAssistanceLabel(assistance: ExerciseAssistance, t: Translate): string {
+  return t('exerciseAssistance', { assistance });
 }
 
-export const EXERCISE_UNANSWERED_LABEL = 'Unanswered';
-export const EXERCISE_DISMISSED_LABEL = 'Dismissed';
-export const EXERCISE_REPEAT_LABEL = 'Repeat question';
-export const EXERCISE_NOTICE_TITLE = 'Exercise notice';
-export const EXERCISE_WORKED_SECTION_TITLE = 'Worked example';
-export const EXERCISE_SCAFFOLD_SECTION_TITLE = 'Scaffold';
-export const EXERCISE_HINT_SECTION_TITLE = 'Hint';
-export const EXERCISE_REFERENCE_SECTION_TITLE = 'Reference';
-export const EXERCISE_EXPLANATION_SECTION_TITLE = 'Explanation';
-export const EXERCISE_REASONING_SECTION_TITLE = 'Reasoning';
-export const EXERCISE_ANSWER_SECTION_TITLE = 'Your answer';
-export const EXERCISE_SCAFFOLD_ANSWER_SECTION_TITLE = 'Your scaffold';
-export const EXERCISE_PREVIOUS_WORK_SECTION_TITLE = 'Previous work';
-export const EXERCISE_RATE_CORRECT_LABEL = 'Confirm correct';
-export const EXERCISE_RATE_PARTIAL_LABEL = 'Confirm partial';
-export const EXERCISE_RATE_INCORRECT_LABEL = 'Confirm incorrect';
-export const EXERCISE_HINT_LABEL = 'Show hint';
-export const EXERCISE_REVEAL_LABEL = 'Reveal answer';
-export const EXERCISE_GUIDE_LABEL = 'Continue with scaffold';
-export const EXERCISE_INDEPENDENT_LABEL = 'Try independently';
-export const EXERCISE_RETRY_LABEL = 'Try again';
-export const EXERCISE_TRANSFER_LABEL = 'Try a transfer problem';
-export const EXERCISE_DISPUTE_LABEL = 'Dispute';
-export const EXERCISE_DISMISS_LABEL = 'Dismiss';
-export const EXERCISE_CANCEL_LABEL = 'Cancel';
-export const EXERCISE_PREVIOUS_LABEL = 'Previous';
-export const EXERCISE_NEXT_LABEL = 'Next';
-export const EXERCISE_SUBMIT_TEST_LABEL = 'Submit test';
-export const EXERCISE_SUBMIT_ANYWAY_LABEL = 'Submit anyway';
-export const EXERCISE_KEEP_WORKING_LABEL = 'Keep working';
-export const EXERCISE_REVIEW_ANSWERS_LABEL = 'Review answers';
-export const EXERCISE_SUBMIT_TEST_TITLE = 'Submit test?';
-export const EXERCISE_CANCEL_PRACTICE_TITLE = 'Cancel practice?';
-export const EXERCISE_CANCEL_TEST_TITLE = 'Cancel test?';
-export const EXERCISE_CANCEL_PRACTICE_CONFIRM_LABEL = 'Cancel practice';
-export const EXERCISE_CANCEL_TEST_CONFIRM_LABEL = 'Cancel test';
-export const EXERCISE_TEST_WITHHELD_COPY =
-  'Answers and verdicts are revealed after you submit the test.';
-export const EXERCISE_SCAFFOLD_HINT_COPY = 'Complete the missing step in the composer below.';
-export const EXERCISE_REASONING_HINT_COPY = 'Write your explanation in the composer below.';
-export const EXERCISE_CANCEL_BODY = 'No answers will be recorded.';
-export const EXERCISE_CANCELLED_PRACTICE_COPY = 'This practice was cancelled.';
-export const EXERCISE_CANCELLED_TEST_COPY = 'This test was cancelled. No answers were recorded.';
-export const EXERCISE_EMPTY_COPY = 'No exercise item is available.';
+export const EXERCISE_UNANSWERED_LABEL: MessageId = 'exerciseUnanswered';
+export const EXERCISE_DISMISSED_LABEL: MessageId = 'exerciseDismissed';
+export const EXERCISE_REPEAT_LABEL: MessageId = 'exerciseRepeat';
+export const EXERCISE_NOTICE_TITLE: MessageId = 'exerciseNoticeTitle';
+export const EXERCISE_WORKED_SECTION_TITLE: MessageId = 'exerciseWorkedTitle';
+export const EXERCISE_SCAFFOLD_SECTION_TITLE: MessageId = 'exerciseScaffoldTitle';
+export const EXERCISE_HINT_SECTION_TITLE: MessageId = 'exerciseHintTitle';
+export const EXERCISE_REFERENCE_SECTION_TITLE: MessageId = 'exerciseReferenceTitle';
+export const EXERCISE_EXPLANATION_SECTION_TITLE: MessageId = 'exerciseExplanationTitle';
+export const EXERCISE_REASONING_SECTION_TITLE: MessageId = 'exerciseReasoningTitle';
+export const EXERCISE_ANSWER_SECTION_TITLE: MessageId = 'exerciseAnswerTitle';
+export const EXERCISE_SCAFFOLD_ANSWER_SECTION_TITLE: MessageId = 'exerciseScaffoldAnswerTitle';
+export const EXERCISE_PREVIOUS_WORK_SECTION_TITLE: MessageId = 'exercisePreviousWorkTitle';
+export const EXERCISE_RATE_CORRECT_LABEL: MessageId = 'exerciseRateCorrect';
+export const EXERCISE_RATE_PARTIAL_LABEL: MessageId = 'exerciseRatePartial';
+export const EXERCISE_RATE_INCORRECT_LABEL: MessageId = 'exerciseRateIncorrect';
+export const EXERCISE_HINT_LABEL: MessageId = 'exerciseShowHint';
+export const EXERCISE_REVEAL_LABEL: MessageId = 'exerciseRevealAnswer';
+export const EXERCISE_GUIDE_LABEL: MessageId = 'exerciseGuide';
+export const EXERCISE_INDEPENDENT_LABEL: MessageId = 'exerciseIndependent';
+export const EXERCISE_RETRY_LABEL: MessageId = 'exerciseRetry';
+export const EXERCISE_TRANSFER_LABEL: MessageId = 'exerciseTransfer';
+export const EXERCISE_DISPUTE_LABEL: MessageId = 'exerciseDispute';
+export const EXERCISE_DISMISS_LABEL: MessageId = 'exerciseDismiss';
+export const EXERCISE_CANCEL_LABEL: MessageId = 'exerciseCancel';
+export const EXERCISE_PREVIOUS_LABEL: MessageId = 'exercisePrevious';
+export const EXERCISE_NEXT_LABEL: MessageId = 'exerciseNext';
+export const EXERCISE_SUBMIT_TEST_LABEL: MessageId = 'exerciseSubmitTest';
+export const EXERCISE_SUBMIT_ANYWAY_LABEL: MessageId = 'exerciseSubmitAnyway';
+export const EXERCISE_KEEP_WORKING_LABEL: MessageId = 'exerciseKeepWorking';
+export const EXERCISE_REVIEW_ANSWERS_LABEL: MessageId = 'exerciseReviewAnswers';
+export const EXERCISE_SUBMIT_TEST_TITLE: MessageId = 'exerciseSubmitTestTitle';
+export const EXERCISE_CANCEL_PRACTICE_TITLE: MessageId = 'exerciseCancelPracticeTitle';
+export const EXERCISE_CANCEL_TEST_TITLE: MessageId = 'exerciseCancelTestTitle';
+export const EXERCISE_CANCEL_PRACTICE_CONFIRM_LABEL: MessageId = 'exerciseCancelPracticeConfirm';
+export const EXERCISE_CANCEL_TEST_CONFIRM_LABEL: MessageId = 'exerciseCancelTestConfirm';
+export const EXERCISE_TEST_WITHHELD_COPY: MessageId = 'exerciseTestWithheld';
+export const EXERCISE_SCAFFOLD_HINT_COPY: MessageId = 'exerciseScaffoldHint';
+export const EXERCISE_REASONING_HINT_COPY: MessageId = 'exerciseReasoningHint';
+export const EXERCISE_CANCEL_BODY: MessageId = 'exerciseCancelBody';
+export const EXERCISE_CANCELLED_PRACTICE_COPY: MessageId = 'exerciseCancelledPractice';
+export const EXERCISE_CANCELLED_TEST_COPY: MessageId = 'exerciseCancelledTest';
+export const EXERCISE_EMPTY_COPY: MessageId = 'exerciseEmpty';
 
-export function exercisePositionLabel(index: number, total: number): string {
-  return `Question ${index + 1} of ${total}`;
+export function exercisePositionLabel(index: number, total: number, t: Translate): string {
+  return t('exercisePosition', { index: index + 1, total });
 }
 
-export function exerciseAnsweredLabel(answered: number, total: number): string {
-  return `Answered ${answered} of ${total}`;
+export function exerciseAnsweredLabel(answered: number, total: number, t: Translate): string {
+  return t('exerciseAnswered', { answered, total });
 }
 
-export function exerciseReasoningProgressLabel(part: number, total: number): string {
-  return `Part ${part + 1} of ${total}`;
+export function exerciseReasoningProgressLabel(part: number, total: number, t: Translate): string {
+  return t('exerciseReasoningProgress', { part: part + 1, total });
 }
 
-export function exerciseReviseLabel(part: number): string {
-  return `Revise part ${part + 1}`;
+export function exerciseReviseLabel(part: number, t: Translate): string {
+  return t('exerciseRevise', { part: part + 1 });
 }
 
-export function exerciseReviewProgressLabel(position: number, total: number): string {
-  return `Review ${position} of ${total}`;
+export function exerciseReviewProgressLabel(position: number, total: number, t: Translate): string {
+  return t('exerciseReviewProgress', { position, total });
 }
 
 export function exerciseSummaryCountLabel(label: string, count: number): string {
   return `${label}: ${count}`;
 }
 
-export function exerciseGapWarning(unanswered: number): string {
-  return `Unanswered: ${unanswered}. Unanswered questions will be recorded as gaps and cannot be rated.`;
+export function exerciseGapWarning(unanswered: number, t: Translate): string {
+  return t('exerciseGapWarning', { count: unanswered });
 }
 
-export function exerciseSubmitConfirmation(total: number): string {
-  return `All ${total} answers are submitted. You can review each answer before confirming a rating.`;
+export function exerciseSubmitConfirmation(total: number, t: Translate): string {
+  return t('exerciseSubmitConfirmation', { total });
 }

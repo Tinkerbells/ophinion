@@ -29,6 +29,7 @@ import { useLayout } from '../../../environment';
 import { useReducedMotion } from '../../../motion';
 import { useTheme } from '../../../theme';
 import { AnimatedPressable, useControlMotion } from './control-motion';
+import { ControlHint } from './control-hint';
 
 export type ButtonVariant = 'accent' | 'outline' | 'quiet';
 export type ButtonSize = 'sm' | 'md';
@@ -112,6 +113,7 @@ export interface PressHighlightProps {
   busy?: boolean;
   accessibilityLabel?: string;
   accessibilityHint?: string;
+  tooltip?: string;
   accessibilityRole?: AccessibilityRole;
   role?: Role;
   ariaSelected?: boolean;
@@ -167,6 +169,7 @@ export function PressHighlight({
   busy = false,
   accessibilityLabel,
   accessibilityHint,
+  tooltip,
   accessibilityRole,
   role,
   ariaSelected,
@@ -216,48 +219,61 @@ export function PressHighlight({
     .filter((value): value is string => Boolean(value))
     .join(' ');
 
+  const [anchor, setAnchor] = useState<unknown>(null);
   function handlePress() {
     if (!inactive) onPress?.();
   }
 
   return (
-    <AnimatedPressable
-      ref={ref}
-      accessibilityRole={accessibilityRole ?? 'button'}
-      role={role}
-      accessibilityLabel={accessibilityLabel}
-      accessibilityHint={accessibilityHint}
-      accessibilityState={{ ...accessibilityState, disabled: inactive, busy: busyState }}
-      aria-selected={ariaSelected}
-      aria-busy={busyState || undefined}
-      aria-disabled={inactive || undefined}
-      aria-current={accessibilityCurrent}
-      aria-expanded={accessibilityState?.expanded}
-      disabled={inactive}
-      onPress={handlePress}
-      onHoverIn={() => setHovered(true)}
-      onHoverOut={() => setHovered(false)}
-      onFocus={() => setFocused(true)}
-      onBlur={() => setFocused(false)}
-      testID={testID}
-      className={resolvedClassName}
-      onPressIn={() => setPressed(true)}
-      onPressOut={() => setPressed(false)}
-      style={[
-        style,
-        resolveOverrideStyle(hovered && !inactive, hoverStyle, defaultHoverStyle),
-        resolveOverrideStyle(pressed && !inactive, highlightStyle, defaultHighlightStyle),
-        resolveOverrideStyle(focused && !inactive, focusStyle, defaultFocusStyle),
-        disabled ? { opacity: DISABLED_OPACITY } : null,
-        motionStyle,
-      ]}
-    >
-      {children}
-    </AnimatedPressable>
+    <>
+      <AnimatedPressable
+        ref={ref}
+        accessibilityRole={accessibilityRole ?? 'button'}
+        role={role}
+        accessibilityLabel={accessibilityLabel}
+        accessibilityHint={accessibilityHint}
+        accessibilityState={{ ...accessibilityState, disabled: inactive, busy: busyState }}
+        aria-selected={ariaSelected}
+        aria-busy={busyState || undefined}
+        aria-disabled={inactive || undefined}
+        aria-current={accessibilityCurrent}
+        aria-expanded={accessibilityState?.expanded}
+        disabled={inactive}
+        onPress={handlePress}
+        onHoverIn={(event) => {
+          setHovered(true);
+          if (tooltip) setAnchor(event.currentTarget);
+        }}
+        onHoverOut={() => setHovered(false)}
+        onFocus={(event) => {
+          setFocused(true);
+          if (tooltip) setAnchor(event.currentTarget);
+        }}
+        onBlur={() => setFocused(false)}
+        testID={testID}
+        className={resolvedClassName}
+        onPressIn={() => setPressed(true)}
+        onPressOut={() => setPressed(false)}
+        style={[
+          style,
+          resolveOverrideStyle(hovered && !inactive, hoverStyle, defaultHoverStyle),
+          resolveOverrideStyle(pressed && !inactive, highlightStyle, defaultHighlightStyle),
+          resolveOverrideStyle(focused && !inactive, focusStyle, defaultFocusStyle),
+          disabled ? { opacity: DISABLED_OPACITY } : null,
+          motionStyle,
+        ]}
+      >
+        {children}
+      </AnimatedPressable>
+      {tooltip && anchor != null && (hovered || focused) && !pressed && !inactive ? (
+        <ControlHint anchor={anchor} text={tooltip} />
+      ) : null}
+    </>
   );
 }
 
 export interface ButtonProps {
+  hint?: string;
   ref?: Ref<View>;
   children: string;
   onPress: () => void;
@@ -272,6 +288,7 @@ export interface ButtonProps {
 export function Button({
   ref,
   children,
+  hint,
   onPress,
   variant = 'accent',
   size = 'md',
@@ -309,6 +326,8 @@ export function Button({
       busy={busy}
       disabled={disabled}
       accessibilityLabel={children}
+      tooltip={hint}
+      accessibilityHint={hint}
       testID={testID}
       className={buttonVariants({ variant, size })}
       style={{ minHeight, minWidth: touch ? controlHeight : undefined }}
@@ -370,6 +389,7 @@ export function IconButton({
       busy={busy}
       disabled={disabled}
       accessibilityLabel={label}
+      tooltip={label}
       className={iconButtonClassName}
       style={{ width: side, height: side }}
       pressScale={ICON_PRESS_SCALE}

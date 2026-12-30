@@ -16,6 +16,7 @@ import ArrowUp from 'lucide-react-native/icons/arrow-up';
 import { useRef, useSyncExternalStore, type ReactNode } from 'react';
 import { View } from 'react-native';
 
+import { useMessages, type MessageId, type Translate } from '../../../messages';
 import { metrics } from '../../../tokens';
 import { useTheme } from '../../../theme';
 import { Button, IconButton } from '../controls/button';
@@ -48,13 +49,12 @@ import {
 export { learningWidgetRegistry, supportedLearningWidgets };
 export type { LearningWidgetComponent, LearningWidgetComponentRegistry };
 
-const ORDERING_FALLBACK_LABEL = 'Ordering';
-const MATCHING_FALLBACK_LABEL = 'Matching';
-const CODE_TRACE_FALLBACK_LABEL = 'Code trace';
-const WIDGET_UNAVAILABLE_LABEL = 'Widget unavailable';
-const MATCHING_UNMATCHED_LABEL = 'Not matched';
-const KEEP_ORDER_LABEL = 'Keep this order';
-const ORDERING_HINT = 'Move items with the buttons, or keep this order as your answer.';
+const ORDERING_FALLBACK_LABEL: MessageId = 'widgetOrdering';
+const MATCHING_FALLBACK_LABEL: MessageId = 'widgetMatching';
+const CODE_TRACE_FALLBACK_LABEL: MessageId = 'widgetCodeTrace';
+const MATCHING_UNMATCHED_LABEL: MessageId = 'widgetNotMatched';
+const KEEP_ORDER_LABEL: MessageId = 'widgetKeepOrder';
+const ORDERING_HINT: MessageId = 'widgetOrderingHint';
 
 type SpecialistLearningBlock = Extract<
   LearningBlock,
@@ -91,10 +91,11 @@ interface OrderingRowsProps {
 
 function OrderingRows({ block, orderedIds, disabled, onMove }: OrderingRowsProps) {
   const colors = useTheme();
+  const t = useMessages();
   const options = new Map(
     block.options.map((option, index) => [
       option.id,
-      { text: option.label, label: readableOptionLabel(option, index) },
+      { text: option.label, label: readableOptionLabel(option, index, t) },
     ]),
   );
   return (
@@ -119,14 +120,14 @@ function OrderingRows({ block, orderedIds, disabled, onMove }: OrderingRowsProps
             {disabled ? null : (
               <Inline gap={1}>
                 <IconButton
-                  label={`Move ${option.label} up`}
+                  label={t('moveUp', { label: option.label })}
                   size="sm"
                   disabled={index === 0}
                   icon={<ArrowUp size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
                   onPress={() => onMove(id, 'up')}
                 />
                 <IconButton
-                  label={`Move ${option.label} down`}
+                  label={t('moveDown', { label: option.label })}
                   size="sm"
                   disabled={index === orderedIds.length - 1}
                   icon={<ArrowDown size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
@@ -149,8 +150,10 @@ interface OrderingWidgetProps {
 }
 
 function OrderingWidget({ block, selection, onSelect, disabled }: OrderingWidgetProps) {
+  const t = useMessages();
   const state = orderingState(block.options, selection);
-  const groupLabel = learningWidgetLabel(block.label, ORDERING_FALLBACK_LABEL);
+  const fallback = t(ORDERING_FALLBACK_LABEL);
+  const groupLabel = learningWidgetLabel(block.label, fallback);
 
   function handleMove(id: string, direction: OrderingMoveDirection) {
     if (disabled) return;
@@ -170,7 +173,7 @@ function OrderingWidget({ block, selection, onSelect, disabled }: OrderingWidget
       testID={`learning-widget-${block.id}`}
       className="w-full min-w-0 gap-2"
     >
-      <WidgetHeading label={block.label} fallback={ORDERING_FALLBACK_LABEL} />
+      <WidgetHeading label={block.label} fallback={fallback} />
       <OrderingRows
         block={block}
         orderedIds={state.order}
@@ -180,11 +183,11 @@ function OrderingWidget({ block, selection, onSelect, disabled }: OrderingWidget
       {disabled || state.deliberate ? null : (
         <Stack gap={2}>
           <Text variant="caption" muted>
-            {ORDERING_HINT}
+            {t(ORDERING_HINT)}
           </Text>
           <Inline gap={2}>
             <Button variant="outline" size="sm" onPress={handleKeepOrder}>
-              {KEEP_ORDER_LABEL}
+              {t(KEEP_ORDER_LABEL)}
             </Button>
           </Inline>
         </Stack>
@@ -202,11 +205,12 @@ interface MatchingWidgetProps {
 
 function matchingSelectOptions(
   targets: MatchingBlockView['targets'],
+  t: Translate,
 ): readonly { readonly label: string; readonly value: string }[] {
   return [
-    { label: MATCHING_UNMATCHED_LABEL, value: '' },
+    { label: t(MATCHING_UNMATCHED_LABEL), value: '' },
     ...targets.map((target, index) => ({
-      label: readableOptionLabel(target, index),
+      label: readableOptionLabel(target, index, t),
       value: target.id,
     })),
   ];
@@ -219,20 +223,19 @@ function MatchingReadOnly({
   readonly block: MatchingBlockView;
   readonly matches: readonly string[];
 }) {
+  const t = useMessages();
+  const unmatched = t(MATCHING_UNMATCHED_LABEL);
   const targetLabels = new Map(
-    block.targets.map((target, index) => [target.id, readableOptionLabel(target, index)]),
+    block.targets.map((target, index) => [target.id, readableOptionLabel(target, index, t)]),
   );
   return (
     <Stack gap={1}>
       {block.options.map((option, index) => {
         const targetId = matches[index] ?? '';
-        const targetLabel =
-          targetId === ''
-            ? MATCHING_UNMATCHED_LABEL
-            : (targetLabels.get(targetId) ?? MATCHING_UNMATCHED_LABEL);
+        const targetLabel = targetId === '' ? unmatched : (targetLabels.get(targetId) ?? unmatched);
         return (
           <Text key={option.id} variant="body">
-            {`${readableOptionLabel(option, index)} — ${targetLabel}`}
+            {`${readableOptionLabel(option, index, t)} — ${targetLabel}`}
           </Text>
         );
       })}
@@ -241,9 +244,11 @@ function MatchingReadOnly({
 }
 
 function MatchingWidget({ block, selection, onSelect, disabled }: MatchingWidgetProps) {
+  const t = useMessages();
   const state = matchingState(block.options, block.targets, selection);
-  const groupLabel = learningWidgetLabel(block.label, MATCHING_FALLBACK_LABEL);
-  const selectOptions = matchingSelectOptions(block.targets);
+  const fallback = t(MATCHING_FALLBACK_LABEL);
+  const groupLabel = learningWidgetLabel(block.label, fallback);
+  const selectOptions = matchingSelectOptions(block.targets, t);
 
   if (disabled) {
     return (
@@ -253,7 +258,7 @@ function MatchingWidget({ block, selection, onSelect, disabled }: MatchingWidget
         testID={`learning-widget-${block.id}`}
         className="w-full min-w-0 gap-2"
       >
-        <WidgetHeading label={block.label} fallback={MATCHING_FALLBACK_LABEL} />
+        <WidgetHeading label={block.label} fallback={fallback} />
         <MatchingReadOnly block={block} matches={state.matches} />
       </View>
     );
@@ -266,12 +271,12 @@ function MatchingWidget({ block, selection, onSelect, disabled }: MatchingWidget
       testID={`learning-widget-${block.id}`}
       className="w-full min-w-0 gap-2"
     >
-      <WidgetHeading label={block.label} fallback={MATCHING_FALLBACK_LABEL} />
+      <WidgetHeading label={block.label} fallback={fallback} />
       <Stack gap={2}>
         {block.options.map((option, index) => (
           <SelectField
             key={option.id}
-            label={readableOptionLabel(option, index)}
+            label={readableOptionLabel(option, index, t)}
             value={state.matches[index] ?? ''}
             options={selectOptions}
             onChange={(nextTarget) => {
@@ -305,6 +310,7 @@ function WidgetFallbackFrame({
   readonly fallbackTitle: string;
   readonly children: ReactNode;
 }) {
+  const t = useMessages();
   return (
     <View
       role="group"
@@ -314,7 +320,7 @@ function WidgetFallbackFrame({
     >
       <WidgetHeading label={label} fallback={fallbackTitle} />
       <Inline gap={2}>
-        <StatusBadge label={WIDGET_UNAVAILABLE_LABEL} tone="warning" />
+        <StatusBadge label={t('widgetUnavailable')} tone="warning" />
       </Inline>
       {children}
     </View>
@@ -328,18 +334,20 @@ function OrderingFallback({
   readonly block: OrderingBlockView;
   readonly selection: readonly string[];
 }) {
+  const t = useMessages();
   const state = orderingState(block.options, selection);
   const orderedIds = state.deliberate ? state.order : keepOrderingSelection(block.options);
-  const groupLabel = learningWidgetLabel(block.label, ORDERING_FALLBACK_LABEL);
+  const fallback = t(ORDERING_FALLBACK_LABEL);
+  const groupLabel = learningWidgetLabel(block.label, fallback);
   const options = new Map(
-    block.options.map((option, index) => [option.id, readableOptionLabel(option, index)]),
+    block.options.map((option, index) => [option.id, readableOptionLabel(option, index, t)]),
   );
   return (
     <WidgetFallbackFrame
       blockId={block.id}
       accessibilityLabel={groupLabel}
       label={block.label}
-      fallbackTitle={ORDERING_FALLBACK_LABEL}
+      fallbackTitle={fallback}
     >
       <Stack gap={2}>
         {orderedIds.map((id, index) => {
@@ -370,10 +378,13 @@ function MatchingFallback({
   readonly block: MatchingBlockView;
   readonly selection: readonly string[];
 }) {
+  const t = useMessages();
   const state = matchingState(block.options, block.targets, selection);
-  const groupLabel = learningWidgetLabel(block.label, MATCHING_FALLBACK_LABEL);
+  const fallback = t(MATCHING_FALLBACK_LABEL);
+  const unmatched = t(MATCHING_UNMATCHED_LABEL);
+  const groupLabel = learningWidgetLabel(block.label, fallback);
   const targetLabels = new Map(
-    block.targets.map((target, index) => [target.id, readableOptionLabel(target, index)]),
+    block.targets.map((target, index) => [target.id, readableOptionLabel(target, index, t)]),
   );
   const hasMatches = state.matches.some((targetId) => targetId !== '');
   return (
@@ -381,23 +392,21 @@ function MatchingFallback({
       blockId={block.id}
       accessibilityLabel={groupLabel}
       label={block.label}
-      fallbackTitle={MATCHING_FALLBACK_LABEL}
+      fallbackTitle={fallback}
     >
       <Stack gap={2}>
         {hasMatches ? (
           <Stack gap={1}>
             <Text variant="label" muted>
-              Your matches
+              {t('yourMatches')}
             </Text>
             {block.options.map((option, index) => {
               const targetId = state.matches[index] ?? '';
               const targetLabel =
-                targetId === ''
-                  ? MATCHING_UNMATCHED_LABEL
-                  : (targetLabels.get(targetId) ?? MATCHING_UNMATCHED_LABEL);
+                targetId === '' ? unmatched : (targetLabels.get(targetId) ?? unmatched);
               return (
                 <Text key={option.id} variant="body">
-                  {`${readableOptionLabel(option, index)} — ${targetLabel}`}
+                  {`${readableOptionLabel(option, index, t)} — ${targetLabel}`}
                 </Text>
               );
             })}
@@ -405,21 +414,21 @@ function MatchingFallback({
         ) : null}
         <Stack gap={1}>
           <Text variant="label" muted>
-            Items
+            {t('itemsLabel')}
           </Text>
           {block.options.map((option, index) => (
             <Text key={option.id} variant="body">
-              {`${index + 1}. ${readableOptionLabel(option, index)}`}
+              {`${index + 1}. ${readableOptionLabel(option, index, t)}`}
             </Text>
           ))}
         </Stack>
         <Stack gap={1}>
           <Text variant="label" muted>
-            Targets
+            {t('targetsLabel')}
           </Text>
           {block.targets.map((target, index) => (
             <Text key={target.id} variant="body">
-              {`${index + 1}. ${readableOptionLabel(target, index)}`}
+              {`${index + 1}. ${readableOptionLabel(target, index, t)}`}
             </Text>
           ))}
         </Stack>
@@ -429,7 +438,9 @@ function MatchingFallback({
 }
 
 function CodeTraceContent({ block }: { readonly block: CodeTraceBlockView }) {
-  const groupLabel = learningWidgetLabel(block.label, CODE_TRACE_FALLBACK_LABEL);
+  const t = useMessages();
+  const fallback = t(CODE_TRACE_FALLBACK_LABEL);
+  const groupLabel = learningWidgetLabel(block.label, fallback);
   return (
     <View
       role="group"
@@ -437,20 +448,22 @@ function CodeTraceContent({ block }: { readonly block: CodeTraceBlockView }) {
       testID={`learning-widget-${block.id}`}
       className="w-full min-w-0 gap-2"
     >
-      <WidgetHeading label={block.label} fallback={CODE_TRACE_FALLBACK_LABEL} />
+      <WidgetHeading label={block.label} fallback={fallback} />
       <HighlightedCodeBlock code={block.text} language={null} />
     </View>
   );
 }
 
 function CodeTraceFallback({ block }: { readonly block: CodeTraceBlockView }) {
-  const groupLabel = learningWidgetLabel(block.label, CODE_TRACE_FALLBACK_LABEL);
+  const t = useMessages();
+  const fallback = t(CODE_TRACE_FALLBACK_LABEL);
+  const groupLabel = learningWidgetLabel(block.label, fallback);
   return (
     <WidgetFallbackFrame
       blockId={block.id}
       accessibilityLabel={groupLabel}
       label={block.label}
-      fallbackTitle={CODE_TRACE_FALLBACK_LABEL}
+      fallbackTitle={fallback}
     >
       <HighlightedCodeBlock code={block.text} language={null} />
     </WidgetFallbackFrame>

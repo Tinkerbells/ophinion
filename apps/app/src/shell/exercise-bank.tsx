@@ -20,6 +20,7 @@ import {
 } from '@ophinion/protocol/llm';
 import {
   AdaptiveModalSheet,
+  useMessages,
   Alert,
   Button,
   Checkbox,
@@ -33,19 +34,20 @@ import {
   StatusBadge,
   Switch,
   Text,
+  type Translate,
 } from '@ophinion/ui';
 import { useLearningConnection } from '../learning/connection-provider';
 import { useShellModel } from './context';
 import { chatId } from './session-history';
 import {
-  EXERCISE_FORMAT_OPTIONS,
-  EXERCISE_MODE_OPTIONS,
   boundedExerciseNotice,
   canEditExerciseStatus,
   emptyExerciseForm,
   exerciseErrorText,
+  exerciseFormatOptions,
   exerciseJobStatusBadgeTone,
   exerciseJobStatusLabel,
+  exerciseModeOptions,
   exerciseRetireCopy,
   exerciseStatusBadgeTone,
   exerciseStatusLabel,
@@ -170,15 +172,16 @@ function BrowseView({
   onInspect,
   onStartPinned,
 }: BrowseViewProps) {
+  const t = useMessages();
   const listing = busy === 'list';
   const actionsDisabled = locked || busy !== null;
   let listContent: ReactElement;
   if (listing && questions.length === 0) {
-    listContent = <LoadingState label="Loading questions" />;
+    listContent = <LoadingState label={t('loadingQuestions')} />;
   } else if (questions.length === 0) {
     listContent = (
       <Text variant="body" muted>
-        No questions yet. Create one manually or generate candidates.
+        {t('noQuestionsYet')}
       </Text>
     );
   } else {
@@ -199,7 +202,7 @@ function BrowseView({
                   disabled={itemLocked}
                   testID={`exercise-bank-item-${repeated ? 'repeat' : 'practice'}-${item.questionId}`}
                 >
-                  {repeated ? 'Repeat question' : 'Practice question'}
+                  {t(repeated ? 'exerciseRepeat' : 'practiceQuestion')}
                 </Button>
               );
             }
@@ -209,14 +212,14 @@ function BrowseView({
                   <Stack gap={2}>
                     <Text numberOfLines={3}>{item.prompt}</Text>
                     <Text variant="caption" muted>
-                      {exerciseSummaryMeta(item, conceptTitle(item.conceptId))}
+                      {exerciseSummaryMeta(item, conceptTitle(item.conceptId), t)}
                     </Text>
                     <Inline gap={2}>
                       <StatusBadge
-                        label={exerciseStatusLabel(item.status)}
+                        label={exerciseStatusLabel(item.status, t)}
                         tone={exerciseStatusBadgeTone(item.status)}
                       />
-                      <StatusBadge label={repeated ? 'Exposed' : 'Unseen'} />
+                      <StatusBadge label={t(repeated ? 'exposedBadge' : 'unseenBadge')} />
                     </Inline>
                     <Inline gap={2}>
                       <Button
@@ -226,7 +229,7 @@ function BrowseView({
                         disabled={itemLocked}
                         testID={`exercise-bank-item-inspect-${item.questionId}`}
                       >
-                        Inspect
+                        {t('inspectAction')}
                       </Button>
                       {practiceButton}
                     </Inline>
@@ -249,7 +252,7 @@ function BrowseView({
             disabled={actionsDisabled}
             testID="exercise-bank-practice"
           >
-            Practice
+            {t('practiceAction')}
           </Button>
           <Button
             variant="outline"
@@ -258,7 +261,7 @@ function BrowseView({
             disabled={actionsDisabled}
             testID="exercise-bank-create"
           >
-            Create question
+            {t('createQuestion')}
           </Button>
           <Button
             variant="outline"
@@ -267,7 +270,7 @@ function BrowseView({
             disabled={actionsDisabled}
             testID="exercise-bank-generate"
           >
-            Generate questions
+            {t('generateQuestions')}
           </Button>
           <Button
             variant="outline"
@@ -276,7 +279,7 @@ function BrowseView({
             disabled={actionsDisabled}
             testID="exercise-bank-test"
           >
-            Start test
+            {t('startTest')}
           </Button>
           <Button
             variant="outline"
@@ -285,12 +288,12 @@ function BrowseView({
             disabled={actionsDisabled}
             testID="exercise-bank-jobs"
           >
-            Jobs
+            {t('jobsAction')}
           </Button>
         </Inline>
         <Stack gap={2}>
           <SelectField
-            label="Concept filter"
+            label={t('conceptFilter')}
             value={conceptFilter}
             options={conceptOptions}
             onChange={onConceptFilterChange}
@@ -306,13 +309,14 @@ function BrowseView({
               disabled={actionsDisabled && !listing}
               testID="exercise-bank-refresh"
             >
-              Refresh questions
+              {t('refreshQuestions')}
             </Button>
           </Inline>
         </Stack>
         {job !== null ? (
           <Text variant="caption" muted>
-            {`Generation job: ${exerciseJobStatusLabel(job.status)}${job.oneOff ? ' (one-off)' : ''}`}
+            {t('generationJobLabel', { status: exerciseJobStatusLabel(job.status, t) }) +
+              (job.oneOff ? t('oneOffSuffix') : '')}
           </Text>
         ) : null}
         {listContent}
@@ -326,7 +330,7 @@ function BrowseView({
               disabled={actionsDisabled && !listing}
               testID="exercise-bank-load-more"
             >
-              Load more
+              {t('loadMore')}
             </Button>
           </Inline>
         ) : null}
@@ -379,8 +383,9 @@ function DetailActions({
   onCancelRetire,
   onStartPinned,
 }: DetailActionsProps) {
+  const t = useMessages();
   if (confirmRetire) {
-    const retireCopy = exerciseRetireCopy(origin);
+    const retireCopy = exerciseRetireCopy(origin, t);
     return (
       <Stack gap={2}>
         <Alert title={retireCopy.title} message={retireCopy.message} />
@@ -393,7 +398,7 @@ function DetailActions({
             disabled={locked || (busy !== null && busy !== 'retire')}
             testID="exercise-bank-confirm-retire"
           >
-            Confirm retire
+            {t('confirmRetire')}
           </Button>
           <Button
             variant="quiet"
@@ -402,7 +407,7 @@ function DetailActions({
             disabled={busy !== null}
             testID="exercise-bank-cancel-retire"
           >
-            Cancel
+            {t('cancel')}
           </Button>
         </Inline>
       </Stack>
@@ -421,7 +426,7 @@ function DetailActions({
         disabled={actionsDisabled && busy !== action}
         testID="exercise-bank-detail-start"
       >
-        {exposed ? 'Repeat question' : 'Practice question'}
+        {t(exposed ? 'exerciseRepeat' : 'practiceQuestion')}
       </Button>
     );
   } else if (status === 'candidate' || status === 'disputed') {
@@ -433,7 +438,7 @@ function DetailActions({
         disabled={actionsDisabled && busy !== 'approve'}
         testID="exercise-bank-approve"
       >
-        Approve question
+        {t('approveQuestion')}
       </Button>
     );
   } else if (status === 'private') {
@@ -445,7 +450,7 @@ function DetailActions({
         disabled={actionsDisabled && busy !== 'approve'}
         testID="exercise-bank-promote"
       >
-        Promote to bank
+        {t('promoteToBank')}
       </Button>
     );
   }
@@ -460,7 +465,7 @@ function DetailActions({
           disabled={actionsDisabled}
           testID="exercise-bank-edit"
         >
-          Edit question
+          {t('editQuestion')}
         </Button>
       ) : null}
       {status !== 'retired' ? (
@@ -471,7 +476,7 @@ function DetailActions({
           disabled={actionsDisabled}
           testID="exercise-bank-retire"
         >
-          Retire question
+          {t('retireQuestion')}
         </Button>
       ) : null}
     </Inline>
@@ -492,46 +497,49 @@ function DetailView({
   onCancelRetire,
   onStartPinned,
 }: DetailViewProps) {
+  const t = useMessages();
   const draft = preview.draft;
   return (
     <View testID="exercise-bank-detail">
       <Stack gap={3}>
         <Inline>
           <Button variant="quiet" size="sm" onPress={onBack} testID="exercise-bank-back">
-            Back
+            {t('backAction')}
           </Button>
         </Inline>
-        <Text variant="sectionTitle">Question details</Text>
+        <Text variant="sectionTitle">{t('questionDetails')}</Text>
         <Text>{draft.prompt}</Text>
         <Text variant="caption" muted>
-          {exerciseSummaryMeta(preview, conceptTitle)}
+          {exerciseSummaryMeta(preview, conceptTitle, t)}
         </Text>
         <Inline gap={2}>
           <StatusBadge
-            label={exerciseStatusLabel(preview.status)}
+            label={exerciseStatusLabel(preview.status, t)}
             tone={exerciseStatusBadgeTone(preview.status)}
           />
-          <StatusBadge label={preview.exposed ? 'Exposed' : 'Unseen'} />
+          <StatusBadge label={t(preview.exposed ? 'exposedBadge' : 'unseenBadge')} />
         </Inline>
-        <Section title="Reference">
+        <Section title={t('referenceTitle')}>
           <View testID="exercise-bank-detail-reference">
             <Text>{draft.reference}</Text>
           </View>
         </Section>
         {draft.options !== undefined ? (
-          <Section title="Options">
+          <Section title={t('optionsSection')}>
             <Stack gap={1}>
               {draft.options.map((option, index) => (
                 <Text key={`${index}-${option}`}>{`${index + 1}. ${option}`}</Text>
               ))}
             </Stack>
             {draft.key !== undefined ? (
-              <Text variant="caption" muted>{`Answer key: ${draft.key.join(', ')}`}</Text>
+              <Text variant="caption" muted>
+                {t('answerKeyLine', { key: draft.key.join(', ') })}
+              </Text>
             ) : null}
           </Section>
         ) : null}
         {draft.reasoning !== undefined && draft.reasoning.length > 0 ? (
-          <Section title="Reasoning prompts">
+          <Section title={t('reasoningPromptsSection')}>
             <Stack gap={1}>
               {draft.reasoning.map((item, index) => (
                 <Text key={`${index}-${item}`}>{`${index + 1}. ${item}`}</Text>
@@ -540,16 +548,20 @@ function DetailView({
           </Section>
         ) : null}
         {draft.hint !== undefined || draft.worked !== undefined || draft.scaffold !== undefined ? (
-          <Section title="Assistance">
+          <Section title={t('assistanceSection')}>
             <Stack gap={1}>
-              {draft.hint !== undefined ? <Text>{`Hint: ${draft.hint}`}</Text> : null}
-              {draft.worked !== undefined ? <Text>{`Worked example: ${draft.worked}`}</Text> : null}
-              {draft.scaffold !== undefined ? <Text>{`Scaffold: ${draft.scaffold}`}</Text> : null}
+              {draft.hint !== undefined ? <Text>{t('hintLine', { text: draft.hint })}</Text> : null}
+              {draft.worked !== undefined ? (
+                <Text>{t('workedLine', { text: draft.worked })}</Text>
+              ) : null}
+              {draft.scaffold !== undefined ? (
+                <Text>{t('scaffoldLine', { text: draft.scaffold })}</Text>
+              ) : null}
             </Stack>
           </Section>
         ) : null}
         {draft.source !== undefined ? (
-          <Section title="Source">
+          <Section title={t('sourceSection')}>
             <Text>{draft.source}</Text>
           </Section>
         ) : null}
@@ -584,10 +596,10 @@ interface FormViewProps {
   readonly onCancel: () => void;
 }
 
-function keyDescription(format: ExerciseFormat): string {
-  if (format === 'choice') return 'One 1-based option number.';
-  if (format === 'multiChoice') return 'Comma-separated 1-based option numbers.';
-  return 'Comma-separated 1-based option numbers in the correct order.';
+function keyDescription(format: ExerciseFormat, t: Translate): string {
+  if (format === 'choice') return t('keyDescriptionChoice');
+  if (format === 'multiChoice') return t('keyDescriptionMulti');
+  return t('keyDescriptionOrdering');
 }
 
 function FormView({
@@ -601,46 +613,47 @@ function FormView({
   onSubmit,
   onCancel,
 }: FormViewProps) {
+  const t = useMessages();
   const editing = mode === 'edit';
   const fieldsDisabled = locked || busy !== null;
   return (
     <View testID="exercise-bank-form">
       <Stack gap={3}>
-        <Text variant="sectionTitle">{editing ? 'Edit question' : 'Create question'}</Text>
+        <Text variant="sectionTitle">{t(editing ? 'editQuestion' : 'createQuestion')}</Text>
         <SelectField
-          label="Concept"
+          label={t('formConcept')}
           value={form.conceptId}
           options={conceptOptions}
-          placeholder="Choose a concept"
+          placeholder={t('chooseConceptPlaceholder')}
           onChange={(value) => onChange({ conceptId: value })}
           error={errors.conceptId ?? null}
           disabled={fieldsDisabled}
           testID="exercise-bank-form-concept"
         />
         <SelectField
-          label="Mode"
+          label={t('formMode')}
           value={form.mode}
-          options={EXERCISE_MODE_OPTIONS}
+          options={exerciseModeOptions(t)}
           onChange={(value) => onChange({ mode: value as ExerciseMode })}
           error={errors.mode ?? null}
           disabled={fieldsDisabled}
           testID="exercise-bank-form-mode"
         />
         <SelectField
-          label="Format"
+          label={t('formFormat')}
           value={form.format}
-          options={EXERCISE_FORMAT_OPTIONS}
+          options={exerciseFormatOptions(t)}
           onChange={(value) => onChange({ format: value as ExerciseFormat })}
           error={errors.format ?? null}
           disabled={fieldsDisabled}
           testID="exercise-bank-form-format"
         />
         <Field
-          label="Prompt"
+          label={t('formPrompt')}
           value={form.prompt}
           onChangeText={(value) => onChange({ prompt: value })}
           error={errors.prompt ?? null}
-          description="Markdown up to 4096 characters. Code blocks stay inert."
+          description={t('promptHelp')}
           multiline
           editable={!fieldsDisabled}
           testID="exercise-bank-form-prompt"
@@ -648,82 +661,82 @@ function FormView({
         {form.format !== 'answer' ? (
           <>
             <Field
-              label="Options"
+              label={t('formOptions')}
               value={form.options}
               onChangeText={(value) => onChange({ options: value })}
               error={errors.options ?? null}
-              description="One option per line. Use 2 to 8 distinct options, each up to 200 characters."
+              description={t('optionsHelp')}
               multiline
               editable={!fieldsDisabled}
               testID="exercise-bank-form-options"
             />
             <Field
-              label="Answer key"
+              label={t('answerKeyField')}
               value={form.key}
               onChangeText={(value) => onChange({ key: value })}
               error={errors.key ?? null}
-              description={keyDescription(form.format)}
+              description={keyDescription(form.format, t)}
               editable={!fieldsDisabled}
               testID="exercise-bank-form-key"
             />
           </>
         ) : null}
         <Field
-          label="Reference"
+          label={t('formReference')}
           value={form.reference}
           onChangeText={(value) => onChange({ reference: value })}
           error={errors.reference ?? null}
-          description="Solution or grading rubric. Required."
+          description={t('referenceHelp')}
           multiline
           editable={!fieldsDisabled}
           testID="exercise-bank-form-reference"
         />
         <Field
-          label="Reasoning prompts"
+          label={t('reasoningPromptsSection')}
           value={form.reasoning}
           onChangeText={(value) => onChange({ reasoning: value })}
           error={errors.reasoning ?? null}
-          description="Optional. Up to three prompts, one per line, each up to 300 characters."
+          description={t('reasoningHelp')}
           multiline
           editable={!fieldsDisabled}
           testID="exercise-bank-form-reasoning"
         />
         <Field
-          label="Hint"
+          label={t('formHint')}
           value={form.hint}
           onChangeText={(value) => onChange({ hint: value })}
           error={errors.hint ?? null}
-          description="Optional, up to 1024 characters."
+          description={t('formHintHelp')}
           multiline
           editable={!fieldsDisabled}
           testID="exercise-bank-form-hint"
         />
         <Field
-          label="Worked example"
+          label={t('formWorked')}
           value={form.worked}
           onChangeText={(value) => onChange({ worked: value })}
           error={errors.worked ?? null}
-          description="Optional, up to 1024 characters."
+          description={t('formHintHelp')}
           multiline
           editable={!fieldsDisabled}
           testID="exercise-bank-form-worked"
         />
         <Field
-          label="Scaffold"
+          label={t('formScaffold')}
           value={form.scaffold}
           onChangeText={(value) => onChange({ scaffold: value })}
           error={errors.scaffold ?? null}
-          description="Optional, up to 1024 characters."
+          description={t('formHintHelp')}
           multiline
           editable={!fieldsDisabled}
           testID="exercise-bank-form-scaffold"
         />
         <Field
-          label="Source locator"
+          label={t('formSourceLocator')}
           value={form.source}
           onChangeText={(value) => onChange({ source: value })}
           error={errors.source ?? null}
-          description="Optional source locator (up to 300 characters). A nonblank source marks the question as sourced."
+          description={t('sourceLocatorHelp')}
           editable={!fieldsDisabled}
           testID="exercise-bank-form-source"
         />
@@ -734,7 +747,7 @@ function FormView({
             disabled={locked || (busy !== null && busy !== 'save')}
             testID="exercise-bank-save"
           >
-            {editing ? 'Save changes' : 'Save question'}
+            {t(editing ? 'saveChanges' : 'saveQuestion')}
           </Button>
           <Button
             variant="quiet"
@@ -742,7 +755,7 @@ function FormView({
             disabled={busy !== null}
             testID="exercise-bank-form-cancel"
           >
-            Cancel
+            {t('cancel')}
           </Button>
         </Inline>
       </Stack>
@@ -785,11 +798,12 @@ function GenerateView({
   onSubmit,
   onCancel,
 }: GenerateViewProps) {
+  const t = useMessages();
   const blocked = !tutorEnabled || modelId === undefined;
   const valid =
     form.conceptId.trim().length > 0 &&
     countError === null &&
-    parseGenerationCount(form.count, form.oneOff).error === null;
+    parseGenerationCount(form.count, form.oneOff, t).error === null;
   const canSubmit = !locked && busy === null && consent && valid && !blocked;
   return (
     <View testID="exercise-bank-generate-view">
@@ -802,65 +816,64 @@ function GenerateView({
             disabled={busy !== null}
             testID="exercise-bank-generate-cancel"
           >
-            Cancel
+            {t('cancel')}
           </Button>
         </Inline>
-        <Text variant="sectionTitle">Generate questions</Text>
+        <Text variant="sectionTitle">{t('generateQuestions')}</Text>
         <View testID="exercise-bank-generate-model">
           <Text variant="caption" muted>
-            {`Selected model: ${modelLabel}`}
+            {t('selectedModel', { model: modelLabel })}
           </Text>
         </View>
         {blocked ? (
           <Alert
-            title="Tutor required"
-            message={
-              tutorLoading
-                ? 'Checking tutor access for the selected model.'
-                : 'Enable the tutor for the selected model in Models before generating questions.'
-            }
+            title={t('tutorRequired')}
+            message={t(tutorLoading ? 'checkingTutorModel' : 'enableTutorForQuestions')}
           />
         ) : null}
         <SelectField
-          label="Concept"
+          label={t('formConcept')}
           value={form.conceptId}
           options={conceptOptions}
-          placeholder="Choose a concept"
+          placeholder={t('chooseConceptPlaceholder')}
           onChange={(value) => onChange({ conceptId: value })}
           error={errors.conceptId ?? null}
           disabled={locked || busy !== null}
           testID="exercise-bank-generate-concept"
         />
         <SelectField
-          label="Mode"
+          label={t('formMode')}
           value={form.mode}
-          options={EXERCISE_MODE_OPTIONS}
+          options={exerciseModeOptions(t)}
           onChange={(value) => onChange({ mode: value as ExerciseMode })}
           error={errors.mode ?? null}
           disabled={locked || busy !== null}
           testID="exercise-bank-generate-mode"
         />
         <Field
-          label="Number of questions"
+          label={t('numberOfQuestions')}
           value={form.count}
           onChangeText={(value) => onChange({ count: value })}
           error={countError ?? errors.count ?? null}
-          description={`Enter a whole number between ${EXERCISE_GENERATION_COUNT_MIN} and ${EXERCISE_GENERATION_COUNT_MAX}.`}
+          description={t('countHelp', {
+            min: EXERCISE_GENERATION_COUNT_MIN,
+            max: EXERCISE_GENERATION_COUNT_MAX,
+          })}
           inputMode="numeric"
           editable={!locked && busy === null}
           testID="exercise-bank-generate-count"
         />
         <Switch
-          label="One-off only"
-          description="Deliver one question without adding it to the reusable bank."
+          label={t('oneOffOnly')}
+          description={t('oneOffHelp')}
           checked={form.oneOff}
           onCheckedChange={(checked) => onChange({ oneOff: checked })}
           disabled={locked || busy !== null}
           testID="exercise-bank-generate-one-off"
         />
         <Checkbox
-          label="Allow model generation"
-          description="Uses the selected model and may spend provider budget."
+          label={t('allowModelGeneration')}
+          description={t('allowModelGenerationHelp')}
           checked={consent}
           onCheckedChange={onConsentChange}
           disabled={locked || busy !== null || blocked}
@@ -873,7 +886,7 @@ function GenerateView({
             disabled={!canSubmit && busy !== 'generate'}
             testID="exercise-bank-generate-submit"
           >
-            Generate questions
+            {t('generateQuestions')}
           </Button>
         </Inline>
       </Stack>
@@ -904,6 +917,7 @@ function JobView({
   onRestartGeneration,
   onBack,
 }: JobViewProps) {
+  const t = useMessages();
   const actionsDisabled = locked || busy !== null;
   if (job === null) {
     return (
@@ -911,11 +925,11 @@ function JobView({
         <Stack gap={3}>
           <Inline>
             <Button variant="quiet" size="sm" onPress={onBack} testID="exercise-bank-back">
-              Back
+              {t('backAction')}
             </Button>
           </Inline>
-          <Text variant="sectionTitle">Generation job</Text>
-          <Text muted>No generation job yet.</Text>
+          <Text variant="sectionTitle">{t('generationJobTitle')}</Text>
+          <Text muted>{t('noGenerationJob')}</Text>
         </Stack>
       </View>
     );
@@ -931,28 +945,28 @@ function JobView({
       <Stack gap={3}>
         <Inline>
           <Button variant="quiet" size="sm" onPress={onBack} testID="exercise-bank-back">
-            Back
+            {t('backAction')}
           </Button>
         </Inline>
-        <Text variant="sectionTitle">Generation job</Text>
+        <Text variant="sectionTitle">{t('generationJobTitle')}</Text>
         <Inline gap={2}>
           <StatusBadge
-            label={exerciseJobStatusLabel(job.status)}
+            label={exerciseJobStatusLabel(job.status, t)}
             tone={exerciseJobStatusBadgeTone(job.status)}
           />
           <View testID="exercise-bank-job-status">
-            <Text>{`Job status: ${exerciseJobStatusLabel(job.status)}`}</Text>
+            <Text>{t('jobStatusLine', { status: exerciseJobStatusLabel(job.status, t) })}</Text>
           </View>
         </Inline>
         <Text variant="caption" muted>
-          {job.oneOff ? 'One-off question' : 'Reusable bank questions'}
+          {t(job.oneOff ? 'oneOffQuestion' : 'reusableBankQuestions')}
         </Text>
         {job.notice !== undefined && job.notice.trim().length > 0 ? (
-          <Alert title="Question bank notice" message={boundedExerciseNotice(job.notice)} />
+          <Alert title={t('questionBankNotice')} message={boundedExerciseNotice(job.notice)} />
         ) : null}
         {pins.length > 0 ? (
           <Stack gap={2}>
-            <Text variant="label">{`Ready questions: ${pins.length}`}</Text>
+            <Text variant="label">{t('readyQuestions', { count: pins.length })}</Text>
             {job.oneOff ? (
               <Inline gap={2}>
                 {pins.map((pin, index) => (
@@ -965,7 +979,9 @@ function JobView({
                     disabled={actionsDisabled && busy !== 'start'}
                     testID={`exercise-bank-open-question-${index + 1}`}
                   >
-                    {pins.length === 1 ? 'Open question' : `Open question ${index + 1}`}
+                    {pins.length === 1
+                      ? t('openQuestion')
+                      : t('openQuestionNumbered', { index: index + 1 })}
                   </Button>
                 ))}
               </Inline>
@@ -973,7 +989,7 @@ function JobView({
           </Stack>
         ) : null}
         {job.status === 'ready' && job.oneOff && pins.length === 0 ? (
-          <Text muted>Check status to load the ready question.</Text>
+          <Text muted>{t('checkStatusLoadReady')}</Text>
         ) : null}
         <Inline gap={2}>
           {canCheck ? (
@@ -985,7 +1001,7 @@ function JobView({
               disabled={actionsDisabled && busy !== 'job'}
               testID="exercise-bank-check-status"
             >
-              Check status
+              {t('checkStatusAction')}
             </Button>
           ) : null}
           {canCancel ? (
@@ -997,7 +1013,7 @@ function JobView({
               disabled={actionsDisabled && busy !== 'cancelJob'}
               testID="exercise-bank-cancel-job"
             >
-              Cancel job
+              {t('cancelJobAction')}
             </Button>
           ) : null}
           {canReview ? (
@@ -1008,7 +1024,7 @@ function JobView({
               disabled={actionsDisabled && busy !== 'list'}
               testID="exercise-bank-review-questions"
             >
-              Review questions
+              {t('reviewQuestions')}
             </Button>
           ) : null}
           {canRestart ? (
@@ -1019,7 +1035,7 @@ function JobView({
               disabled={actionsDisabled}
               testID="exercise-bank-restart-generation"
             >
-              Restart generation
+              {t('restartGeneration')}
             </Button>
           ) : null}
         </Inline>
@@ -1047,10 +1063,11 @@ function PracticeView({
   onStart,
   onCancel,
 }: PracticeViewProps) {
+  const t = useMessages();
   const actionsDisabled = locked || busy !== null;
   const modeOptions: readonly SelectOption[] = [
-    { label: 'Any mode', value: '' },
-    ...EXERCISE_MODE_OPTIONS,
+    { label: t('anyMode'), value: '' },
+    ...exerciseModeOptions(t),
   ];
   return (
     <View testID="exercise-bank-practice-view">
@@ -1063,12 +1080,12 @@ function PracticeView({
             disabled={busy !== null}
             testID="exercise-bank-practice-cancel"
           >
-            Cancel
+            {t('cancel')}
           </Button>
         </Inline>
-        <Text variant="sectionTitle">Practice</Text>
+        <Text variant="sectionTitle">{t('practiceAction')}</Text>
         <SelectField
-          label="Concept scope"
+          label={t('conceptScope')}
           value={form.conceptId}
           options={conceptOptions}
           onChange={(value) => onChange({ conceptId: value })}
@@ -1076,7 +1093,7 @@ function PracticeView({
           testID="exercise-bank-practice-concept"
         />
         <SelectField
-          label="Mode scope"
+          label={t('modeScope')}
           value={form.mode}
           options={modeOptions}
           onChange={(value) => onChange({ mode: value as '' | ExerciseMode })}
@@ -1084,8 +1101,8 @@ function PracticeView({
           testID="exercise-bank-practice-mode"
         />
         <Switch
-          label="Allow repeating seen questions"
-          description="Off selects unseen questions first."
+          label={t('allowRepeatingSeen')}
+          description={t('repeatHelp')}
           checked={form.repeat}
           onCheckedChange={(checked) => onChange({ repeat: checked })}
           disabled={actionsDisabled}
@@ -1098,7 +1115,7 @@ function PracticeView({
             disabled={locked || (busy !== null && busy !== 'start')}
             testID="exercise-bank-start-practice"
           >
-            Start practice
+            {t('startPractice')}
           </Button>
           <Button
             variant="outline"
@@ -1107,7 +1124,7 @@ function PracticeView({
             disabled={locked || (busy !== null && busy !== 'start-guided')}
             testID="exercise-bank-start-guided"
           >
-            Start guided practice
+            {t('startGuidedPractice')}
           </Button>
         </Inline>
       </Stack>
@@ -1138,6 +1155,7 @@ function TestView({
   onSubmit,
   onCancel,
 }: TestViewProps) {
+  const t = useMessages();
   const actionsDisabled = locked || busy !== null;
   return (
     <View testID="exercise-bank-test-view">
@@ -1150,22 +1168,25 @@ function TestView({
             disabled={busy !== null}
             testID="exercise-bank-test-cancel"
           >
-            Cancel
+            {t('cancel')}
           </Button>
         </Inline>
-        <Text variant="sectionTitle">Start test</Text>
+        <Text variant="sectionTitle">{t('startTest')}</Text>
         <Field
-          label="Number of questions"
+          label={t('numberOfQuestions')}
           value={form.count}
           onChangeText={(value) => onChange({ count: value })}
           error={countError}
-          description={`Enter a whole number between ${EXERCISE_TEST_COUNT_MIN} and ${EXERCISE_TEST_COUNT_MAX}.`}
+          description={t('countHelp', {
+            min: EXERCISE_TEST_COUNT_MIN,
+            max: EXERCISE_TEST_COUNT_MAX,
+          })}
           inputMode="numeric"
           editable={!actionsDisabled}
           testID="exercise-bank-test-count"
         />
         <SelectField
-          label="Concept scope"
+          label={t('conceptScope')}
           value={form.conceptId}
           options={conceptOptions}
           onChange={(value) => onChange({ conceptId: value })}
@@ -1173,8 +1194,8 @@ function TestView({
           testID="exercise-bank-test-concept"
         />
         <Switch
-          label="Allow repeating seen questions"
-          description="Off selects unseen questions first."
+          label={t('allowRepeatingSeen')}
+          description={t('repeatHelp')}
           checked={form.repeat}
           onCheckedChange={(checked) => onChange({ repeat: checked })}
           disabled={actionsDisabled}
@@ -1192,7 +1213,7 @@ function TestView({
             disabled={locked || (busy !== null && busy !== 'test')}
             testID="exercise-bank-test-submit"
           >
-            Start test
+            {t('startTest')}
           </Button>
         </Inline>
       </Stack>
@@ -1203,6 +1224,7 @@ function TestView({
 export const ExerciseBankPanel = observer(function ExerciseBankPanel({
   sessionId,
 }: ExerciseBankPanelProps) {
+  const t = useMessages();
   const model = useShellModel();
   const learning = useLearningConnection();
   const router = useRouter();
@@ -1249,13 +1271,13 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
 
   const conceptOptions = useMemo<readonly SelectOption[]>(
     () => [
-      { label: 'Any concept', value: '' },
+      { label: t('anyConcept'), value: '' },
       ...learning.graph.map((concept) => ({
         label: concept.title.trim() || concept.id,
         value: concept.id,
       })),
     ],
-    [learning.graph],
+    [learning.graph, t],
   );
   const requiredConceptOptions = useMemo<readonly SelectOption[]>(
     () => conceptOptions.filter((option) => option.value !== ''),
@@ -1276,7 +1298,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
   const modelLabel =
     model.modelCatalog.find((option) => option.id === modelId)?.label ??
     modelId ??
-    'No model selected';
+    t('noModelSelected');
   const tutorEnabled = model.tutorEnabledForSelection(model.activeModelSelection);
   const tutorLoading = model.tutorAccessLoadingFor(modelId);
 
@@ -1362,7 +1384,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     if (result.job !== undefined) setJob(result.job);
     if (result.notice !== undefined && result.notice.trim().length > 0) {
       setNotice({
-        title: 'Question bank notice',
+        title: t('questionBankNotice'),
         message: boundedExerciseNotice(result.notice),
       });
     }
@@ -1463,7 +1485,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       return;
     }
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     }
   }
 
@@ -1484,7 +1506,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       return;
     }
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     }
   }
 
@@ -1502,7 +1524,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     );
     if (!result) return;
     if (result.preview === undefined) {
-      setError('The daemon did not return the question preview.');
+      setError(t('daemonNoPreview'));
       return;
     }
     setDetail({ ...result.preview, exposed: true });
@@ -1512,7 +1534,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       ),
     );
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     }
     setError(null);
     setConfirmRetire(false);
@@ -1536,13 +1558,8 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     setConfirmRetire(false);
     setView('browse');
     setNotice({
-      title: promoting ? 'Question promoted to bank' : 'Question approved',
-      message: serverNoticeText(
-        result,
-        promoting
-          ? 'The question is now reusable from your question bank.'
-          : 'The question is now in your question bank.',
-      ),
+      title: t(promoting ? 'questionPromoted' : 'questionApproved'),
+      message: serverNoticeText(result, t(promoting ? 'questionReusable' : 'questionInBank')),
     });
     refreshQuestions();
   }
@@ -1563,8 +1580,8 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     setConfirmRetire(false);
     setView('browse');
     setNotice({
-      title: 'Question retired',
-      message: serverNoticeText(result, 'The question is no longer offered for practice.'),
+      title: t('questionRetired'),
+      message: serverNoticeText(result, t('questionNoLongerOffered')),
     });
     refreshQuestions();
   }
@@ -1608,9 +1625,11 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     const editing = editingPin;
     const form = editing !== null ? editDraft : newDraft;
     if (form === null) return;
-    const validation = validateExerciseForm(form, {
-      requireSource: editing !== null && requireSource,
-    });
+    const validation = validateExerciseForm(
+      form,
+      { requireSource: editing !== null && requireSource },
+      t,
+    );
     if (validation.draft === null) {
       setFormErrors(validation.errors);
       setNotice(null);
@@ -1629,14 +1648,14 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       setEditingPin(null);
       setEditDraft(null);
       setNotice({
-        title: 'Question updated',
-        message: serverNoticeText(result, 'The question is in your question bank.'),
+        title: t('questionUpdated'),
+        message: serverNoticeText(result, t('questionInBank')),
       });
     } else {
       setNewDraft(emptyExerciseForm());
       setNotice({
-        title: 'Question saved',
-        message: serverNoticeText(result, 'The question is in your question bank.'),
+        title: t('questionSaved'),
+        message: serverNoticeText(result, t('questionInBank')),
       });
     }
     setView('browse');
@@ -1654,7 +1673,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     });
   }
 
-  const generateCount = parseGenerationCount(generateForm.count, generateForm.oneOff);
+  const generateCount = parseGenerationCount(generateForm.count, generateForm.oneOff, t);
   const generateCountError =
     generateForm.count.trim().length === 0 || generateCount.error !== null
       ? generateCount.error
@@ -1662,9 +1681,9 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
 
   async function submitGeneration(): Promise<void> {
     if (!generateConsent || !tutorEnabled || modelId === undefined) return;
-    const count = parseGenerationCount(generateForm.count, generateForm.oneOff);
+    const count = parseGenerationCount(generateForm.count, generateForm.oneOff, t);
     const errors: GenerateFormErrors = {};
-    if (generateForm.conceptId.trim().length === 0) errors.conceptId = 'Choose a concept.';
+    if (generateForm.conceptId.trim().length === 0) errors.conceptId = t('chooseConceptError');
     if (count.error !== null) errors.count = count.error;
     if (Object.keys(errors).length > 0 || count.value === null) {
       setGenerateErrors(errors);
@@ -1690,7 +1709,10 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     if (result.job !== undefined) {
       setJob(result.job);
       if (result.notice !== undefined && result.notice.trim().length > 0) {
-        setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+        setNotice({
+          title: t('questionBankNotice'),
+          message: boundedExerciseNotice(result.notice),
+        });
       } else {
         setNotice(null);
       }
@@ -1699,9 +1721,9 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       return;
     }
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     } else {
-      setError('The daemon did not return a generation job.');
+      setError(t('daemonNoJob'));
     }
   }
 
@@ -1719,7 +1741,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
     if (!result) return;
     if (result.job !== undefined) setJob(result.job);
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     }
   }
 
@@ -1741,7 +1763,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       setJob({ ...job, status: 'cancelled' });
     }
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     }
   }
 
@@ -1778,16 +1800,16 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       return;
     }
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     }
   }
 
   async function startTest(): Promise<void> {
-    const parsed = parseTestCount(testForm.count);
+    const parsed = parseTestCount(testForm.count, t);
     if (parsed.error !== null || parsed.value === null) {
       setTestError(
         parsed.error ??
-          `Enter a whole number between ${EXERCISE_TEST_COUNT_MIN} and ${EXERCISE_TEST_COUNT_MAX}.`,
+          t('countHelp', { min: EXERCISE_TEST_COUNT_MIN, max: EXERCISE_TEST_COUNT_MAX }),
       );
       return;
     }
@@ -1810,7 +1832,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
       return;
     }
     if (result.notice !== undefined && result.notice.trim().length > 0) {
-      setNotice({ title: 'Question bank notice', message: boundedExerciseNotice(result.notice) });
+      setNotice({ title: t('questionBankNotice'), message: boundedExerciseNotice(result.notice) });
     }
   }
 
@@ -1934,6 +1956,7 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
             testForm.count,
             testForm.conceptId.length > 0 ? conceptTitle(testForm.conceptId) : null,
             testForm.repeat,
+            t,
           )}
           conceptOptions={conceptOptions}
           busy={busy}
@@ -1976,21 +1999,32 @@ export const ExerciseBankPanel = observer(function ExerciseBankPanel({
   return (
     <View testID="exercise-bank-root">
       <Inline gap={2}>
-        <Button variant="outline" size="sm" onPress={openPanel} testID="exercise-bank-trigger">
-          Question bank
+        <Button
+          variant="outline"
+          size="sm"
+          onPress={openPanel}
+          testID="exercise-bank-trigger"
+          hint={t('bankHint')}
+        >
+          {t('bank')}
         </Button>
       </Inline>
-      <AdaptiveModalSheet open={open} title="Question bank" onClose={closePanel}>
+      <AdaptiveModalSheet
+        open={open}
+        title={t('bank')}
+        subtitle={t('bankHint')}
+        onClose={closePanel}
+      >
         <View testID="exercise-bank-panel">
           <Stack gap={3}>
             {!ready ? (
               <Alert
-                title="Question bank unavailable"
-                message="Reconnect to the daemon to use the question bank."
+                title={t('questionBankUnavailable')}
+                message={t('questionBankUnavailableMessage')}
               />
             ) : null}
             {notice !== null ? <Alert title={notice.title} message={notice.message} /> : null}
-            {error !== null ? <Alert title="Question bank error" message={error} /> : null}
+            {error !== null ? <Alert title={t('questionBankError')} message={error} /> : null}
             {renderContent()}
           </Stack>
         </View>

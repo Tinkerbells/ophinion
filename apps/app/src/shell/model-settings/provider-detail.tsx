@@ -20,6 +20,7 @@ import {
   StatusBadge,
   Switch,
   Text,
+  useMessages,
 } from '@ophinion/ui';
 
 import type { LlmProviderCatalogView, LlmSettingsModel } from '../../llm/model';
@@ -55,9 +56,10 @@ export const ProviderDetail = observer(function ProviderDetail({
   const [removeOpen, setRemoveOpen] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
+  const t = useMessages();
 
-  const status = providerStatusPresentation(view.enabled ? view.status : 'disabled');
-  const freshness = providerFreshnessPresentation(view);
+  const status = providerStatusPresentation(view.enabled ? view.status : 'disabled', t);
+  const freshness = providerFreshnessPresentation(view, Date.now(), t);
   const canMutate = view.canMutate && !view.readOnly;
   const diagnostics = uniqueMessages([
     view.diagnostic,
@@ -89,45 +91,46 @@ export const ProviderDetail = observer(function ProviderDetail({
         <Text variant="sectionTitle">{view.label}</Text>
         <Inline gap={2}>
           <StatusBadge label={status.label} tone={status.tone} />
-          {view.readOnly ? <StatusBadge label="Read only" tone="warning" /> : null}
+          {view.readOnly ? <StatusBadge label={t('readOnlyBadge')} tone="warning" /> : null}
           {freshness.badges.map((badge) => (
             <StatusBadge key={badge.label} label={badge.label} tone={badge.tone} />
           ))}
         </Inline>
         <Text variant="caption" muted>
-          {`Type: ${view.typeLabel ?? view.config.type} (${view.config.type}) · ID: ${view.configId}`}
+          {t('providerTypeMeta', {
+            type: view.typeLabel ?? view.config.type,
+            typeId: view.config.type,
+            id: view.configId,
+          })}
         </Text>
         <Text variant="caption" muted>
           {`${freshness.checkedLabel}. ${freshness.detail}`}
         </Text>
         {view.updatedAt !== null ? (
           <Text variant="caption" muted>
-            {`Configuration updated: ${view.updatedAt}`}
+            {t('configUpdated', { date: view.updatedAt })}
           </Text>
         ) : null}
       </Stack>
 
       {view.readOnly ? (
-        <Alert
-          title="Unknown provider type"
-          message="This configuration uses a provider type that is not available in this app. It is shown read-only and cannot be edited through a guessed form."
-        />
+        <Alert title={t('unknownProviderTypeTitle')} message={t('unknownProviderTypeMessage')} />
       ) : null}
       {diagnosticMessage !== null ? (
         <Alert
-          title={view.status === 'ready' ? 'Provider diagnostic' : status.label}
+          title={view.status === 'ready' ? t('providerDiagnostic') : status.label}
           message={diagnosticMessage}
         />
       ) : null}
       {llm.providerActionError !== null ? (
-        <Alert title="Provider change not applied" message={llm.providerActionError} />
+        <Alert title={t('providerChangeNotApplied')} message={llm.providerActionError} />
       ) : null}
 
-      <Section title="Provider controls">
+      <Section title={t('providerControls')}>
         <Stack gap={3}>
           <Switch
-            label="Enabled"
-            description="Disabled providers stay configured but their models are unavailable in chat."
+            label={t('enabledLabel')}
+            description={t('enabledDescription')}
             checked={view.enabled}
             onCheckedChange={(enabled) => void llm.setProviderEnabled(view.configId, enabled)}
             disabled={!canMutate || view.busy || llm.providerSaving}
@@ -138,7 +141,7 @@ export const ProviderDetail = observer(function ProviderDetail({
               onPress={() => setEditOpen(true)}
               disabled={!canMutate || view.busy}
             >
-              Edit
+              {t('editAction')}
             </Button>
             <Button
               variant="outline"
@@ -146,7 +149,7 @@ export const ProviderDetail = observer(function ProviderDetail({
               busy={view.testing}
               disabled={!view.canMutate || view.busy}
             >
-              Test
+              {t('testAction')}
             </Button>
             <Button
               variant="quiet"
@@ -156,20 +159,19 @@ export const ProviderDetail = observer(function ProviderDetail({
               }}
               disabled={!canMutate || view.busy}
             >
-              Remove provider
+              {t('removeProvider')}
             </Button>
           </Inline>
           <Text variant="caption" muted>
-            Test and refresh probe the provider. Ophinion does not install executables or start
-            sign-in flows.
+            {t('providerTestHelp')}
           </Text>
         </Stack>
       </Section>
 
       {view.readOnly ? (
-        <Section title="Configuration">
+        <Section title={t('configurationSection')}>
           {configurationEntries.length === 0 ? (
-            <Text muted>No editable settings are recorded for this provider.</Text>
+            <Text muted>{t('noEditableSettings')}</Text>
           ) : (
             <Stack gap={2}>
               {configurationEntries.map(([key, value]) => (
@@ -195,26 +197,24 @@ export const ProviderDetail = observer(function ProviderDetail({
 
       <AdaptiveModalSheet
         open={removeOpen}
-        title="Remove provider"
+        title={t('removeProvider')}
         onClose={() => setRemoveOpen(false)}
         dismissible={!removing}
         footer={
           <Inline gap={2}>
             <Button variant="quiet" onPress={() => setRemoveOpen(false)} disabled={removing}>
-              Cancel
+              {t('cancel')}
             </Button>
             <Button onPress={() => void confirmRemove()} busy={removing} disabled={removing}>
-              Remove provider
+              {t('removeProvider')}
             </Button>
           </Inline>
         }
       >
         <Stack gap={3}>
-          <Text>
-            {`Remove ${view.label}? This deletes its configuration and secrets. Saved chat transcripts remain in history. Choose another model to continue chats that used this provider.`}
-          </Text>
+          <Text>{t('removeProviderBody', { label: view.label })}</Text>
           {removeError !== null ? (
-            <Alert title="Provider was not removed" message={removeError} />
+            <Alert title={t('providerNotRemoved')} message={removeError} />
           ) : null}
         </Stack>
       </AdaptiveModalSheet>

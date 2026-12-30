@@ -1,6 +1,7 @@
 // New file (not derived from Paseo): pure connection status copy shared by learning screens.
 
 import type { StatusBadgeTone } from '@ophinion/ui';
+import { englishTranslate, type Translate } from '@ophinion/ui/messages';
 import type { PracticeConnectionStatus } from '../practice/connection';
 
 export interface ConnectionPresentation {
@@ -8,18 +9,21 @@ export interface ConnectionPresentation {
   readonly tone: StatusBadgeTone | undefined;
 }
 
-export function connectionPresentation(status: PracticeConnectionStatus): ConnectionPresentation {
+export function connectionPresentation(
+  status: PracticeConnectionStatus,
+  t: Translate = englishTranslate,
+): ConnectionPresentation {
   switch (status) {
     case 'connecting':
-      return { label: 'Connecting', tone: 'warning' };
+      return { label: t('connecting'), tone: 'warning' };
     case 'ready':
-      return { label: 'Connected', tone: 'success' };
+      return { label: t('connected'), tone: 'success' };
     case 'reconnecting':
-      return { label: 'Reconnecting', tone: 'warning' };
+      return { label: t('reconnecting'), tone: 'warning' };
     case 'error':
-      return { label: 'Connection failed', tone: 'danger' };
+      return { label: t('failed'), tone: 'danger' };
     default:
-      return { label: 'Disconnected', tone: undefined };
+      return { label: t('disconnected'), tone: undefined };
   }
 }
 
@@ -35,6 +39,7 @@ export interface DesktopConnectionView {
 export function desktopConnectionPresentation(
   status: PracticeConnectionStatus,
   error: string | null,
+  t: Translate = englishTranslate,
 ): DesktopConnectionView {
   const empty = {
     loadingLabel: null,
@@ -45,24 +50,24 @@ export function desktopConnectionPresentation(
   } as const;
   switch (status) {
     case 'connecting':
-      return { ...empty, loadingLabel: 'Starting the local daemon connection' };
+      return { ...empty, loadingLabel: t('startingLocalDaemon') };
     case 'reconnecting':
       return {
         ...empty,
-        alertTitle: 'Reconnecting',
-        alertMessage: 'Showing the last confirmed state while reconnecting.',
+        alertTitle: t('reconnecting'),
+        alertMessage: t('lastConfirmedReconnecting'),
       };
     case 'error':
       return {
         ...empty,
-        alertTitle: 'Daemon unavailable',
-        alertMessage: error ?? 'The local daemon could not be connected.',
+        alertTitle: t('daemonUnavailable'),
+        alertMessage: error ?? t('localDaemonCouldNotConnect'),
       };
     case 'disconnected':
       return {
         ...empty,
-        emptyTitle: 'Local daemon unavailable',
-        emptyMessage: 'The desktop host did not provide a daemon connection.',
+        emptyTitle: t('localDaemonUnavailable'),
+        emptyMessage: t('desktopNoDaemonConnection'),
       };
     case 'ready':
       return empty;

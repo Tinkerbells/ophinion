@@ -14,6 +14,7 @@ import { View } from 'react-native';
 import Svg, { Circle } from 'react-native-svg';
 
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import type { Colors } from '../../../tokens';
 import { PressHighlight } from '../controls/button';
@@ -90,6 +91,7 @@ function ContextRing({
 /** Pointer users can inspect usage without leaving the composer. */
 export function ModelContext({ contextWindow, usedTokens }: ModelContextProps) {
   const colors = useTheme();
+  const t = useMessages();
   const { smallHeight, touch } = useLayout();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const root = useRef<View>(null);
@@ -126,20 +128,23 @@ export function ModelContext({ contextWindow, usedTokens }: ModelContextProps) {
   const tone = percentage === null ? 'default' : contextUsageTone(percentage);
   const accessibilityLabel =
     roundedPercentage === null
-      ? 'Context window: No context data'
-      : `Context window ${roundedPercentage}% used`;
+      ? t('contextNoDataLabel')
+      : t('contextUsedLabel', { percent: roundedPercentage });
 
   const details = (
     <View className="gap-2">
       {hasUsage ? (
         <>
-          <Text variant="label">{`${roundedPercentage}% used`}</Text>
+          <Text variant="label">{t('contextPercentUsed', { percent: roundedPercentage })}</Text>
           <Text variant="caption" muted>
-            {`${formatTokenCount(usedTokens)} / ${formatTokenCount(contextWindow)} tokens`}
+            {t('contextTokens', {
+              used: formatTokenCount(usedTokens),
+              total: formatTokenCount(contextWindow),
+            })}
           </Text>
         </>
       ) : (
-        <Text muted>No context data</Text>
+        <Text muted>{t('noContextData')}</Text>
       )}
     </View>
   );
@@ -171,7 +176,7 @@ export function ModelContext({ contextWindow, usedTokens }: ModelContextProps) {
       {touch && (
         <AdaptiveModalSheet
           open={detailsOpen}
-          title="Context window"
+          title={t('contextWindow')}
           onClose={() => setDetailsOpen(false)}
         >
           {details}
@@ -180,7 +185,7 @@ export function ModelContext({ contextWindow, usedTokens }: ModelContextProps) {
       {!touch && card.present && (
         <AnimatedView
           role="dialog"
-          accessibilityLabel="Context window"
+          accessibilityLabel={t('contextWindow')}
           aria-hidden={!detailsOpen}
           style={[
             {
@@ -197,7 +202,7 @@ export function ModelContext({ contextWindow, usedTokens }: ModelContextProps) {
           ]}
         >
           <View className="gap-2 rounded-lg border border-border bg-surface1 p-3">
-            <Text variant="title">Context window</Text>
+            <Text variant="title">{t('contextWindow')}</Text>
             {details}
           </View>
         </AnimatedView>

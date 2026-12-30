@@ -22,6 +22,7 @@ import {
   Switch,
   Text,
   type FieldInputHandle,
+  useMessages,
 } from '@ophinion/ui';
 import type { ProviderConfigField } from '@ophinion/protocol/llm';
 
@@ -59,6 +60,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
   onClose,
   onSaved,
 }: ProviderFormSheetProps) {
+  const t = useMessages();
   const [draft, setDraft] = useState<ProviderFormDraft>(() => initialProviderFormDraft(null, null));
   const [fieldErrors, setFieldErrors] = useState<Readonly<Record<string, string>>>(EMPTY_ERRORS);
   const [formMessage, setFormMessage] = useState<string | null>(null);
@@ -170,15 +172,18 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
     if (disabled) return;
     setFormMessage(null);
     setSecretError(null);
-    const built = buildProviderFormConfig({
-      draft,
-      metadata: activeMetadata,
-      existing: mode === 'edit' ? (existing?.config ?? null) : null,
-      secretPresence,
-    });
+    const built = buildProviderFormConfig(
+      {
+        draft,
+        metadata: activeMetadata,
+        existing: mode === 'edit' ? (existing?.config ?? null) : null,
+        secretPresence,
+      },
+      t,
+    );
     if (Object.keys(built.fieldErrors).length > 0) {
       setFieldErrors(built.fieldErrors);
-      setFormMessage('Check the highlighted fields and try again.');
+      setFormMessage(t('checkFields'));
       focusInvalid(built.fieldErrors);
       return;
     }
@@ -193,11 +198,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
       if (!saved.ok) {
         const errors = saved.fieldErrors;
         setFieldErrors(errors);
-        setFormMessage(
-          Object.keys(errors).length > 0
-            ? 'Check the highlighted fields and try again.'
-            : saved.message,
-        );
+        setFormMessage(Object.keys(errors).length > 0 ? t('checkFields') : saved.message);
         if (Object.keys(errors).length > 0) focusInvalid(errors);
         return;
       }
@@ -210,9 +211,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
         if (!result.ok) {
           const errors = { [`settings.${field.key}`]: result.message };
           setFieldErrors(errors);
-          setSecretError(
-            `The provider was saved, but the secret could not be updated. ${result.message}`,
-          );
+          setSecretError(t('secretSaveFailed', { message: result.message }));
           setFormMessage(null);
           focusInvalid(errors);
           return;
@@ -229,7 +228,10 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
     const present = mode === 'edit' && existing !== null && secretPresence[field.key] === true;
     return (
       <Inline gap={2}>
-        <StatusBadge label={present ? 'Saved' : 'Not set'} tone={present ? 'success' : undefined} />
+        <StatusBadge
+          label={t(present ? 'savedStatus' : 'notSetStatus')}
+          tone={present ? 'success' : undefined}
+        />
         {present && mode === 'edit' && existing !== null ? (
           <Button
             size="sm"
@@ -238,7 +240,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
             busy={secretBusy === field.key}
             disabled={saving || llm.secretSaving || secretBusy !== null}
           >
-            Clear
+            {t('clearAction')}
           </Button>
         ) : null}
       </Inline>
@@ -253,7 +255,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
     const next = visibleFields[nextIndex];
     const submit = () =>
       next ? focusLater(fieldRefs.current[`settings.${next.key}`]) : void save();
-    const description = formatFieldDescription(field);
+    const description = formatFieldDescription(field, t);
     const error = fieldErrors[path] ?? null;
     const ref = (node: FieldInputHandle | null) => {
       fieldRefs.current[path] = node;
@@ -269,11 +271,11 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           value={draft.secrets[field.key] ?? ''}
           onChangeText={(value) => updateSecret(field.key, value)}
           error={error}
-          placeholder={
+          placeholder={t(
             mode === 'edit' && secretPresence[field.key] === true
-              ? 'Enter a new value to replace the saved secret'
-              : 'Enter secret value'
-          }
+              ? 'secretReplacePlaceholder'
+              : 'secretEnterPlaceholder',
+          )}
           inputRef={ref}
           returnKeyType={next ? 'next' : 'done'}
           onSubmitEditing={submit}
@@ -361,27 +363,27 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
     );
   }
 
-  const title = mode === 'create' ? 'Add provider' : 'Edit provider';
+  const title = t(mode === 'create' ? 'addProvider' : 'editProviderTitle');
   const typeLabel = activeMetadata?.label ?? draft.type;
 
   return (
     <AdaptiveModalSheet
       open={open}
       title={title}
-      subtitle={mode === 'edit' ? draft.label || draft.id : 'Configure a built-in provider'}
+      subtitle={mode === 'edit' ? draft.label || draft.id : t('configureBuiltInProvider')}
       onClose={onClose}
       dismissible={!saving}
       footer={
         <Inline gap={2}>
           <Button variant="quiet" onPress={onClose} disabled={saving}>
-            Cancel
+            {t('cancel')}
           </Button>
           <Button
             onPress={() => void save()}
             busy={saving || llm.providerSaving}
             disabled={disabled}
           >
-            {mode === 'create' ? 'Create provider' : 'Save provider'}
+            {t(mode === 'create' ? 'createProvider' : 'saveProvider')}
           </Button>
         </Inline>
       }
@@ -389,17 +391,17 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
       <Stack gap={4}>
         {activeMetadata === null ? (
           <Alert
-            title="Provider type unavailable"
-            message="Provider type metadata could not be loaded. Close this sheet and retry from Models."
+            title={t('providerTypeUnavailable')}
+            message={t('providerTypeUnavailableMessage')}
           />
         ) : null}
         {mode === 'edit' ? (
           <Text variant="caption" muted>
-            {`Type: ${typeLabel} (${draft.type}) · ID: ${draft.id}`}
+            {t('providerTypeMeta', { type: typeLabel, typeId: draft.type, id: draft.id })}
           </Text>
         ) : (
           <SelectField
-            label="Provider type"
+            label={t('providerTypeField')}
             value={draft.type}
             options={llm.providerTypes.map((entry) => ({
               label: entry.label,
@@ -414,8 +416,8 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
         )}
         {mode === 'create' ? (
           <Field
-            label="Configuration id"
-            description="Used in routes and saved configurations."
+            label={t('configurationId')}
+            description={t('configurationIdHelp')}
             value={draft.id}
             onChangeText={(id) => {
               setDraft((current) => ({ ...current, id }));
@@ -438,7 +440,7 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           />
         ) : null}
         <Field
-          label="Provider name"
+          label={t('providerName')}
           value={draft.label}
           onChangeText={(label) => {
             setDraft((current) => ({ ...current, label }));
@@ -460,8 +462,8 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           testID="provider-label"
         />
         <Switch
-          label="Enabled"
-          description="Disabled providers stay configured but their models are unavailable in chat."
+          label={t('enabledLabel')}
+          description={t('enabledDescription')}
           checked={draft.enabled}
           onCheckedChange={(enabled) => {
             setDraft((current) => ({ ...current, enabled }));
@@ -471,8 +473,8 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           testID="provider-enabled"
         />
         <Switch
-          label="Allow provider tools"
-          description="Allow provider-native tools for Tutor. Ordinary chat stays tool-free; Tutor also needs its per-model toggle in Models."
+          label={t('allowProviderTools')}
+          description={t('allowProviderToolsHelp')}
           checked={draft.allowProviderTools}
           onCheckedChange={(allowProviderTools) => {
             setDraft((current) => ({ ...current, allowProviderTools }));
@@ -482,11 +484,11 @@ export const ProviderFormSheet = observer(function ProviderFormSheet({
           testID="provider-allow-tools"
         />
         {activeMetadata !== null && visibleFields.length === 0 ? (
-          <Text muted>This provider type has no additional settings.</Text>
+          <Text muted>{t('noAdditionalSettings')}</Text>
         ) : null}
         {visibleFields.map(renderField)}
-        {secretError ? <Alert title="Secret not updated" message={secretError} /> : null}
-        {formMessage ? <Alert title="Provider not saved" message={formMessage} /> : null}
+        {secretError ? <Alert title={t('secretNotUpdated')} message={secretError} /> : null}
+        {formMessage ? <Alert title={t('providerNotSaved')} message={formMessage} /> : null}
       </Stack>
     </AdaptiveModalSheet>
   );

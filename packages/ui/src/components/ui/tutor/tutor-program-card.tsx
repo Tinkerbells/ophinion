@@ -4,6 +4,7 @@
 import { useState, type ReactNode } from 'react';
 import { View } from 'react-native';
 
+import { localizeMessage, useMessages } from '../../../messages';
 import { Button } from '../controls/button';
 import { Field } from '../controls/field';
 import { Alert, StatusBadge } from '../feedback';
@@ -22,7 +23,7 @@ import {
   PROGRAM_SHOW_MORE_LABEL,
   PROGRAM_STALE_CAPTION,
   PROGRAM_TOKEN_MISSING_CAPTION,
-  TUTOR_PROGRAM_CONCEPT_STATUS_LABELS,
+  TUTOR_PROGRAM_CONCEPT_STATUS_MESSAGES,
   TUTOR_PROGRAM_HEADINGS,
   TUTOR_PROGRAM_STATUS_LABELS,
   TUTOR_PROGRAM_STATUS_TONES,
@@ -78,15 +79,16 @@ function ProgramStatusBadge({
   readonly status: TutorProgramStatus | undefined;
   readonly busy: boolean;
 }) {
+  const t = useMessages();
   return (
     <>
       {status !== undefined ? (
         <StatusBadge
-          label={TUTOR_PROGRAM_STATUS_LABELS[status]}
+          label={t(TUTOR_PROGRAM_STATUS_LABELS[status])}
           tone={TUTOR_PROGRAM_STATUS_TONES[status]}
         />
       ) : null}
-      {busy ? <StatusBadge label="Saving" tone="warning" /> : null}
+      {busy ? <StatusBadge label={t('saving')} tone="warning" /> : null}
     </>
   );
 }
@@ -100,13 +102,14 @@ function ProgramAlerts({
   readonly notice?: StudyNotice | null;
   readonly reason: string | null;
 }) {
+  const t = useMessages();
   return (
     <>
       {error ? <Alert title={error.title} message={error.message} /> : null}
       {notice ? <Alert title={notice.title} message={notice.message} /> : null}
       {reason !== null ? (
         <Text variant="caption" muted>
-          {reason}
+          {localizeMessage(reason, t)}
         </Text>
       ) : null}
     </>
@@ -118,12 +121,13 @@ function ProgramValidationIssues({
 }: {
   readonly diagnostics?: readonly { readonly message: string }[];
 }) {
+  const t = useMessages();
   const issues = diagnostics ?? [];
   if (issues.length === 0) return null;
   const visible = issues.slice(0, MAX_VISIBLE_ISSUES);
   const hidden = issues.length - visible.length;
   return (
-    <Section title="Validation issues">
+    <Section title={t('programValidationIssues')}>
       <Stack gap={1}>
         {visible.map((issue, index) => (
           <Text key={`${index}:${issue.message}`} measure>
@@ -132,7 +136,7 @@ function ProgramValidationIssues({
         ))}
         {hidden > 0 ? (
           <Text variant="caption" muted>
-            {`${hidden} more issue${hidden === 1 ? '' : 's'} not shown.`}
+            {t('moreIssues', { count: hidden })}
           </Text>
         ) : null}
       </Stack>
@@ -159,34 +163,35 @@ function ProgramOffer({
   readonly onGenerate?: () => void;
   readonly onDismiss?: () => void;
 }) {
+  const t = useMessages();
   const goalText = goal.trim();
   return (
-    <ProgramArticle label="Program offer">
+    <ProgramArticle label={t('programArticleOffer')}>
       <ProgramHeading
-        heading={TUTOR_PROGRAM_HEADINGS.offer}
+        heading={t(TUTOR_PROGRAM_HEADINGS.offer)}
         badges={
           <>
-            <StatusBadge label="Program offer" />
-            {busy ? <StatusBadge label="Saving" tone="warning" /> : null}
+            <StatusBadge label={t('programArticleOffer')} />
+            {busy ? <StatusBadge label={t('saving')} tone="warning" /> : null}
           </>
         }
       />
-      <Section title="Goal">
-        <Text measure>{goalText.length > 0 ? goalText : 'No goal provided.'}</Text>
+      <Section title={t('goalSection')}>
+        <Text measure>{goalText.length > 0 ? goalText : t('noGoal')}</Text>
       </Section>
       <Text variant="caption" muted>
-        {PROGRAM_OFFER_NOTE}
+        {t(PROGRAM_OFFER_NOTE)}
       </Text>
       <ProgramAlerts error={error} notice={notice} reason={reason} />
       <Inline gap={2}>
         {onGenerate ? (
           <Button variant="accent" onPress={onGenerate} busy={busy} disabled={locked}>
-            Generate program
+            {t('generateProgram')}
           </Button>
         ) : null}
         {onDismiss ? (
           <Button variant="quiet" onPress={onDismiss}>
-            Dismiss
+            {t('dismissAction')}
           </Button>
         ) : null}
       </Inline>
@@ -217,26 +222,25 @@ function GeneratingProgram({
   readonly notice?: StudyNotice | null;
   readonly onCancel?: (input: TutorProgramMessageInput) => void;
 }) {
+  const t = useMessages();
   const attempts = record?.attempts ?? 0;
   const maxAttempts = record?.maxAttempts ?? 0;
   const showCancel = onCancel !== undefined && generationId.length > 0;
   return (
-    <ProgramArticle label="Program generation">
+    <ProgramArticle label={t('programArticleGeneration')}>
       <ProgramHeading
-        heading={TUTOR_PROGRAM_HEADINGS[status]}
+        heading={t(TUTOR_PROGRAM_HEADINGS[status])}
         badges={<ProgramStatusBadge status={status} busy={busy} />}
       />
       {attempts > 0 && maxAttempts > 0 ? (
-        <Text variant="label">{formatProgramAttempts(attempts, maxAttempts)}</Text>
+        <Text variant="label">{formatProgramAttempts(attempts, maxAttempts, t)}</Text>
       ) : (
         <Text muted measure>
-          {status === 'queued'
-            ? 'Waiting in queue.'
-            : 'Preparing topics, concepts and prerequisites.'}
+          {status === 'queued' ? t('waitingQueue') : t('preparingProgram')}
         </Text>
       )}
       <Text variant="caption" muted>
-        You can keep chatting while the program is prepared.
+        {t('keepChattingDuringProgram')}
       </Text>
       <ProgramAlerts error={error} notice={notice} reason={reason} />
       {showCancel ? (
@@ -246,7 +250,7 @@ function GeneratingProgram({
             onPress={() => onCancel({ messageId, generationId })}
             disabled={locked}
           >
-            Cancel generation
+            {t('cancelGeneration')}
           </Button>
         </Inline>
       ) : null}
@@ -277,22 +281,20 @@ function FailedProgram({
   readonly onRetry?: (input: TutorProgramMessageInput) => void;
   readonly onDismiss?: () => void;
 }) {
+  const t = useMessages();
   const recordedMessage = record?.error?.message.trim() ?? '';
-  const message =
-    recordedMessage.length > 0
-      ? recordedMessage
-      : 'The program could not be generated. Try again or continue studying manually.';
+  const message = recordedMessage.length > 0 ? recordedMessage : t('programFailedFallback');
   const retryAllowed = record?.error?.retryable !== false;
   return (
-    <ProgramArticle label="Program generation">
+    <ProgramArticle label={t('programArticleGeneration')}>
       <ProgramHeading
-        heading={TUTOR_PROGRAM_HEADINGS.failed}
+        heading={t(TUTOR_PROGRAM_HEADINGS.failed)}
         badges={<ProgramStatusBadge status="failed" busy={busy} />}
       />
-      <Alert title="Generation failed" message={message} />
+      <Alert title={t('generationFailed')} message={message} />
       {record && record.attempts > 0 && record.maxAttempts > 0 ? (
         <Text variant="caption" muted>
-          {formatProgramAttempts(record.attempts, record.maxAttempts)}
+          {formatProgramAttempts(record.attempts, record.maxAttempts, t)}
         </Text>
       ) : null}
       <ProgramValidationIssues diagnostics={record?.diagnostics} />
@@ -304,12 +306,12 @@ function FailedProgram({
             onPress={() => onRetry({ messageId, generationId })}
             disabled={locked}
           >
-            Try again
+            {t('retry')}
           </Button>
         ) : null}
         {onDismiss ? (
           <Button variant="quiet" onPress={onDismiss}>
-            Dismiss
+            {t('dismissAction')}
           </Button>
         ) : null}
       </Inline>
@@ -340,14 +342,15 @@ function EndedProgram({
   readonly onRetry?: (input: TutorProgramMessageInput) => void;
   readonly onDismiss?: () => void;
 }) {
+  const t = useMessages();
   return (
-    <ProgramArticle label="Program generation">
+    <ProgramArticle label={t('programArticleGeneration')}>
       <ProgramHeading
-        heading={TUTOR_PROGRAM_HEADINGS[status]}
+        heading={t(TUTOR_PROGRAM_HEADINGS[status])}
         badges={<ProgramStatusBadge status={status} busy={busy} />}
       />
       <Text muted measure>
-        No changes were applied to your graph. You can ask for another program later.
+        {t('noChangesApplied')}
       </Text>
       <ProgramAlerts error={error} notice={notice} reason={reason} />
       <Inline gap={2}>
@@ -357,12 +360,12 @@ function EndedProgram({
             onPress={() => onRetry({ messageId, generationId })}
             disabled={locked}
           >
-            Generate program
+            {t('generateProgram')}
           </Button>
         ) : null}
         {onDismiss ? (
           <Button variant="quiet" onPress={onDismiss}>
-            Dismiss
+            {t('dismissAction')}
           </Button>
         ) : null}
       </Inline>
@@ -383,39 +386,40 @@ function AppliedProgram({
   readonly onCheckLevel?: () => void;
   readonly onOpenGraph?: () => void;
 }) {
+  const t = useMessages();
   const title = record?.document?.program.trim();
   const concepts = record?.document?.concepts.length ?? 0;
   return (
-    <ProgramArticle label="Program applied">
+    <ProgramArticle label={t('programArticleApplied')}>
       <ProgramHeading
-        heading={TUTOR_PROGRAM_HEADINGS.applied}
+        heading={t(TUTOR_PROGRAM_HEADINGS.applied)}
         badges={<ProgramStatusBadge status="applied" busy={busy} />}
       />
-      <Section title="Program summary">
-        <Text variant="large">{title && title.length > 0 ? title : 'Your program is ready.'}</Text>
+      <Section title={t('programSummarySection')}>
+        <Text variant="large">{title && title.length > 0 ? title : t('programReady')}</Text>
         {concepts > 0 ? (
           <Text variant="caption" muted>
-            {`${concepts} concept${concepts === 1 ? '' : 's'} ready.`}
+            {t('conceptsReadyCount', { count: concepts })}
           </Text>
         ) : null}
       </Section>
       <Text muted measure>
-        Your concepts are ready. Start learning or check your level.
+        {t('conceptsReadyText')}
       </Text>
       <Inline gap={2}>
         {onStartLearning ? (
           <Button variant="accent" onPress={onStartLearning} disabled={busy}>
-            Start learning
+            {t('startLearning')}
           </Button>
         ) : null}
         {onCheckLevel ? (
           <Button variant="outline" onPress={onCheckLevel} disabled={busy}>
-            Check my level
+            {t('level')}
           </Button>
         ) : null}
         {onOpenGraph ? (
           <Button variant="quiet" onPress={onOpenGraph} disabled={busy}>
-            Open graph
+            {t('openGraph')}
           </Button>
         ) : null}
       </Inline>
@@ -425,10 +429,11 @@ function AppliedProgram({
 
 function groupConceptsByTopic(
   concepts: readonly TutorProgramConcept[],
+  fallback: string,
 ): readonly { readonly topic: string; readonly concepts: TutorProgramConcept[] }[] {
   const groups: { topic: string; concepts: TutorProgramConcept[] }[] = [];
   for (const concept of concepts) {
-    const topic = concept.topic?.trim() || 'General';
+    const topic = concept.topic?.trim() || fallback;
     const group = groups.find((candidate) => candidate.topic === topic);
     if (group) group.concepts.push(concept);
     else groups.push({ topic, concepts: [concept] });
@@ -459,6 +464,7 @@ function ConceptRow({
   readonly docConcepts: readonly TutorProgramConcept[];
   readonly diff?: TutorProgramDiff;
 }) {
+  const t = useMessages();
   const status = diff?.concepts.find((entry) => entry.id === concept.id)?.status;
   const prerequisites = prerequisiteTitles(concept.prerequisites, docConcepts);
   const description = concept.description?.trim() ?? '';
@@ -468,7 +474,7 @@ function ConceptRow({
         <Text variant="label">{concept.title}</Text>
         {status ? (
           <StatusBadge
-            label={TUTOR_PROGRAM_CONCEPT_STATUS_LABELS[status]}
+            label={t(TUTOR_PROGRAM_CONCEPT_STATUS_MESSAGES[status])}
             tone={conceptStatusTone(status)}
           />
         ) : null}
@@ -476,30 +482,31 @@ function ConceptRow({
       {description.length > 0 ? <Text measure>{description}</Text> : null}
       <Text variant="caption" muted>
         {prerequisites.length > 0
-          ? `Prerequisites: ${prerequisites.join(', ')}`
-          : 'No prerequisites'}
+          ? t('prerequisitesInline', { list: prerequisites.join(', ') })
+          : t('noPrerequisites')}
       </Text>
     </View>
   );
 }
 
 function ProgramConcepts({ record }: { readonly record?: TutorProgramRecord }) {
+  const t = useMessages();
   const concepts = record?.document?.concepts ?? [];
   const [visibleCount, setVisibleCount] = useState(MAX_VISIBLE_CONCEPTS);
   if (concepts.length === 0) {
     return (
-      <Section title="Topics and prerequisites">
+      <Section title={t('topicsAndPrerequisites')}>
         <Text muted measure>
-          No concept preview is available yet. Refresh the program state.
+          {t('noConceptPreview')}
         </Text>
       </Section>
     );
   }
   const visible = concepts.slice(0, visibleCount);
-  const groups = groupConceptsByTopic(visible);
+  const groups = groupConceptsByTopic(visible, t('generalTopic'));
   const hidden = concepts.length - visible.length;
   return (
-    <Section title="Topics and prerequisites">
+    <Section title={t('topicsAndPrerequisites')}>
       <Stack gap={3}>
         {groups.map((group) => (
           <Stack key={group.topic} gap={2}>
@@ -519,7 +526,7 @@ function ProgramConcepts({ record }: { readonly record?: TutorProgramRecord }) {
         {hidden > 0 ? (
           <>
             <Text variant="caption" muted>
-              {formatProgramConceptCount(visible.length, concepts.length)}
+              {formatProgramConceptCount(visible.length, concepts.length, t)}
             </Text>
             <Inline gap={2}>
               <Button
@@ -530,7 +537,7 @@ function ProgramConcepts({ record }: { readonly record?: TutorProgramRecord }) {
                   )
                 }
               >
-                {PROGRAM_SHOW_MORE_LABEL}
+                {t(PROGRAM_SHOW_MORE_LABEL)}
               </Button>
             </Inline>
           </>
@@ -541,43 +548,45 @@ function ProgramConcepts({ record }: { readonly record?: TutorProgramRecord }) {
 }
 
 function ProgramChanges({ record }: { readonly record?: TutorProgramRecord }) {
+  const t = useMessages();
   const diff = record?.diff;
   if (!diff) {
     return (
-      <Section title="Changes to apply">
+      <Section title={t('changesToApply')}>
         <Text muted measure>
-          No change preview is available yet.
+          {t('noChangePreview')}
         </Text>
       </Section>
     );
   }
   const { summary } = diff;
   return (
-    <Section title="Changes to apply">
-      <Text>{formatProgramDiffSummary(summary)}</Text>
+    <Section title={t('changesToApply')}>
+      <Text>{formatProgramDiffSummary(summary, t)}</Text>
     </Section>
   );
 }
 
 function ProgramSummary({ record }: { readonly record?: TutorProgramRecord }) {
+  const t = useMessages();
   const title = record?.document?.program.trim();
   const conceptCount = record?.document?.concepts.length ?? 0;
   const instruction = record?.instruction?.trim() ?? '';
   return (
-    <Section title="Program summary">
-      <Text variant="large">{title && title.length > 0 ? title : 'Proposed program'}</Text>
+    <Section title={t('programSummarySection')}>
+      <Text variant="large">{title && title.length > 0 ? title : t('proposedProgram')}</Text>
       {conceptCount > 0 ? (
         <Text variant="caption" muted>
-          {`${conceptCount} concept${conceptCount === 1 ? '' : 's'}`}
+          {t('conceptCount', { count: conceptCount })}
         </Text>
       ) : (
         <Text variant="caption" muted>
-          Program details are unavailable. Refresh the program state.
+          {t('programDetailsUnavailable')}
         </Text>
       )}
       {instruction.length > 0 ? (
         <Text variant="caption" muted>
-          {`Requested revision: ${instruction}`}
+          {t('requestedRevision', { instruction })}
         </Text>
       ) : null}
     </Section>
@@ -609,53 +618,54 @@ function ProgramReviewDialogs({
   onSubmitRevision,
   onConfirmReject,
 }: ProgramReviewDialogsProps) {
+  const t = useMessages();
   return (
     <>
       <AdaptiveModalSheet
         open={dialog === 'revise'}
-        title="Revise program"
+        title={t('reviseProgram')}
         onClose={onClose}
         footer={
           <Inline gap={2}>
             <Button variant="outline" onPress={onClose} disabled={busy}>
-              Keep program
+              {t('keepProgram')}
             </Button>
             <Button variant="accent" onPress={onSubmitRevision} busy={busy} disabled={locked}>
-              Send revision
+              {t('sendRevision')}
             </Button>
           </Inline>
         }
       >
         <Stack gap={3}>
-          <Text measure>Tell the tutor what to change in the proposed program.</Text>
+          <Text measure>{t('reviseProgramHelp')}</Text>
           <Field
-            label={PROGRAM_REVISION_FIELD_LABEL}
+            label={t(PROGRAM_REVISION_FIELD_LABEL)}
             value={instruction}
             onChangeText={onInstructionChange}
             multiline
             maxLength={4000}
             error={instructionError}
             editable={!locked}
-            placeholder="For example: add a review week and more async debugging practice."
+            placeholder={t('revisionPlaceholder')}
           />
         </Stack>
       </AdaptiveModalSheet>
       <AdaptiveModalSheet
         open={dialog === 'reject'}
-        title={PROGRAM_REJECT_TITLE}
+        title={t(PROGRAM_REJECT_TITLE)}
         onClose={onClose}
         footer={
           <Inline gap={2}>
             <Button variant="outline" onPress={onClose} disabled={busy}>
-              Keep program
+              {t('keepProgram')}
             </Button>
             <Button variant="outline" onPress={onConfirmReject} disabled={locked}>
-              Reject program
+              {t('rejectProgram')}
             </Button>
           </Inline>
         }
       >
-        <Text measure>{PROGRAM_REJECT_MESSAGE}</Text>
+        <Text measure>{t(PROGRAM_REJECT_MESSAGE)}</Text>
       </AdaptiveModalSheet>
     </>
   );
@@ -678,6 +688,7 @@ function ProgramReviewActions({
   onRequestRevision,
   onRequestReject,
 }: ProgramReviewActionsProps) {
+  const t = useMessages();
   const token = reviewToken?.trim() ?? '';
   const hasToken = token.length > 0;
   return (
@@ -690,23 +701,23 @@ function ProgramReviewActions({
             busy={busy}
             disabled={locked || !hasToken}
           >
-            Apply program
+            {t('applyProgram')}
           </Button>
         ) : null}
         {onRequestRevision ? (
           <Button variant="outline" onPress={onRequestRevision} disabled={locked}>
-            Request revision
+            {t('requestRevision')}
           </Button>
         ) : null}
         {onRequestReject ? (
           <Button variant="outline" onPress={onRequestReject} disabled={locked}>
-            Reject
+            {t('rejectShort')}
           </Button>
         ) : null}
       </Inline>
       {!hasToken ? (
         <Text variant="caption" muted>
-          {PROGRAM_TOKEN_MISSING_CAPTION}
+          {t(PROGRAM_TOKEN_MISSING_CAPTION)}
         </Text>
       ) : null}
     </Stack>
@@ -742,6 +753,7 @@ function ReadyProgramReview({
   onRevise,
   onReject,
 }: ReadyProgramReviewProps) {
+  const t = useMessages();
   const [dialog, setDialog] = useState<ProgramDialog>(null);
   const [instruction, setInstruction] = useState('');
   const [instructionError, setInstructionError] = useState<string | null>(null);
@@ -755,7 +767,7 @@ function ReadyProgramReview({
     if (locked) return;
     const trimmed = instruction.trim();
     if (trimmed.length === 0) {
-      setInstructionError(PROGRAM_REVISION_REQUIRED_MESSAGE);
+      setInstructionError(t(PROGRAM_REVISION_REQUIRED_MESSAGE));
       return;
     }
     onRevise?.({ messageId, generationId, instruction: trimmed });
@@ -771,9 +783,9 @@ function ReadyProgramReview({
   }
 
   return (
-    <ProgramArticle label="Program review">
+    <ProgramArticle label={t('programArticleReview')}>
       <ProgramHeading
-        heading={TUTOR_PROGRAM_HEADINGS.ready}
+        heading={t(TUTOR_PROGRAM_HEADINGS.ready)}
         badges={<ProgramStatusBadge status="ready" busy={busy} />}
       />
       <ProgramSummary record={record} />
@@ -948,8 +960,9 @@ export function TutorProgramCard({
   onOpenGraph,
   onDismiss,
 }: TutorProgramCardProps) {
+  const t = useMessages();
   const reason = disabledReason?.trim() ? disabledReason.trim() : null;
-  const reasonText = [reason, staleProgram ? PROGRAM_STALE_CAPTION : null]
+  const reasonText = [reason, staleProgram ? t(PROGRAM_STALE_CAPTION) : null]
     .filter((part): part is string => part !== null)
     .join(' ');
   const effectiveReason = reasonText.length > 0 ? reasonText : null;

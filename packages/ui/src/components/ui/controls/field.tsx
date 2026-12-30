@@ -28,6 +28,7 @@ import SearchIcon from 'lucide-react-native/icons/search';
 import X from 'lucide-react-native/icons/x';
 
 import { useLayout } from '../../../environment';
+import { useLocalizeText } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, spacing } from '../../../tokens';
 import { PressHighlight } from './button';
@@ -174,6 +175,7 @@ function FieldFrame({
   children,
 }: FieldFrameProps) {
   const colors = useTheme();
+  const localize = useLocalizeText();
   const state = frameState(error, focused);
   const motionStyle = useControlMotion({
     hovered: state !== 'rest',
@@ -213,7 +215,7 @@ function FieldFrame({
             <AlertCircle size={metrics.iconSize.sm} color={colors.statusDanger} />
           </View>
           <Text nativeID={errorId} className={fieldErrorTextVariants()}>
-            {error}
+            {localize(error)}
           </Text>
         </View>
       ) : null}

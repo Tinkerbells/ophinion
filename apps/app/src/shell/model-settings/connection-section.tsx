@@ -13,6 +13,8 @@ import {
   StatusBadge,
   Text,
   type FieldInputHandle,
+  localizeMessage,
+  useMessages,
 } from '@ophinion/ui';
 
 import {
@@ -22,6 +24,14 @@ import {
 import type { LlmSettingsModel } from '../../llm/model';
 import { validateLlmConnection } from '../../llm/validation';
 
+const connectionLabels = {
+  ready: 'connected',
+  error: 'failed',
+  disconnected: 'disconnected',
+  connecting: 'connecting',
+  reconnecting: 'reconnecting',
+} as const;
+
 export interface ConnectionSectionProps {
   readonly model: LlmSettingsModel;
 }
@@ -30,12 +40,13 @@ export interface ConnectionSectionProps {
 export const ConnectionSection = observer(function ConnectionSection({
   model,
 }: ConnectionSectionProps) {
+  const t = useMessages();
   const endpointRef = useRef<FieldInputHandle | null>(null);
   const tokenRef = useRef<FieldInputHandle | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [endpointError, setEndpointError] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string | null>(null);
-  const badge = connectionPresentation(model.connectionStatus);
+  const badge = connectionPresentation(model.connectionStatus, t);
   const busy = model.connecting || model.connectionStatus === 'connecting';
   const failure = validationError ?? model.connectError ?? model.connectionError;
 
@@ -69,7 +80,7 @@ export const ConnectionSection = observer(function ConnectionSection({
   }
 
   const desktopView = model.desktop
-    ? desktopConnectionPresentation(model.connectionStatus, failure)
+    ? desktopConnectionPresentation(model.connectionStatus, failure, t)
     : null;
   const needsForm =
     !model.desktop &&
@@ -80,13 +91,17 @@ export const ConnectionSection = observer(function ConnectionSection({
     <Stack gap={3}>
       <Stack gap={2}>
         <Inline gap={2}>
-          <Text variant="sectionTitle">Model configuration</Text>
-          <StatusBadge testID="connection-status" label={badge.label} tone={badge.tone} />
+          <Text variant="sectionTitle">{t('configuration')}</Text>
+          <StatusBadge
+            testID="connection-status"
+            label={t(connectionLabels[model.connectionStatus])}
+            tone={badge.tone}
+          />
           {model.chatAccess === 'missing' ? (
-            <StatusBadge label="Chat access needed" tone="danger" />
+            <StatusBadge label={t('chatNeeded')} tone="danger" />
           ) : null}
           {model.chatAccess === 'allowed' ? (
-            <StatusBadge label="Chat allowed" tone="success" />
+            <StatusBadge label={t('chatAllowed')} tone="success" />
           ) : null}
           {!model.desktop &&
           (model.connectionStatus === 'ready' || model.connectionStatus === 'reconnecting') ? (
@@ -95,13 +110,13 @@ export const ConnectionSection = observer(function ConnectionSection({
               onPress={() => model.disconnect()}
               disabled={model.providerBusy}
             >
-              Disconnect
+              {t('disconnect')}
             </Button>
           ) : null}
         </Inline>
         {needsForm ? (
           <Text variant="label" muted>
-            Connect to your daemon to manage providers and models.
+            {t('connectHelp')}
           </Text>
         ) : null}
       </Stack>
@@ -123,7 +138,7 @@ export const ConnectionSection = observer(function ConnectionSection({
       {needsForm ? (
         <Stack gap={3}>
           <Field
-            label="Daemon endpoint"
+            label={t('endpoint')}
             value={model.endpointDraft}
             onChangeText={(value) => {
               setValidationError(null);
@@ -131,7 +146,7 @@ export const ConnectionSection = observer(function ConnectionSection({
               model.setEndpointDraft(value);
             }}
             placeholder="ws://127.0.0.1:4317"
-            error={endpointError}
+            error={endpointError ? localizeMessage(endpointError, t) : null}
             inputRef={endpointRef}
             autoCapitalize="none"
             autoCorrect={false}
@@ -139,7 +154,7 @@ export const ConnectionSection = observer(function ConnectionSection({
             onSubmitEditing={() => tokenRef.current?.focus()}
           />
           <Field
-            label="Access token"
+            label={t('token')}
             secureTextEntry
             value={model.tokenDraft}
             onChangeText={(value) => {
@@ -147,43 +162,36 @@ export const ConnectionSection = observer(function ConnectionSection({
               setTokenError(null);
               model.setTokenDraft(value);
             }}
-            error={tokenError}
+            error={tokenError ? localizeMessage(tokenError, t) : null}
             inputRef={tokenRef}
             returnKeyType="done"
             onSubmitEditing={connect}
           />
-          {failure ? <Alert title="Connection failed" message={failure} /> : null}
+          {failure ? <Alert title={t('failed')} message={failure} /> : null}
           <Inline gap={2}>
             <Button onPress={connect} busy={busy} disabled={busy || model.providerBusy}>
-              Connect
+              {t('connect')}
             </Button>
           </Inline>
           <Text variant="caption" muted>
-            Loopback ws:// or trusted secure wss:// endpoints only. The token stays in memory for
-            this session.
+            {t('tokenHelp')}
           </Text>
         </Stack>
       ) : null}
 
       {!needsForm && model.connectError && !model.desktop ? (
-        <Alert title="Connection unchanged" message={model.connectError} />
+        <Alert title={t('connectionUnchanged')} message={model.connectError} />
       ) : null}
 
       {!model.desktop && model.connectionStatus === 'reconnecting' ? (
-        <Alert
-          title="Reconnecting"
-          message="Showing the last known providers and catalogs while the connection recovers."
-        />
+        <Alert title={t('reconnecting')} message={t('reconnectHelp')} />
       ) : null}
 
       {model.chatAccess === 'missing' || model.chatGrantError !== null ? (
         <Stack gap={3}>
-          <Alert
-            title="Chat access is not granted"
-            message="Chat stays blocked until this local client receives explicit generation access."
-          />
+          <Alert title={t('chatNotGrantedTitle')} message={t('chatNotGrantedMessage')} />
           {model.chatGrantError !== null ? (
-            <Alert title="Chat access was not granted" message={model.chatGrantError} />
+            <Alert title={t('chatNotGrantedAlertTitle')} message={model.chatGrantError} />
           ) : null}
           <Inline gap={2}>
             <Button
@@ -192,7 +200,7 @@ export const ConnectionSection = observer(function ConnectionSection({
               busy={model.chatGrantBusy}
               disabled={!model.connected || model.chatGrantBusy || model.providerBusy}
             >
-              Allow chat
+              {t('allow')}
             </Button>
           </Inline>
         </Stack>

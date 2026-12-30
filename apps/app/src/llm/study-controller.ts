@@ -4,6 +4,7 @@
 // until an authoritative lookup resolves whether the outcome was recorded.
 
 import { LlmSettingsError, SyncRpcError } from '@ophinion/client/llm';
+import { translateActive } from '@ophinion/ui/messages';
 import {
   LEARNING_CONCEPT_DESCRIPTION_MAX_LENGTH,
   LEARNING_CONCEPT_TITLE_MAX_LENGTH,
@@ -421,12 +422,19 @@ function startFailureNotice(info: Failure): StudyNotice {
 }
 
 function outcomeNotice(outcome: StudyOutcome, alreadyRecorded: boolean): StudyNotice {
+  let outcomeId: 'outcomeCorrect' | 'outcomePartial' | 'outcomeIncorrect' = 'outcomeIncorrect';
+  if (outcome === 'correct') outcomeId = 'outcomeCorrect';
+  else if (outcome === 'partial') outcomeId = 'outcomePartial';
+  const outcomeLabel = translateActive(outcomeId);
   return alreadyRecorded
     ? {
-        title: 'Outcome already recorded',
-        message: `Another outcome was already recorded as ${outcome}.`,
+        title: translateActive('outcomeAlreadyRecordedTitle'),
+        message: translateActive('outcomeAlreadyRecordedAs', { outcome: outcomeLabel }),
       }
-    : { title: 'Outcome recorded', message: `Outcome recorded as ${outcome}.` };
+    : {
+        title: translateActive('outcomeRecordedTitle'),
+        message: translateActive('outcomeRecordedAs', { outcome: outcomeLabel }),
+      };
 }
 
 /**

@@ -25,63 +25,67 @@ import {
   type ExerciseStatus,
   type ExerciseSummary,
 } from '@ophinion/protocol/llm';
+import { englishTranslate, type MessageId, type Translate } from '@ophinion/ui/messages';
 
 export interface ExerciseLabelOption<T extends string> {
   readonly value: T;
   readonly label: string;
 }
 
-export const EXERCISE_MODE_OPTIONS: readonly ExerciseLabelOption<ExerciseMode>[] = Object.freeze([
-  { value: 'recall', label: 'Recall' },
-  { value: 'diagnostic', label: 'Diagnostic' },
-  { value: 'explain', label: 'Explain' },
-  { value: 'code_reading', label: 'Code reading' },
-]);
-
-export const EXERCISE_FORMAT_OPTIONS: readonly ExerciseLabelOption<ExerciseFormat>[] =
-  Object.freeze([
-    { value: 'answer', label: 'Written answer' },
-    { value: 'choice', label: 'Single choice' },
-    { value: 'multiChoice', label: 'Multiple selection' },
-    { value: 'ordering', label: 'Ordering' },
-  ]);
-
-const MODE_LABELS: Readonly<Record<ExerciseMode, string>> = {
-  recall: 'Recall',
-  diagnostic: 'Diagnostic',
-  explain: 'Explain',
-  code_reading: 'Code reading',
+const MODE_MESSAGES: Readonly<Record<ExerciseMode, MessageId>> = {
+  recall: 'modeRecall',
+  diagnostic: 'modeDiagnosticCopy',
+  explain: 'modeExplain',
+  code_reading: 'modeCodeReading',
 };
 
-const FORMAT_LABELS: Readonly<Record<ExerciseFormat, string>> = {
-  answer: 'Written answer',
-  choice: 'Single choice',
-  multiChoice: 'Multiple selection',
-  ordering: 'Ordering',
+const FORMAT_MESSAGES: Readonly<Record<ExerciseFormat, MessageId>> = {
+  answer: 'formatWrittenAnswer',
+  choice: 'formatChoice',
+  multiChoice: 'formatMultiChoice',
+  ordering: 'formatOrdering',
 };
 
-const ORIGIN_LABELS: Readonly<Record<ExerciseOrigin, string>> = {
-  manual: 'Manual',
-  sourced: 'Sourced',
-  generated: 'Generated',
+const ORIGIN_MESSAGES: Readonly<Record<ExerciseOrigin, MessageId>> = {
+  manual: 'originManual',
+  sourced: 'originSourced',
+  generated: 'originGenerated',
 };
 
-const STATUS_LABELS: Readonly<Record<ExerciseStatus, string>> = {
-  approved: 'Approved',
-  candidate: 'Candidate',
-  private: 'Private',
-  disputed: 'Disputed',
-  retired: 'Retired',
-  stale: 'Stale',
+const STATUS_MESSAGES: Readonly<Record<ExerciseStatus, MessageId>> = {
+  approved: 'exerciseStatusApproved',
+  candidate: 'exerciseStatusCandidate',
+  private: 'exerciseStatusPrivate',
+  disputed: 'exerciseStatusDisputed',
+  retired: 'exerciseStatusRetired',
+  stale: 'exerciseStatusStale',
 };
 
-const JOB_STATUS_LABELS: Readonly<Record<ExerciseJobStatus, string>> = {
-  queued: 'Queued',
-  running: 'Running',
-  ready: 'Ready',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
+const JOB_STATUS_MESSAGES: Readonly<Record<ExerciseJobStatus, MessageId>> = {
+  queued: 'exerciseJobQueued',
+  running: 'exerciseJobRunning',
+  ready: 'exerciseJobReady',
+  failed: 'exerciseJobFailed',
+  cancelled: 'exerciseJobCancelled',
 };
+
+export function exerciseModeOptions(
+  t: Translate = englishTranslate,
+): readonly ExerciseLabelOption<ExerciseMode>[] {
+  return (['recall', 'diagnostic', 'explain', 'code_reading'] as const).map((value) => ({
+    value,
+    label: t(MODE_MESSAGES[value]),
+  }));
+}
+
+export function exerciseFormatOptions(
+  t: Translate = englishTranslate,
+): readonly ExerciseLabelOption<ExerciseFormat>[] {
+  return (['answer', 'choice', 'multiChoice', 'ordering'] as const).map((value) => ({
+    value,
+    label: t(FORMAT_MESSAGES[value]),
+  }));
+}
 
 export const EXERCISE_BANK_ERROR_FALLBACK = 'The question bank request failed. Try again.';
 
@@ -130,28 +134,40 @@ export function hasUnsafeAuthoringMarkup(text: string): boolean {
   );
 }
 
-function unsafeMarkupMessage(field: string): string {
-  return `Remove scripts, event handlers or HTML markup from ${field}.`;
+function unsafeMarkupMessage(field: string, t: Translate): string {
+  return t('unsafeMarkup', { field });
 }
 
-export function exerciseModeLabel(mode: ExerciseMode): string {
-  return MODE_LABELS[mode];
+export function exerciseModeLabel(mode: ExerciseMode, t: Translate = englishTranslate): string {
+  return t(MODE_MESSAGES[mode]);
 }
 
-export function exerciseFormatLabel(format: ExerciseFormat): string {
-  return FORMAT_LABELS[format];
+export function exerciseFormatLabel(
+  format: ExerciseFormat,
+  t: Translate = englishTranslate,
+): string {
+  return t(FORMAT_MESSAGES[format]);
 }
 
-export function exerciseOriginLabel(origin: ExerciseOrigin): string {
-  return ORIGIN_LABELS[origin];
+export function exerciseOriginLabel(
+  origin: ExerciseOrigin,
+  t: Translate = englishTranslate,
+): string {
+  return t(ORIGIN_MESSAGES[origin]);
 }
 
-export function exerciseStatusLabel(status: ExerciseStatus): string {
-  return STATUS_LABELS[status];
+export function exerciseStatusLabel(
+  status: ExerciseStatus,
+  t: Translate = englishTranslate,
+): string {
+  return t(STATUS_MESSAGES[status]);
 }
 
-export function exerciseJobStatusLabel(status: ExerciseJobStatus): string {
-  return JOB_STATUS_LABELS[status];
+export function exerciseJobStatusLabel(
+  status: ExerciseJobStatus,
+  t: Translate = englishTranslate,
+): string {
+  return t(JOB_STATUS_MESSAGES[status]);
 }
 
 export function canEditExerciseStatus(status: ExerciseStatus): boolean {
@@ -163,18 +179,14 @@ export interface ExerciseRetireCopy {
   readonly message: string;
 }
 
-export function exerciseRetireCopy(origin: ExerciseOrigin): ExerciseRetireCopy {
+export function exerciseRetireCopy(
+  origin: ExerciseOrigin,
+  t: Translate = englishTranslate,
+): ExerciseRetireCopy {
   if (origin === 'sourced') {
-    return {
-      title: 'Retire this sourced question?',
-      message:
-        'This sourced question and its attribution will be withdrawn, including its original prompt from past exercise cards. Confirmed results stay recorded.',
-    };
+    return { title: t('retireSourcedTitle'), message: t('retireSourcedMessage') };
   }
-  return {
-    title: 'Retire this question?',
-    message: 'It will no longer be offered for practice. Past results keep their original prompt.',
-  };
+  return { title: t('retireQuestionTitle'), message: t('retireQuestionMessage') };
 }
 
 export function exerciseStatusBadgeTone(
@@ -195,13 +207,17 @@ export function exerciseJobStatusBadgeTone(
   return undefined;
 }
 
-export function exerciseSummaryMeta(summary: ExerciseSummary, conceptTitle: string): string {
+export function exerciseSummaryMeta(
+  summary: ExerciseSummary,
+  conceptTitle: string,
+  t: Translate = englishTranslate,
+): string {
   const title = conceptTitle.trim() || summary.conceptId;
   return [
     title,
-    exerciseModeLabel(summary.mode),
-    exerciseFormatLabel(summary.format),
-    exerciseOriginLabel(summary.origin),
+    exerciseModeLabel(summary.mode, t),
+    exerciseFormatLabel(summary.format, t),
+    exerciseOriginLabel(summary.origin, t),
   ].join(' · ');
 }
 
@@ -316,25 +332,24 @@ function validateStructuredKey(
   format: Exclude<ExerciseFormat, 'answer'>,
   options: readonly string[],
   keyText: string,
+  t: Translate,
 ): string | undefined {
   const parsedKey = parseKeyTokens(keyText);
-  if (parsedKey.invalid) return 'Enter 1-based option numbers separated by commas.';
+  if (parsedKey.invalid) return t('keyNumbersCommaSeparated');
   const count = options.length;
   if (format === 'choice') {
-    if (parsedKey.numbers.length !== 1) return 'Choose exactly one answer key option.';
+    if (parsedKey.numbers.length !== 1) return t('keyChooseExactlyOne');
     const value = parsedKey.numbers[0];
-    if (value === undefined || value < 1 || value > count) {
-      return 'Answer key numbers must match the listed options.';
-    }
+    if (value === undefined || value < 1 || value > count) return t('keyNumbersMatchOptions');
     return undefined;
   }
   if (format === 'multiChoice') {
-    if (parsedKey.numbers.length === 0) return 'Choose at least one answer key option.';
+    if (parsedKey.numbers.length === 0) return t('keyChooseAtLeastOne');
     if (new Set(parsedKey.numbers).size !== parsedKey.numbers.length) {
-      return 'Enter each answer key number once.';
+      return t('keyEachNumberOnce');
     }
     if (parsedKey.numbers.some((value) => value < 1 || value > count)) {
-      return 'Answer key numbers must match the listed options.';
+      return t('keyNumbersMatchOptions');
     }
     return undefined;
   }
@@ -344,7 +359,7 @@ function validateStructuredKey(
       [...Array(count).keys()].map((index) => index + 1),
     )
   ) {
-    return 'Enter each option number once, in the correct order.';
+    return t('keyEachOptionOnceInOrder');
   }
   return undefined;
 }
@@ -374,56 +389,67 @@ function validateAuthoringText(value: string, rule: AuthoringTextRule): string |
   return undefined;
 }
 
-function validateOptionsList(optionsList: readonly string[]): string | undefined {
+function validateOptionsList(optionsList: readonly string[], t: Translate): string | undefined {
   if (optionsList.length < EXERCISE_OPTIONS_MIN || optionsList.length > EXERCISE_OPTIONS_MAX) {
-    return `Enter between ${EXERCISE_OPTIONS_MIN} and ${EXERCISE_OPTIONS_MAX} options, one per line.`;
+    return t('optionsCountRange', { min: EXERCISE_OPTIONS_MIN, max: EXERCISE_OPTIONS_MAX });
   }
   if (optionsList.some((option) => option.length > EXERCISE_OPTION_MAX_LENGTH)) {
-    return `Keep each option to ${EXERCISE_OPTION_MAX_LENGTH} characters or fewer.`;
+    return t('optionsMaxLength', { max: EXERCISE_OPTION_MAX_LENGTH });
   }
-  if (new Set(optionsList).size !== optionsList.length) return 'Options must be distinct.';
+  if (new Set(optionsList).size !== optionsList.length) return t('optionsDistinct');
   if (optionsList.some((option) => hasUnsafeAuthoringMarkup(option))) {
-    return unsafeMarkupMessage('the options');
+    return unsafeMarkupMessage(t('fieldOptionsNoun'), t);
   }
   return undefined;
 }
 
-function validateReasoningList(reasoning: readonly string[]): string | undefined {
+function validateReasoningList(reasoning: readonly string[], t: Translate): string | undefined {
   if (reasoning.length > EXERCISE_REASONING_MAX) {
-    return `Add between ${EXERCISE_REASONING_MIN} and ${EXERCISE_REASONING_MAX} reasoning prompts, one per line.`;
+    return t('reasoningCountRange', {
+      min: EXERCISE_REASONING_MIN,
+      max: EXERCISE_REASONING_MAX,
+    });
   }
   if (reasoning.some((item) => item.length > EXERCISE_REASONING_PROMPT_MAX_LENGTH)) {
-    return `Keep each reasoning prompt to ${EXERCISE_REASONING_PROMPT_MAX_LENGTH} characters or fewer.`;
+    return t('reasoningMaxLength', { max: EXERCISE_REASONING_PROMPT_MAX_LENGTH });
   }
   if (reasoning.some((item) => hasUnsafeAuthoringMarkup(item))) {
-    return unsafeMarkupMessage('the reasoning prompts');
+    return unsafeMarkupMessage(t('fieldReasoningNoun'), t);
   }
   return undefined;
 }
 
-function validateStructuredForm(form: ExerciseFormState, errors: ExerciseFormErrors): void {
+function validateStructuredForm(
+  form: ExerciseFormState,
+  errors: ExerciseFormErrors,
+  t: Translate,
+): void {
   if (form.format === 'answer') return;
   const optionsList = parseOptions(form.options);
-  const optionError = validateOptionsList(optionsList);
+  const optionError = validateOptionsList(optionsList, t);
   if (optionError !== undefined) errors.options = optionError;
-  const keyError = validateStructuredKey(form.format, optionsList, form.key);
+  const keyError = validateStructuredKey(form.format, optionsList, form.key, t);
   if (keyError !== undefined) errors.key = keyError;
 }
 
-function validateRequiredFields(form: ExerciseFormState, errors: ExerciseFormErrors): void {
-  if (form.conceptId.trim().length === 0) errors.conceptId = 'Choose a concept.';
+function validateRequiredFields(
+  form: ExerciseFormState,
+  errors: ExerciseFormErrors,
+  t: Translate,
+): void {
+  if (form.conceptId.trim().length === 0) errors.conceptId = t('chooseConceptError');
   const promptError = validateAuthoringText(form.prompt, {
     maxLength: EXERCISE_PROMPT_MAX_LENGTH,
-    requiredMessage: 'Enter a prompt.',
-    tooLongMessage: `Keep the prompt to ${EXERCISE_PROMPT_MAX_LENGTH} characters or fewer.`,
-    unsafeMessage: unsafeMarkupMessage('the prompt'),
+    requiredMessage: t('promptRequired'),
+    tooLongMessage: t('promptTooLong', { max: EXERCISE_PROMPT_MAX_LENGTH }),
+    unsafeMessage: unsafeMarkupMessage(t('fieldPromptNoun'), t),
   });
   if (promptError !== undefined) errors.prompt = promptError;
   const referenceError = validateAuthoringText(form.reference, {
     maxLength: EXERCISE_REFERENCE_MAX_LENGTH,
-    requiredMessage: 'Enter a reference solution or rubric.',
-    tooLongMessage: `Keep the reference to ${EXERCISE_REFERENCE_MAX_LENGTH} characters or fewer.`,
-    unsafeMessage: unsafeMarkupMessage('the reference'),
+    requiredMessage: t('referenceRequired'),
+    tooLongMessage: t('referenceTooLong', { max: EXERCISE_REFERENCE_MAX_LENGTH }),
+    unsafeMessage: unsafeMarkupMessage(t('fieldReferenceNoun'), t),
   });
   if (referenceError !== undefined) errors.reference = referenceError;
 }
@@ -432,28 +458,35 @@ function validateOptionalFields(
   form: ExerciseFormState,
   requireSource: boolean,
   errors: ExerciseFormErrors,
+  t: Translate,
 ): void {
-  const reasoningError = validateReasoningList(parseOptions(form.reasoning));
+  const reasoningError = validateReasoningList(parseOptions(form.reasoning), t);
   if (reasoningError !== undefined) errors.reasoning = reasoningError;
   const helpFields: readonly (readonly [ExerciseFormField, string, string])[] = [
-    ['hint', 'hint', 'the hint'],
-    ['worked', 'worked example', 'the worked example'],
-    ['scaffold', 'scaffold', 'the scaffold'],
+    ['hint', 'fieldHintNoun', 'hint'],
+    ['worked', 'fieldWorkedNoun', 'worked'],
+    ['scaffold', 'fieldScaffoldNoun', 'scaffold'],
   ];
-  for (const [field, label, phrase] of helpFields) {
+  for (const [field, phraseKey] of helpFields) {
     const error = validateAuthoringText(form[field], {
       maxLength: EXERCISE_HELP_MAX_LENGTH,
-      tooLongMessage: `Keep the ${label} to ${EXERCISE_HELP_MAX_LENGTH} characters or fewer.`,
-      unsafeMessage: unsafeMarkupMessage(phrase),
+      tooLongMessage: t('helpTooLong', {
+        label: t(phraseKey as 'fieldHintNoun' | 'fieldWorkedNoun' | 'fieldScaffoldNoun'),
+        max: EXERCISE_HELP_MAX_LENGTH,
+      }),
+      unsafeMessage: unsafeMarkupMessage(
+        t(phraseKey as 'fieldHintNoun' | 'fieldWorkedNoun' | 'fieldScaffoldNoun'),
+        t,
+      ),
     });
     if (error !== undefined) errors[field] = error;
   }
   const sourceError = validateAuthoringText(form.source, {
     maxLength: EXERCISE_SOURCE_MAX_LENGTH,
-    tooLongMessage: `Keep the source locator to ${EXERCISE_SOURCE_MAX_LENGTH} characters or fewer.`,
-    unsafeMessage: unsafeMarkupMessage('the source locator'),
+    tooLongMessage: t('sourceTooLong', { max: EXERCISE_SOURCE_MAX_LENGTH }),
+    unsafeMessage: unsafeMarkupMessage(t('fieldSourceNoun'), t),
     ...(requireSource && form.source.trim().length === 0
-      ? { requiredMessage: 'Enter a source locator for a sourced question.' }
+      ? { requiredMessage: t('sourceRequired') }
       : {}),
   });
   if (sourceError !== undefined) errors.source = sourceError;
@@ -462,11 +495,12 @@ function validateOptionalFields(
 export function validateExerciseForm(
   form: ExerciseFormState,
   options: ValidateExerciseFormOptions = {},
+  t: Translate = englishTranslate,
 ): ValidatedExerciseForm {
   const errors: ExerciseFormErrors = {};
-  validateRequiredFields(form, errors);
-  validateStructuredForm(form, errors);
-  validateOptionalFields(form, options.requireSource === true, errors);
+  validateRequiredFields(form, errors, t);
+  validateStructuredForm(form, errors, t);
+  validateOptionalFields(form, options.requireSource === true, errors, t);
 
   if (Object.keys(errors).length > 0) return { draft: null, errors };
 
@@ -499,9 +533,10 @@ export function parseWholeNumber(
   text: string,
   min: number,
   max: number,
+  t: Translate = englishTranslate,
 ): { readonly value: number | null; readonly error: string | null } {
   const trimmed = text.trim();
-  const error = `Enter a whole number between ${min} and ${max}.`;
+  const error = t('wholeNumberRange', { min, max });
   if (!/^\d+$/.test(trimmed)) return { value: null, error };
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
@@ -510,25 +545,27 @@ export function parseWholeNumber(
   return { value, error: null };
 }
 
-export function parseTestCount(text: string): {
-  readonly value: number | null;
-  readonly error: string | null;
-} {
-  return parseWholeNumber(text, EXERCISE_TEST_COUNT_MIN, EXERCISE_TEST_COUNT_MAX);
+export function parseTestCount(
+  text: string,
+  t: Translate = englishTranslate,
+): { readonly value: number | null; readonly error: string | null } {
+  return parseWholeNumber(text, EXERCISE_TEST_COUNT_MIN, EXERCISE_TEST_COUNT_MAX, t);
 }
 
 export function parseGenerationCount(
   text: string,
   oneOff: boolean,
+  t: Translate = englishTranslate,
 ): { readonly value: number | null; readonly error: string | null } {
   const parsed = parseWholeNumber(
     text,
     EXERCISE_GENERATION_COUNT_MIN,
     EXERCISE_GENERATION_COUNT_MAX,
+    t,
   );
   if (parsed.error !== null) return parsed;
   if (oneOff && parsed.value !== 1) {
-    return { value: null, error: 'One-off generation requires exactly 1 question.' };
+    return { value: null, error: t('oneOffRequiresOne') };
   }
   return parsed;
 }
@@ -537,15 +574,15 @@ export function testScopeSummary(
   countText: string,
   conceptTitle: string | null,
   repeat: boolean,
+  t: Translate = englishTranslate,
 ): string {
-  const parsed = parseTestCount(countText);
-  let countLabel = 'No count set';
+  const parsed = parseTestCount(countText, t);
+  let countLabel = t('noCountSet');
   if (parsed.value !== null) {
-    const noun = parsed.value === 1 ? 'question' : 'questions';
-    countLabel = `${parsed.value} ${noun}`;
+    countLabel = t('questionCount', { count: parsed.value });
   }
   const scopeLabel =
-    conceptTitle === null || conceptTitle.trim().length === 0 ? 'Any concept' : conceptTitle;
-  const repeatLabel = repeat ? 'Seen allowed' : 'Unseen first';
+    conceptTitle === null || conceptTitle.trim().length === 0 ? t('anyConcept') : conceptTitle;
+  const repeatLabel = repeat ? t('seenAllowed') : t('unseenFirst');
   return `${countLabel} · ${scopeLabel} · ${repeatLabel}`;
 }

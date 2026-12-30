@@ -19,6 +19,7 @@ import X from 'lucide-react-native/icons/x';
 
 import Animated from 'react-native-reanimated';
 import { useSurfaceMotion } from './surface-motion';
+import { useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { metrics, type Colors } from '../../../tokens';
 import { IconButton } from '../controls';
@@ -112,6 +113,7 @@ export function RegionSlot({
   onDismiss,
   children,
 }: RegionSlotProps) {
+  const t = useMessages();
   const colors = useTheme();
   const titleRef = useRef<View>(null);
   const dismissRef = useRef(onDismiss);
@@ -202,7 +204,7 @@ export function RegionSlot({
             <Text variant="large">{overlayTitle}</Text>
           </View>
           <IconButton
-            label={`Close ${overlayTitle}`}
+            label={t('closeOverlay', { title: overlayTitle })}
             size="sm"
             onPress={() => dismissRef.current()}
             icon={<X size={metrics.iconSize.md} color={colors.foregroundMuted} />}

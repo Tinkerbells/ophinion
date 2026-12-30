@@ -17,6 +17,7 @@ import { useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { View } from 'react-native';
 
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { focusTarget } from '../layout/focus-target';
 import { useTheme } from '../../../theme';
 import { metrics } from '../../../tokens';
@@ -69,6 +70,7 @@ function SegmentedOption({
   onDecrement,
 }: SegmentedOptionProps) {
   const colors = useTheme();
+  const t = useMessages();
   const [hovered, setHovered] = useState(false);
   const [pressed, setPressed] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -84,8 +86,8 @@ function SegmentedOption({
       accessibilityLabel={label}
       accessibilityState={{ checked: selected, disabled }}
       accessibilityActions={[
-        { name: 'increment', label: 'Next option' },
-        { name: 'decrement', label: 'Previous option' },
+        { name: 'increment', label: t('nextOption') },
+        { name: 'decrement', label: t('previousOption') },
       ]}
       onAccessibilityAction={(event) => {
         if (disabled) return;

@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { View } from 'react-native';
+import { localizeMessage, useMessages } from '../../../messages';
 import type { LearningDocument } from '@ophinion/protocol/llm';
 
 import { useTheme } from '../../../theme';
@@ -12,18 +13,15 @@ import { Alert, StatusBadge } from '../feedback';
 import { Inline, Section, Stack, Text } from '../layout';
 import { AdaptiveModalSheet } from '../overlays';
 import {
-  NO_REFERENCE_MESSAGE,
-  REVEAL_REFERENCE_LABEL,
-  STUDY_ACTIONS_LABEL,
   showsAssessment,
   showsBegin,
   showsDocumentReveal,
   showsMenuReveal,
   showsOutcomeActions,
   showsSkip,
-  STUDY_OUTCOME_LABELS,
+  STUDY_OUTCOME_MESSAGES,
   STUDY_OUTCOME_TONES,
-  STUDY_REASON_LABELS,
+  STUDY_REASON_MESSAGES,
   studyReasonTone,
 } from './copy';
 import { ExerciseActivityView } from './exercise-activity';
@@ -42,21 +40,7 @@ import type {
   StudyStepCardProps,
 } from './types';
 
-const OUTCOME_OPTIONS: readonly SegmentedControlOption<StudyOutcome>[] = [
-  { label: 'Correct', value: 'correct' },
-  { label: 'Partial', value: 'partial' },
-  { label: 'Incorrect', value: 'incorrect' },
-];
-
-const NO_ANSWER_MESSAGE = 'No answer provided.';
-const NO_EXPLANATION_MESSAGE = 'No explanation provided.';
-const MISSING_ASSESSMENT_MESSAGE = 'Choose an assessment before confirming.';
-const SKIP_MESSAGE =
-  'This closes the step without credit and excludes the topic from this pass only.';
-const REVEAL_ACTION_HINT = 'Shows the reference without recording an attempt.';
-const SKIP_ACTION_HINT = 'Closes this step without credit.';
-const FINISH_ACTION_HINT = 'Leave the session workspace.';
-
+const OUTCOME_VALUES: readonly StudyOutcome[] = ['correct', 'partial', 'incorrect'];
 interface StepHandlers {
   readonly onBegin?: StudyStepCardProps['onBegin'];
   readonly onReveal?: StudyStepCardProps['onReveal'];
@@ -113,6 +97,10 @@ interface AssessmentControlsProps {
 /** Re-keyed by step id and revision so stale choices cannot confirm a revised answer. */
 function AssessmentControls({ stepId, locked, onConfirm }: AssessmentControlsProps) {
   const colors = useTheme();
+  const t = useMessages();
+  const outcomeOptions: readonly SegmentedControlOption<StudyOutcome>[] = OUTCOME_VALUES.map(
+    (value) => ({ label: t(STUDY_OUTCOME_MESSAGES[value]), value }),
+  );
   const [outcome, setOutcome] = useState<StudyOutcome | null>(null);
   const [touched, setTouched] = useState(false);
 
@@ -128,8 +116,8 @@ function AssessmentControls({ stepId, locked, onConfirm }: AssessmentControlsPro
   return (
     <Stack gap={3}>
       <SegmentedControl
-        label="Self-assessment"
-        options={OUTCOME_OPTIONS}
+        label={t('selfAssessment')}
+        options={outcomeOptions}
         value={outcome}
         onChange={(next) => {
           setOutcome(next);
@@ -139,12 +127,12 @@ function AssessmentControls({ stepId, locked, onConfirm }: AssessmentControlsPro
       />
       {touched && outcome === null ? (
         <Text variant="label" ink={colors.statusWarning}>
-          {MISSING_ASSESSMENT_MESSAGE}
+          {t('missingAssessment')}
         </Text>
       ) : null}
       <Inline gap={2}>
         <Button variant="accent" onPress={handleConfirm} disabled={locked}>
-          Confirm outcome
+          {t('confirmOutcomeAction')}
         </Button>
       </Inline>
     </Stack>
@@ -160,19 +148,23 @@ function StepBadges({
   readonly busy: boolean;
   readonly revealed: boolean;
 }) {
+  const t = useMessages();
   return (
     <Inline gap={2}>
-      <StatusBadge label={STUDY_REASON_LABELS[step.reason]} tone={studyReasonTone(step.reason)} />
-      {step.readOnly ? <StatusBadge label="Read-only snapshot" /> : null}
-      {revealed ? <StatusBadge label="Reference revealed" /> : null}
+      <StatusBadge
+        label={t(STUDY_REASON_MESSAGES[step.reason])}
+        tone={studyReasonTone(step.reason)}
+      />
+      {step.readOnly ? <StatusBadge label={t('readOnlySnapshot')} /> : null}
+      {revealed ? <StatusBadge label={t('referenceRevealed')} /> : null}
       {step.phase === 'completed' && step.outcome !== undefined ? (
         <StatusBadge
-          label={STUDY_OUTCOME_LABELS[step.outcome]}
+          label={t(STUDY_OUTCOME_MESSAGES[step.outcome])}
           tone={STUDY_OUTCOME_TONES[step.outcome]}
         />
       ) : null}
-      {step.phase === 'skipped' ? <StatusBadge label="Skipped" tone="warning" /> : null}
-      {busy ? <StatusBadge label="Saving" tone="warning" /> : null}
+      {step.phase === 'skipped' ? <StatusBadge label={t('skippedBadge')} tone="warning" /> : null}
+      {busy ? <StatusBadge label={t('saving')} tone="warning" /> : null}
     </Inline>
   );
 }
@@ -186,6 +178,7 @@ function StepHeader({
   readonly busy: boolean;
   readonly focusHeading: boolean;
 }) {
+  const t = useMessages();
   return (
     <View className="gap-2">
       <Text variant="title" focusOnMount={focusHeading}>
@@ -193,17 +186,18 @@ function StepHeader({
       </Text>
       <StepBadges step={step} busy={busy} revealed={step.revealed} />
       <Text variant="caption" muted>
-        {`Topic: ${step.topic}`}
+        {t('topicLabel', { topic: step.topic })}
       </Text>
     </View>
   );
 }
 
 function StepAnswerSection({ step }: { readonly step: StudyStep }) {
+  const t = useMessages();
   if (step.answer === undefined) return null;
   const diagnostic = step.mode === 'diagnostic';
-  const title = diagnostic ? 'Your explanation' : 'Your answer';
-  const emptyText = diagnostic ? NO_EXPLANATION_MESSAGE : NO_ANSWER_MESSAGE;
+  const title = t(diagnostic ? 'yourExplanation' : 'yourAnswer');
+  const emptyText = t(diagnostic ? 'noExplanation' : 'noAnswer');
   const text = step.answer.trim().length > 0 ? step.answer : emptyText;
   return (
     <Section title={title}>
@@ -223,13 +217,14 @@ function StepAlerts({
   readonly reason: string | null;
   readonly active: boolean;
 }) {
+  const t = useMessages();
   return (
     <>
       {error ? <Alert title={error.title} message={error.message} /> : null}
       {notice ? <Alert title={notice.title} message={notice.message} /> : null}
       {active && reason !== null ? (
         <Text variant="caption" muted>
-          {reason}
+          {localizeMessage(reason, t)}
         </Text>
       ) : null}
     </>
@@ -253,6 +248,7 @@ function StepActionRow({
   handlers,
   onOpenActions,
 }: StepActionRowProps) {
+  const t = useMessages();
   const finished = visibility.continue || (visibility.finish && !visibility.begin);
   const menu = visibility.reveal || visibility.skip || (visibility.finish && !finished);
   if (
@@ -268,17 +264,27 @@ function StepActionRow({
     <Inline gap={2}>
       {visibility.begin ? (
         <Button variant="accent" onPress={() => handlers.onBegin?.(step.id)} disabled={locked}>
-          Begin
+          {t('beginAction')}
         </Button>
       ) : null}
       {visibility.continue ? (
-        <Button variant="accent" onPress={() => handlers.onContinue?.(step.id)} disabled={locked}>
-          Continue
+        <Button
+          variant="accent"
+          hint={t('continueHint')}
+          onPress={() => handlers.onContinue?.(step.id)}
+          disabled={locked}
+        >
+          {t('continue')}
         </Button>
       ) : null}
       {finished && visibility.finish ? (
-        <Button variant="quiet" disabled={busy} onPress={() => handlers.onFinish?.(step.id)}>
-          Finish
+        <Button
+          variant="quiet"
+          hint={t('finishHint')}
+          disabled={busy}
+          onPress={() => handlers.onFinish?.(step.id)}
+        >
+          {t('finish')}
         </Button>
       ) : null}
       {menu ? (
@@ -287,8 +293,9 @@ function StepActionRow({
           onPress={onOpenActions}
           disabled={locked}
           testID={`study-card-actions-${step.id}`}
+          hint={t('stepHint')}
         >
-          {STUDY_ACTIONS_LABEL}
+          {t('study')}
         </Button>
       ) : null}
     </Inline>
@@ -321,6 +328,7 @@ function StepStandardSections({
   onReveal,
   awaitingHint,
 }: StepStandardSectionsProps) {
+  const t = useMessages();
   return (
     <>
       <StepPromptSection
@@ -335,13 +343,13 @@ function StepStandardSections({
       />
       <StepAnswerSection step={step} />
       {step.revealed ? (
-        <Section title="Reference">
-          <Text measure>{step.reference ?? NO_REFERENCE_MESSAGE}</Text>
+        <Section title={t('referenceTitle')}>
+          <Text measure>{step.reference ?? t('noReferenceProvided')}</Text>
         </Section>
       ) : null}
       {awaitingHint ? (
         <Text variant="caption" muted>
-          Write your answer in the composer below.
+          {t('writeAnswerInComposer')}
         </Text>
       ) : null}
     </>
@@ -358,6 +366,7 @@ function StepPromptSection({
   revealAllowed,
   onReveal,
 }: StepPromptSectionProps) {
+  const t = useMessages();
   if (document !== undefined) {
     return (
       <LearningDocumentView
@@ -373,7 +382,7 @@ function StepPromptSection({
   }
   if (embedded) return null;
   return (
-    <Section title="Prompt">
+    <Section title={t('promptSection')}>
       <Text measure>{step.prompt}</Text>
     </Section>
   );
@@ -399,6 +408,7 @@ export function StudyStepCard({
   onFinish,
 }: StudyStepCardProps) {
   const [actionsOpen, setActionsOpen] = useState(false);
+  const t = useMessages();
   const [skipOpen, setSkipOpen] = useState(false);
   const active = interactive && step.readOnly !== true;
   const reason = disabledReason?.trim() ? disabledReason.trim() : null;
@@ -441,7 +451,7 @@ export function StudyStepCard({
   return (
     <View
       role="article"
-      accessibilityLabel={`Study: ${step.title}`}
+      accessibilityLabel={t('studyTranscriptLabel', { text: step.title })}
       nativeID={`reply-anchor-${step.id}`}
       testID={`reply-anchor-${step.id}`}
       className="w-full min-w-0 gap-3 rounded-xl border border-border bg-surface1 p-4"
@@ -493,22 +503,22 @@ export function StudyStepCard({
 
       <AdaptiveModalSheet
         open={actionsOpen}
-        title={STUDY_ACTIONS_LABEL}
+        title={t('study')}
         onClose={() => setActionsOpen(false)}
       >
         <Stack gap={1}>
           {revealInMenu ? (
             <PressRow
-              label={REVEAL_REFERENCE_LABEL}
-              description={REVEAL_ACTION_HINT}
+              label={t('revealReference')}
+              description={t('revealActionHint')}
               disabled={locked}
               onPress={() => runMenuAction(() => onReveal?.(step.id))}
             />
           ) : null}
           {visibility.skip ? (
             <PressRow
-              label="Skip"
-              description={SKIP_ACTION_HINT}
+              label={t('skip')}
+              description={t('skipActionHint')}
               disabled={locked}
               onPress={() => runMenuAction(() => setSkipOpen(true))}
               testID={`study-card-skip-${step.id}`}
@@ -516,8 +526,8 @@ export function StudyStepCard({
           ) : null}
           {finishInMenu ? (
             <PressRow
-              label="Finish"
-              description={FINISH_ACTION_HINT}
+              label={t('finish')}
+              description={t('finishHint')}
               disabled={busy}
               onPress={() => runMenuAction(() => onFinish?.(step.id))}
             />
@@ -527,20 +537,20 @@ export function StudyStepCard({
 
       <AdaptiveModalSheet
         open={skipOpen}
-        title="Skip this topic?"
+        title={t('skipTopicTitle')}
         onClose={() => setSkipOpen(false)}
         footer={
           <Inline gap={2}>
             <Button variant="outline" onPress={() => setSkipOpen(false)}>
-              Keep studying
+              {t('keepStudying')}
             </Button>
             <Button onPress={handleSkipConfirm} disabled={locked}>
-              Skip topic
+              {t('skipTopic')}
             </Button>
           </Inline>
         }
       >
-        <Text measure>{SKIP_MESSAGE}</Text>
+        <Text measure>{t('skipMessage')}</Text>
       </AdaptiveModalSheet>
     </View>
   );

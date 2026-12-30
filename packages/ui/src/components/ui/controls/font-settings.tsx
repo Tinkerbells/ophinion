@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from 'react';
 import { View, Text as Sample } from 'react-native';
 import RotateCcw from 'lucide-react-native/icons/rotate-ccw';
 import { defaultFonts, metrics, type FontRole, type FontPreferences } from '../../../tokens';
+import { useMessages } from '../../../messages';
 import { useTheme } from '../../../theme';
 import { useFontStyle } from '../../../theme/fonts';
 import {
@@ -26,11 +27,21 @@ interface FontSettingsProps {
   fonts: FontPreferences;
   onChange: (patch: Partial<FontPreferences>) => void;
 }
-const descriptions = {
-  interface: 'Menus, settings and messages.',
-  prompt: 'Only the box you write prompts in. Mono works well here.',
-  code: 'Model identifiers and code blocks.',
-};
+const DESCRIPTIONS = {
+  interface: 'fontDesInterface',
+  prompt: 'fontDesPrompt',
+  code: 'fontDesCode',
+} as const;
+const FONT_TITLES = {
+  interface: 'fontInterface',
+  prompt: 'fontPrompt',
+  code: 'fontCode',
+  codeMono: 'fontMonospaceName',
+} as const;
+const FONT_SAMPLES = {
+  interface: 'fontSampleInterface',
+  prompt: 'fontSamplePrompt',
+} as const;
 const sizes = (min: number) =>
   Array.from({ length: 9 }, (_, i) => ({ label: `${min + i} px`, value: String(min + i) }));
 const textSizes = sizes(12);
@@ -93,34 +104,31 @@ function FontRow({
   families,
 }: FontSettingsProps & { role: FontRole; families: string[] }) {
   const colors = useTheme();
+  const t = useMessages();
   const value = fonts[role];
   const initial = defaultFonts[role];
   const fixed = role === 'code';
-  const title = {
-    interface: 'Interface font',
-    prompt: 'Prompt font',
-    code: fonts.separate ? 'Code font' : 'Monospace font',
-  }[role];
+  const title = t(fixed && !fonts.separate ? FONT_TITLES.codeMono : FONT_TITLES[role]);
   const [error, setError] = useState<string | null>(null);
   const preview = useFontStyle(role);
   const familyProps = {
-    label: title + ' family',
+    label: t('fontFamily', { font: title }),
     value: value.family,
     error,
     onChange: (family: string) => {
       if (family && !isAvailable(family)) {
-        setError('This font is not available on this device.');
+        setError(t('fontUnavailable'));
         return;
       }
       if (fixed && family && !isFixedWidth(family)) {
-        setError('Choose a fixed-width font, such as monospace.');
+        setError(t('fontFixedWidth'));
         return;
       }
       setError(null);
       if (value.family !== family) onChange({ [role]: { ...value, family } });
     },
   };
-  const placeholder = fixed ? 'Monospace' : 'System default';
+  const placeholder = fixed ? t('fontMonospace') : t('fontSystemDefault');
   const options = [
     { label: placeholder, value: '' },
     ...families.map((family) => ({ label: family, value: family })),
@@ -135,7 +143,7 @@ function FontRow({
             <Text variant="title">{title}</Text>
             {value.family || value.size !== initial.size ? (
               <IconButton
-                label={`Reset ${title.toLowerCase()} to default`}
+                label={t('fontReset', { font: title })}
                 size="sm"
                 icon={<RotateCcw size={metrics.iconSize.sm} color={colors.foregroundMuted} />}
                 onPress={() => {
@@ -146,7 +154,7 @@ function FontRow({
             ) : null}
           </Inline>
           <Text muted variant="caption">
-            {descriptions[role]}
+            {t(DESCRIPTIONS[role])}
           </Text>
         </View>
         <View
@@ -163,7 +171,7 @@ function FontRow({
           <View style={{ width: 96 }}>
             <SelectField
               compactLabel
-              label={`${title} size`}
+              label={t('fontSize', { font: title })}
               value={String(value.size)}
               options={fixed ? codeSizes : textSizes}
               onChange={(size) => onChange({ [role]: { ...value, size: Number(size) } })}
@@ -173,13 +181,7 @@ function FontRow({
       </View>
       <View className="rounded-md bg-surface1 p-3">
         <Sample style={[preview, { color: colors.foreground }]}>
-          {
-            {
-              code: 'const next = queue.shift();',
-              prompt: 'Explain this concept with an example.',
-              interface: 'The quick brown fox jumps over the lazy dog.',
-            }[role]
-          }
+          {role === 'code' ? 'const next = queue.shift();' : t(FONT_SAMPLES[role])}
         </Sample>
       </View>
     </Stack>
@@ -187,6 +189,7 @@ function FontRow({
 }
 
 export function FontSettings(props: FontSettingsProps) {
+  const t = useMessages();
   const { fonts, onChange } = props;
   const [advanced, setAdvanced] = useState(fonts.separate);
   const [families, setFamilies] = useState(fontFamilies);
@@ -207,16 +210,16 @@ export function FontSettings(props: FontSettingsProps) {
   return (
     <Stack gap={3}>
       <Inline>
-        <Text variant="sectionTitle">Typography</Text>
+        <Text variant="sectionTitle">{t('typography')}</Text>
         {canListFonts && families === fontFamilies && (
           <Button variant="quiet" size="sm" busy={loading} onPress={() => void discover()}>
-            Show installed fonts
+            {t('showInstalledFonts')}
           </Button>
         )}
       </Inline>
       {failed && (
         <Text variant="label" muted>
-          Allow local font access in your browser and try again, or enter a font name.
+          {t('fontAccessHelp')}
         </Text>
       )}
       <SettingsGroup>
@@ -224,23 +227,27 @@ export function FontSettings(props: FontSettingsProps) {
         {fonts.separate && <FontRow role="prompt" families={families} {...props} />}
         <FontRow role="code" families={families} {...props} />
         <Switch
-          label="Word wrap"
-          description="Wrap long lines in code blocks."
+          label={t('wordWrap')}
+          description={t('wordWrapHelp')}
           checked={fonts.wrap}
           onCheckedChange={(wrap) => onChange({ wrap })}
         />
-        <Disclosure label="Advanced" expanded={advanced} onToggle={() => setAdvanced(!advanced)}>
+        <Disclosure
+          label={t('advanced')}
+          expanded={advanced}
+          onToggle={() => setAdvanced(!advanced)}
+        >
           <Stack gap={3}>
             <Switch
-              label="Separate fonts"
-              description="Set the prompt font independently of the interface."
+              label={t('separateFonts')}
+              description={t('separateFontsHelp')}
               checked={fonts.separate}
               onCheckedChange={(separate) => onChange({ separate })}
             />
             {supportsSmoothing && (
               <Switch
-                label="Font smoothing"
-                description="Use thinner grayscale text smoothing."
+                label={t('fontSmoothing')}
+                description={t('fontSmoothingHelp')}
                 checked={fonts.smoothing}
                 onCheckedChange={(smoothing) => onChange({ smoothing })}
               />

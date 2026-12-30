@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { observer } from 'mobx-react-lite';
+import { decodeLlmRouteId } from '@ophinion/client/llm';
 import { useLocalSearchParams, usePathname, useRouter } from 'expo-router';
 import PanelRight from 'lucide-react-native/icons/panel-right';
 import {
+  useMessages,
   Alert,
   Button,
   IconButton,
@@ -21,7 +23,6 @@ import {
   type TutorWorkspaceActions,
 } from '@ophinion/ui';
 import { metrics } from '@ophinion/ui/tokens';
-import { SHELL_SESSION_ERROR, SHELL_SESSIONS_ERROR } from './model';
 import { useLlmModel } from '../llm/provider';
 import { useShellModel } from './context';
 import { useLearningConnection } from '../learning/connection-provider';
@@ -39,6 +40,17 @@ const WorkspaceModelSelector = observer(function WorkspaceModelSelector({
   const model = useShellModel();
   const llm = useLlmModel();
   const router = useRouter();
+  const selected = model.activeModelSelection.modelId;
+  const stale =
+    model.usesLlmModelCatalog &&
+    model.modelCatalog.some(
+      (option) => option.id === selected && option.unavailableReason === 'stale',
+    );
+  const connected = llm.connected;
+  useEffect(() => {
+    if (connected && stale && selected)
+      void llm.refreshIfStale(decodeLlmRouteId(selected).configId);
+  }, [llm, connected, stale, selected]);
   return (
     <ModelSelector
       models={model.modelCatalog}
@@ -61,6 +73,7 @@ const HomeWorkspace = observer(function HomeWorkspace() {
   const openers = useShellOpeners();
   const colors = useTheme();
   const modelId = model.activeModelSelection.modelId;
+  const t = useMessages();
   useEffect(() => {
     if (modelId !== undefined) void model.ensureTutorAccess(modelId);
   }, [model, modelId]);
@@ -85,13 +98,13 @@ const HomeWorkspace = observer(function HomeWorkspace() {
 
   return (
     <SessionWorkspace
-      title="Session workspace"
+      title={t('sessions')}
       messages={[]}
       emptyActions={<StudyPanel />}
       actions={
         <IconButton
           ref={openers?.context}
-          label={model.contextRequested ? 'Hide context' : 'Context'}
+          label={model.contextRequested ? t('hideContext') : t('shellContext')}
           onPress={model.contextRequested ? model.closeContext : model.requestContext}
           icon={<PanelRight size={metrics.iconSize.md} color={colors.foregroundMuted} />}
         />
@@ -119,6 +132,7 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
   const router = useRouter();
   const openers = useShellOpeners();
   const colors = useTheme();
+  const t = useMessages();
   const messages = model.activeSessionMessages;
   const intent = model.composerIntentFor(id);
   const study = useCardActions(id, messages);
@@ -205,12 +219,12 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
   const actionError = model.activeActionError;
   return (
     <Stack gap={0} fill>
-      {actionError ? <Alert title="Session change failed" message={actionError} /> : null}
+      {actionError ? <Alert title={t('sessionChangeFailed')} message={actionError} /> : null}
       {model.activeBusy && !model.activeSending ? (
-        <LoadingState label="Waiting for the current response to finish" />
+        <LoadingState label={t('waitingResponse')} />
       ) : null}
       <SessionWorkspace
-        title={model.activeSessionTitle ?? 'New session'}
+        title={model.activeSessionTitle ?? t('newSession')}
         messages={messages}
         hasOlderMessages={model.activeHasOlderMessages}
         loadingOlderMessages={model.activeLoadingOlderMessages}
@@ -223,7 +237,7 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
         actions={
           <IconButton
             ref={openers?.context}
-            label={model.contextRequested ? 'Hide context' : 'Context'}
+            label={model.contextRequested ? t('hideContext') : t('shellContext')}
             onPress={model.contextRequested ? model.closeContext : model.requestContext}
             icon={<PanelRight size={metrics.iconSize.md} color={colors.foregroundMuted} />}
           />
@@ -264,6 +278,7 @@ const ActiveWorkspace = observer(function ActiveWorkspace({ id }: { id: string }
 
 const LoadingSession = observer(function LoadingSession({ title }: { title: string }) {
   const model = useShellModel();
+  const t = useMessages();
   return (
     <Stack gap={0} fill>
       <ShellTopBar
@@ -271,7 +286,7 @@ const LoadingSession = observer(function LoadingSession({ title }: { title: stri
         sidebarOpen={model.sidebarOpen}
         onToggleSidebar={model.toggleSidebar}
       />
-      <LoadingState label="Loading session" />
+      <LoadingState label={t('loadingSession')} />
     </Stack>
   );
 });
@@ -311,16 +326,17 @@ const ActiveSessionContent = observer(function ActiveSessionContent({
   title: string;
 }) {
   const model = useShellModel();
+  const t = useMessages();
   if (model.activeSessionId !== id) return <LoadingSession title={title} />;
   if (model.activeSessionStatus === 'ready') return <ActiveWorkspace key={id} id={id} />;
   if (model.activeSessionStatus === 'error') {
     return (
       <SessionProblem
         title={title}
-        message={model.activeSessionError ?? SHELL_SESSION_ERROR}
+        message={model.activeSessionError ?? t('sessionHistoryUnavailableConnection')}
         action={
           <Button variant="outline" onPress={() => void model.loadSession(id)}>
-            Try again
+            {t('tryAgain')}
           </Button>
         }
       />
@@ -331,13 +347,14 @@ const ActiveSessionContent = observer(function ActiveSessionContent({
 
 const SessionsLoadError = observer(function SessionsLoadError() {
   const model = useShellModel();
+  const t = useMessages();
   return (
     <SessionProblem
-      title="Session workspace"
-      message={model.sessionsError ?? SHELL_SESSIONS_ERROR}
+      title={t('sessions')}
+      message={model.sessionsError ?? t('sessionHistoryUnavailableConnection')}
       action={
         <Button variant="outline" onPress={() => void model.loadSessions()}>
-          Try again
+          {t('tryAgain')}
         </Button>
       }
     />
@@ -347,6 +364,7 @@ const SessionsLoadError = observer(function SessionsLoadError() {
 const MissingSession = observer(function MissingSession() {
   const model = useShellModel();
   const router = useRouter();
+  const t = useMessages();
 
   function startNewSession(): void {
     const id = model.newSession();
@@ -355,13 +373,13 @@ const MissingSession = observer(function MissingSession() {
 
   return (
     <SessionProblem
-      title="Session not found"
-      message="This session is not available in this workspace. Start a new session or return to the session workspace."
+      title={t('sessionNotFound')}
+      message={t('sessionNotFoundMessage')}
       action={
         <>
-          <Button onPress={startNewSession}>Start a new session</Button>
+          <Button onPress={startNewSession}>{t('startNewSession')}</Button>
           <Button variant="outline" onPress={() => router.navigate('/')}>
-            Back to workspace
+            {t('backToWorkspace')}
           </Button>
         </>
       }
@@ -372,6 +390,7 @@ const MissingSession = observer(function MissingSession() {
 export const SessionRoute = observer(function SessionRoute({ sessionId }: SessionRouteProps) {
   const model = useShellModel();
   const router = useRouter();
+  const t = useMessages();
   const { study } = useLocalSearchParams<{ study?: string }>();
   const handled = useRef<string | undefined>(undefined);
   // On wide screens the origin stays mounted under Settings. Never navigate out of the dialog.
@@ -405,10 +424,10 @@ export const SessionRoute = observer(function SessionRoute({ sessionId }: Sessio
   if (id === null) return <HomeWorkspace />;
   if (status === 'missing') return <MissingSession />;
   if (status === 'error') return <SessionsLoadError />;
-  if (status === 'loading') return <LoadingSession title="Session workspace" />;
+  if (status === 'loading') return <LoadingSession title={t('sessions')} />;
   const title =
     model.activeSessionId === id
       ? model.activeSessionTitle
       : model.sessions.find((session) => session.id === id)?.title;
-  return <ActiveSessionContent id={id} title={title ?? 'Session workspace'} />;
+  return <ActiveSessionContent id={id} title={title ?? t('sessions')} />;
 });

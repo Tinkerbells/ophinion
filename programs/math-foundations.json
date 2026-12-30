@@ -1,0 +1,1033 @@
+{
+  "schemaVersion": 1,
+  "program": "math-foundations",
+  "concepts": [
+    {
+      "id": "num-place-value",
+      "title": "Place Value and Comparing Whole Numbers",
+      "description": "Read, write, and compare whole numbers using place value through millions, and identify the value of a given digit.",
+      "topic": "number-sense",
+      "prerequisites": []
+    },
+    {
+      "id": "num-rounding",
+      "title": "Rounding and Estimation",
+      "description": "Round whole numbers to a named place value and estimate sums, differences, products, and quotients to check reasonableness.",
+      "topic": "number-sense",
+      "prerequisites": ["num-place-value"]
+    },
+    {
+      "id": "num-add-whole",
+      "title": "Multi-Digit Addition",
+      "description": "Add whole numbers up to five digits with carrying, and verify the result by adding in a different order or by estimation.",
+      "topic": "number-sense",
+      "prerequisites": ["num-place-value"]
+    },
+    {
+      "id": "num-sub-whole",
+      "title": "Multi-Digit Subtraction",
+      "description": "Subtract whole numbers with borrowing across zeros and check the difference by addition.",
+      "topic": "number-sense",
+      "prerequisites": ["num-add-whole"]
+    },
+    {
+      "id": "num-mul-whole",
+      "title": "Multi-Digit Multiplication",
+      "description": "Multiply multi-digit whole numbers using partial products or the standard algorithm, and estimate the product to catch placement errors.",
+      "topic": "number-sense",
+      "prerequisites": ["num-add-whole", "num-place-value"]
+    },
+    {
+      "id": "num-div-whole",
+      "title": "Long Division with Remainders",
+      "description": "Divide whole numbers using long division, interpret the quotient and remainder, and check by multiplying divisor by quotient then adding the remainder.",
+      "topic": "number-sense",
+      "prerequisites": ["num-mul-whole", "num-sub-whole"]
+    },
+    {
+      "id": "num-order-ops",
+      "title": "Order of Operations",
+      "description": "Evaluate whole-number expressions with parentheses and the four operations using the standard order of operations.",
+      "topic": "number-sense",
+      "prerequisites": ["num-add-whole", "num-sub-whole", "num-mul-whole", "num-div-whole"]
+    },
+    {
+      "id": "num-primes",
+      "title": "Prime and Composite Numbers",
+      "description": "Test whether a whole number is prime or composite, list prime numbers up to 100, and write a composite number as a product of primes.",
+      "topic": "number-sense",
+      "prerequisites": ["num-mul-whole", "num-div-whole"]
+    },
+    {
+      "id": "num-factors-multiples",
+      "title": "Factors, Multiples, GCF, and LCM",
+      "description": "Find factors and multiples, compute greatest common factor and least common multiple by listing or prime factorization, and use each in a word problem.",
+      "topic": "number-sense",
+      "prerequisites": ["num-primes", "num-div-whole"]
+    },
+    {
+      "id": "num-integers",
+      "title": "Integers and Absolute Value",
+      "description": "Locate integers on a number line, compare and order signed numbers, and evaluate absolute value as distance from zero.",
+      "topic": "number-sense",
+      "prerequisites": ["num-place-value"]
+    },
+    {
+      "id": "num-add-sub-integers",
+      "title": "Adding and Subtracting Integers",
+      "description": "Add and subtract signed integers using a number line or rules for opposite signs, including expressions with consecutive signs.",
+      "topic": "number-sense",
+      "prerequisites": ["num-integers"]
+    },
+    {
+      "id": "num-mul-div-integers",
+      "title": "Multiplying and Dividing Integers",
+      "description": "Multiply and divide signed integers and determine the sign of a product or quotient with two or more negative factors.",
+      "topic": "number-sense",
+      "prerequisites": ["num-mul-whole", "num-div-whole", "num-integers"]
+    },
+    {
+      "id": "num-exponents",
+      "title": "Whole-Number Exponents",
+      "description": "Write repeated multiplication as a power and evaluate powers with positive whole-number exponents, including powers of zero and one.",
+      "topic": "number-sense",
+      "prerequisites": ["num-mul-whole"]
+    },
+    {
+      "id": "num-squares-cubes",
+      "title": "Perfect Squares and Cubes",
+      "description": "Recognize and evaluate perfect squares and cubes up to 12 squared and 10 cubed, and connect geometric area and volume to those powers.",
+      "topic": "number-sense",
+      "prerequisites": ["num-exponents"]
+    },
+    {
+      "id": "num-square-roots",
+      "title": "Square Roots",
+      "description": "Find principal square roots of perfect squares and estimate square roots of non-perfect squares between consecutive integers.",
+      "topic": "number-sense",
+      "prerequisites": ["num-squares-cubes"]
+    },
+    {
+      "id": "num-order-ops-exponents",
+      "title": "Order of Operations with Exponents",
+      "description": "Evaluate numeric expressions containing parentheses, exponents, and all four operations, including fraction bars as grouping symbols.",
+      "topic": "number-sense",
+      "prerequisites": ["num-order-ops", "num-exponents"]
+    },
+    {
+      "id": "num-number-properties",
+      "title": "Properties of Operations",
+      "description": "Identify and apply commutative, associative, identity, inverse, and distributive properties to rewrite numeric expressions without changing their value.",
+      "topic": "number-sense",
+      "prerequisites": ["num-add-sub-integers", "num-mul-div-integers"]
+    },
+    {
+      "id": "num-integer-word-problems",
+      "title": "Signed Number and Order-of-Operations Word Problems",
+      "description": "Translate multi-step real-world situations into signed-number expressions and evaluate them with the correct order of operations.",
+      "topic": "number-sense",
+      "prerequisites": ["num-order-ops-exponents", "num-add-sub-integers", "num-mul-div-integers"]
+    },
+    {
+      "id": "frac-meaning",
+      "title": "Fraction Meaning and Number-Line Placement",
+      "description": "Represent a fraction as a part of a whole and as a point on the number line, and interpret the numerator and denominator.",
+      "topic": "fractions",
+      "prerequisites": ["num-place-value"]
+    },
+    {
+      "id": "frac-equivalent",
+      "title": "Equivalent Fractions and Simplifying",
+      "description": "Generate equivalent fractions and reduce a fraction to lowest terms using common factors.",
+      "topic": "fractions",
+      "prerequisites": ["frac-meaning", "num-factors-multiples"]
+    },
+    {
+      "id": "frac-compare",
+      "title": "Comparing and Ordering Fractions",
+      "description": "Compare and order fractions and mixed numbers using common denominators, benchmark fractions, or cross-multiplication.",
+      "topic": "fractions",
+      "prerequisites": ["frac-equivalent"]
+    },
+    {
+      "id": "frac-mixed",
+      "title": "Mixed Numbers and Improper Fractions",
+      "description": "Convert between mixed numbers and improper fractions and use both forms in simple calculations.",
+      "topic": "fractions",
+      "prerequisites": ["frac-meaning", "num-div-whole"]
+    },
+    {
+      "id": "frac-add-sub-like",
+      "title": "Adding and Subtracting Like Denominators",
+      "description": "Add and subtract fractions and mixed numbers with like denominators, simplify the result, and borrow when needed.",
+      "topic": "fractions",
+      "prerequisites": ["frac-mixed", "frac-equivalent"]
+    },
+    {
+      "id": "frac-add-sub-unlike",
+      "title": "Adding and Subtracting Unlike Denominators",
+      "description": "Add and subtract fractions and mixed numbers with unlike denominators by finding a common denominator and simplifying.",
+      "topic": "fractions",
+      "prerequisites": ["frac-add-sub-like", "num-factors-multiples"]
+    },
+    {
+      "id": "frac-multiply",
+      "title": "Multiplying Fractions and Mixed Numbers",
+      "description": "Multiply fractions and mixed numbers, simplify before multiplying when possible, and interpret the product in context.",
+      "topic": "fractions",
+      "prerequisites": ["frac-mixed", "num-mul-whole"]
+    },
+    {
+      "id": "frac-divide",
+      "title": "Dividing Fractions and Mixed Numbers",
+      "description": "Divide fractions and mixed numbers using the reciprocal of the divisor and explain why the procedure works.",
+      "topic": "fractions",
+      "prerequisites": ["frac-multiply", "frac-mixed"]
+    },
+    {
+      "id": "frac-word-problems",
+      "title": "Fraction Word Problems",
+      "description": "Solve multi-step word problems involving addition, subtraction, multiplication, and division of fractions and mixed numbers.",
+      "topic": "fractions",
+      "prerequisites": ["frac-add-sub-unlike", "frac-multiply", "frac-divide"]
+    },
+    {
+      "id": "frac-fraction-of-number",
+      "title": "Fraction of a Whole Number",
+      "description": "Compute a fractional part of a quantity by multiplying, and solve inverse problems that recover the whole from a fractional part.",
+      "topic": "fractions",
+      "prerequisites": ["frac-multiply"]
+    },
+    {
+      "id": "dec-place-value",
+      "title": "Decimal Place Value and Rounding",
+      "description": "Read, write, compare, order, and round decimals through thousandths using place value.",
+      "topic": "decimals-percents",
+      "prerequisites": ["num-place-value"]
+    },
+    {
+      "id": "dec-add-sub",
+      "title": "Adding and Subtracting Decimals",
+      "description": "Add and subtract decimals by aligning decimal points and place value, including problems with different numbers of decimal places.",
+      "topic": "decimals-percents",
+      "prerequisites": ["dec-place-value", "num-add-whole"]
+    },
+    {
+      "id": "dec-multiply",
+      "title": "Multiplying Decimals",
+      "description": "Multiply decimals using whole-number multiplication and place the decimal point by estimating or counting decimal places.",
+      "topic": "decimals-percents",
+      "prerequisites": ["dec-add-sub", "num-mul-whole"]
+    },
+    {
+      "id": "dec-divide",
+      "title": "Dividing Decimals",
+      "description": "Divide decimals by whole numbers and by decimals by moving the decimal point in both divisor and dividend.",
+      "topic": "decimals-percents",
+      "prerequisites": ["dec-multiply", "num-div-whole"]
+    },
+    {
+      "id": "dec-fraction-convert",
+      "title": "Converting Between Fractions and Decimals",
+      "description": "Convert terminating decimals to fractions in lowest terms and convert fractions to terminating decimals by division; recognize repeating decimals as nonterminating.",
+      "topic": "decimals-percents",
+      "prerequisites": ["frac-equivalent", "dec-place-value", "num-div-whole"]
+    },
+    {
+      "id": "pct-meaning",
+      "title": "Percents as Ratios and Decimals",
+      "description": "Interpret a percent as a ratio out of 100 and convert among percents, decimals, and fractions.",
+      "topic": "decimals-percents",
+      "prerequisites": ["dec-fraction-convert"]
+    },
+    {
+      "id": "pct-of-number",
+      "title": "Finding a Percent of a Number",
+      "description": "Compute a percent of a quantity using a decimal or fraction multiplier, including benchmarks such as 10%, 25%, and 150%.",
+      "topic": "decimals-percents",
+      "prerequisites": ["pct-meaning", "dec-multiply"]
+    },
+    {
+      "id": "pct-find-base",
+      "title": "Finding the Whole, Part, or Percent",
+      "description": "Solve percent equations for an unknown part, whole, or percent using the relationship part = percent times whole.",
+      "topic": "decimals-percents",
+      "prerequisites": ["pct-of-number"]
+    },
+    {
+      "id": "pct-change",
+      "title": "Percent Increase and Decrease",
+      "description": "Compute percent change and apply successive percent increases or decreases, including discounts, markups, and tax.",
+      "topic": "decimals-percents",
+      "prerequisites": ["pct-of-number", "dec-multiply"]
+    },
+    {
+      "id": "ratio-meaning",
+      "title": "Ratios and Unit Rates",
+      "description": "Write, simplify, and interpret ratios; compute unit rates and use them to compare quantities.",
+      "topic": "decimals-percents",
+      "prerequisites": ["frac-equivalent", "num-div-whole"]
+    },
+    {
+      "id": "prop-solve",
+      "title": "Solving Proportions",
+      "description": "Determine whether two ratios form a proportion and solve proportions for a missing value using cross-products or a scale factor.",
+      "topic": "decimals-percents",
+      "prerequisites": ["ratio-meaning", "frac-equivalent"]
+    },
+    {
+      "id": "prop-scale",
+      "title": "Scale Drawings and Similar Figures",
+      "description": "Use proportions to solve scale-drawing and similar-figure problems, including finding a missing side length.",
+      "topic": "decimals-percents",
+      "prerequisites": ["prop-solve"]
+    },
+    {
+      "id": "pct-applications",
+      "title": "Percent and Proportion Applications",
+      "description": "Solve multi-step problems involving simple interest, commission, percent error, or constant speed using percents or proportions and check units.",
+      "topic": "decimals-percents",
+      "prerequisites": ["pct-change", "prop-solve"]
+    },
+    {
+      "id": "alg-variables",
+      "title": "Variables and Algebraic Expressions",
+      "description": "Identify variables, coefficients, constants, and terms, and write an algebraic expression for a stated quantity.",
+      "topic": "expressions",
+      "prerequisites": ["num-number-properties"]
+    },
+    {
+      "id": "alg-evaluate",
+      "title": "Evaluating Algebraic Expressions",
+      "description": "Evaluate algebraic expressions and formulas by substituting given values and following the order of operations, including negative values.",
+      "topic": "expressions",
+      "prerequisites": ["alg-variables", "num-order-ops-exponents", "num-mul-div-integers"]
+    },
+    {
+      "id": "alg-translate",
+      "title": "Translating Words into Expressions",
+      "description": "Translate verbal phrases and multi-step statements into algebraic expressions, distinguishing subtraction order and grouping.",
+      "topic": "expressions",
+      "prerequisites": ["alg-variables"]
+    },
+    {
+      "id": "alg-combine-like",
+      "title": "Combining Like Terms",
+      "description": "Simplify algebraic expressions by combining like terms and identifying when terms cannot be combined.",
+      "topic": "expressions",
+      "prerequisites": ["alg-variables", "num-number-properties"]
+    },
+    {
+      "id": "alg-distribute",
+      "title": "The Distributive Property with Variables",
+      "description": "Expand expressions using the distributive property, including distributing a negative factor and distributing over a sum or difference.",
+      "topic": "expressions",
+      "prerequisites": ["alg-combine-like", "num-number-properties"]
+    },
+    {
+      "id": "alg-simplify",
+      "title": "Simplifying Multi-Step Expressions",
+      "description": "Simplify expressions that require both distribution and combining like terms, and check equivalence by evaluating at a test value.",
+      "topic": "expressions",
+      "prerequisites": ["alg-distribute", "alg-combine-like"]
+    },
+    {
+      "id": "alg-exp-product",
+      "title": "Product Rule for Exponents",
+      "description": "Apply the product rule to multiply powers with the same base and simplify multi-factor monomial products.",
+      "topic": "expressions",
+      "prerequisites": ["num-exponents", "num-mul-div-integers"]
+    },
+    {
+      "id": "alg-exp-quotient",
+      "title": "Quotient Rule for Exponents",
+      "description": "Apply the quotient rule to divide powers with the same base and simplify expressions that combine multiplication and division of powers.",
+      "topic": "expressions",
+      "prerequisites": ["alg-exp-product", "num-div-whole"]
+    },
+    {
+      "id": "alg-exp-power",
+      "title": "Power of a Power and Power of a Product",
+      "description": "Raise a power or a product to a power, including negative coefficients, and simplify expressions with nested exponents.",
+      "topic": "expressions",
+      "prerequisites": ["alg-exp-quotient"]
+    },
+    {
+      "id": "alg-exp-zero-negative",
+      "title": "Zero and Negative Exponents",
+      "description": "Evaluate and rewrite expressions with zero or negative integer exponents as positive powers, including fractions and variables.",
+      "topic": "expressions",
+      "prerequisites": ["alg-exp-power", "frac-divide"]
+    },
+    {
+      "id": "alg-scientific",
+      "title": "Scientific Notation",
+      "description": "Convert between standard form and scientific notation, compare magnitudes, and multiply or divide numbers in scientific notation.",
+      "topic": "expressions",
+      "prerequisites": ["num-order-ops-exponents", "alg-exp-zero-negative"]
+    },
+    {
+      "id": "alg-exp-word",
+      "title": "Exponential Expressions in Context",
+      "description": "Model repeated growth or decay with exponent expressions and evaluate them for a given input using a calculator or exact powers.",
+      "topic": "expressions",
+      "prerequisites": ["alg-exp-zero-negative", "alg-translate"]
+    },
+    {
+      "id": "lin-one-step",
+      "title": "Solving One-Step Equations",
+      "description": "Solve one-step equations using inverse operations and check the solution by substitution.",
+      "topic": "linear-equations",
+      "prerequisites": ["alg-combine-like", "num-add-sub-integers"]
+    },
+    {
+      "id": "lin-two-step",
+      "title": "Solving Two-Step Equations",
+      "description": "Solve two-step equations by reversing the order of operations and check the solution by substitution.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-one-step"]
+    },
+    {
+      "id": "lin-both-sides",
+      "title": "Equations with Variables on Both Sides",
+      "description": "Collect variables on one side and constants on the other to solve linear equations, including equations with negative coefficients.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-two-step", "alg-combine-like"]
+    },
+    {
+      "id": "lin-distribute",
+      "title": "Solving Equations with Distribution",
+      "description": "Solve multi-step linear equations that require the distributive property, combining like terms, and clearing parentheses.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-both-sides", "alg-distribute"]
+    },
+    {
+      "id": "lin-fractions",
+      "title": "Linear Equations with Fractions and Decimals",
+      "description": "Solve linear equations containing fractions or decimals by clearing denominators or decimals and simplifying.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-distribute", "frac-add-sub-unlike", "dec-add-sub"]
+    },
+    {
+      "id": "lin-special",
+      "title": "Identities and Equations with No Solution",
+      "description": "Determine whether a linear equation has one solution, no solution, or infinitely many solutions by simplifying both sides.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-both-sides", "lin-distribute"]
+    },
+    {
+      "id": "lin-literal",
+      "title": "Solving Literal Equations and Formulas",
+      "description": "Rearrange a formula or literal equation to isolate a specified variable, including variables with coefficients or denominators.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-fractions", "lin-distribute"]
+    },
+    {
+      "id": "lin-word-problems",
+      "title": "Linear Equation Word Problems",
+      "description": "Translate a multi-step word problem into a linear equation, solve it, interpret the result in context, and check reasonableness.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-distribute", "alg-translate"]
+    },
+    {
+      "id": "lin-age-motion",
+      "title": "Motion, Mixture, and Work Problems",
+      "description": "Set up and solve word problems involving uniform motion, mixtures, or rates using a consistent variable definition.",
+      "topic": "linear-equations",
+      "prerequisites": ["lin-word-problems", "prop-solve"]
+    },
+    {
+      "id": "ineq-one-step",
+      "title": "Solving and Graphing One-Step Inequalities",
+      "description": "Solve one-step inequalities and graph their solutions on a number line, using an open or closed circle for strict or inclusive bounds.",
+      "topic": "inequalities",
+      "prerequisites": ["lin-one-step"]
+    },
+    {
+      "id": "ineq-multi-step",
+      "title": "Solving Multi-Step Inequalities",
+      "description": "Solve multi-step inequalities, reverse the inequality sign when multiplying or dividing by a negative number, and graph the solution.",
+      "topic": "inequalities",
+      "prerequisites": ["ineq-one-step", "lin-distribute", "lin-both-sides"]
+    },
+    {
+      "id": "ineq-compound",
+      "title": "Compound Inequalities",
+      "description": "Solve and graph compound inequalities joined by AND or OR and express the solution in interval or set notation.",
+      "topic": "inequalities",
+      "prerequisites": ["ineq-multi-step"]
+    },
+    {
+      "id": "ineq-absolute-value",
+      "title": "Absolute Value Equations and Inequalities",
+      "description": "Solve and graph absolute value equations and inequalities by rewriting them as two related linear statements.",
+      "topic": "inequalities",
+      "prerequisites": ["ineq-compound", "num-integers"]
+    },
+    {
+      "id": "ineq-word-problems",
+      "title": "Inequality Word Problems",
+      "description": "Translate constraints and ranges from real-world contexts into linear inequalities, solve them, and interpret the feasible values.",
+      "topic": "inequalities",
+      "prerequisites": ["ineq-multi-step", "alg-translate"]
+    },
+    {
+      "id": "coord-plane",
+      "title": "The Coordinate Plane",
+      "description": "Plot and identify ordered pairs and quadrants, and determine whether a point satisfies a given equation.",
+      "topic": "linear-functions",
+      "prerequisites": ["num-integers"]
+    },
+    {
+      "id": "coord-intercepts",
+      "title": "x- and y-Intercepts",
+      "description": "Find x- and y-intercepts of a linear equation from its graph or equation and use them to graph the line.",
+      "topic": "linear-functions",
+      "prerequisites": ["coord-plane", "lin-two-step"]
+    },
+    {
+      "id": "line-slope",
+      "title": "Slope of a Line",
+      "description": "Compute slope from a graph, table, or two points using rise over run and distinguish positive, negative, zero, and undefined slope.",
+      "topic": "linear-functions",
+      "prerequisites": ["coord-plane", "frac-equivalent", "num-mul-div-integers"]
+    },
+    {
+      "id": "line-slope-intercept",
+      "title": "Slope-Intercept Form",
+      "description": "Identify slope and y-intercept from y = mx + b and graph a line by plotting the intercept and applying the slope.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-slope", "coord-intercepts"]
+    },
+    {
+      "id": "line-write-equation",
+      "title": "Writing Linear Equations from Graphs and Points",
+      "description": "Write the equation of a line in slope-intercept form given its graph, slope and a point, or two points.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-slope-intercept"]
+    },
+    {
+      "id": "line-point-slope",
+      "title": "Point-Slope Form",
+      "description": "Write and convert linear equations in point-slope form, and use the form to find an equation from a point and slope.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-write-equation"]
+    },
+    {
+      "id": "line-standard",
+      "title": "Standard Form and Equivalent Linear Equations",
+      "description": "Convert among slope-intercept, point-slope, and standard forms and identify equivalent linear equations.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-point-slope", "lin-literal"]
+    },
+    {
+      "id": "line-parallel-perpendicular",
+      "title": "Parallel and Perpendicular Lines",
+      "description": "Determine whether lines are parallel, perpendicular, or neither from equations or graphs, and write equations of parallel or perpendicular lines.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-slope-intercept", "line-write-equation"]
+    },
+    {
+      "id": "line-horizontal-vertical",
+      "title": "Horizontal and Vertical Lines",
+      "description": "Identify, graph, and write equations of horizontal and vertical lines and distinguish their slopes.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-slope", "coord-plane"]
+    },
+    {
+      "id": "func-relations",
+      "title": "Relations, Domain, and Range",
+      "description": "Determine whether a relation is a function from a set of pairs, table, or graph, and identify domain and range using the vertical-line test.",
+      "topic": "linear-functions",
+      "prerequisites": ["coord-plane"]
+    },
+    {
+      "id": "func-notation",
+      "title": "Function Notation and Evaluation",
+      "description": "Read and evaluate functions written in f(x) notation, including composite inputs and expressions as inputs.",
+      "topic": "linear-functions",
+      "prerequisites": ["func-relations", "alg-evaluate"]
+    },
+    {
+      "id": "func-linear-nonlinear",
+      "title": "Linear and Nonlinear Functions",
+      "description": "Classify functions as linear or nonlinear from equations, tables, and graphs, and explain what constant versus varying rate of change means.",
+      "topic": "linear-functions",
+      "prerequisites": ["func-relations", "line-slope"]
+    },
+    {
+      "id": "func-rate-of-change",
+      "title": "Rate of Change and Initial Value",
+      "description": "Interpret slope as a rate of change and the y-intercept as an initial value in tables, graphs, and applied contexts.",
+      "topic": "linear-functions",
+      "prerequisites": ["func-linear-nonlinear", "line-slope-intercept"]
+    },
+    {
+      "id": "func-domain-range-applied",
+      "title": "Domain and Range in Context",
+      "description": "Choose a reasonable domain and range for a real-world function and explain restrictions imposed by the context.",
+      "topic": "linear-functions",
+      "prerequisites": ["func-relations", "ineq-word-problems"]
+    },
+    {
+      "id": "func-transformations-linear",
+      "title": "Transformations of Linear Graphs",
+      "description": "Describe and graph vertical and horizontal shifts and reflections of y = x and y = mx + b.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-slope-intercept", "func-notation"]
+    },
+    {
+      "id": "line-scatter-fit",
+      "title": "Scatter Plots and Lines of Best Fit",
+      "description": "Interpret a scatter plot, estimate a line of best fit and correlation direction, and use the line to make a prediction.",
+      "topic": "linear-functions",
+      "prerequisites": ["line-slope-intercept", "func-rate-of-change"]
+    },
+    {
+      "id": "sys-graphing",
+      "title": "Solving Systems by Graphing",
+      "description": "Solve a system of two linear equations by graphing and identify the solution as the intersection point.",
+      "topic": "systems",
+      "prerequisites": ["line-slope-intercept", "coord-intercepts"]
+    },
+    {
+      "id": "sys-substitution",
+      "title": "Solving Systems by Substitution",
+      "description": "Solve a system of linear equations using substitution, including equations that require solving for a variable first.",
+      "topic": "systems",
+      "prerequisites": ["sys-graphing", "lin-distribute"]
+    },
+    {
+      "id": "sys-elimination",
+      "title": "Solving Systems by Elimination",
+      "description": "Solve a system by adding, subtracting, or scaling equations to eliminate a variable.",
+      "topic": "systems",
+      "prerequisites": ["sys-substitution", "lin-both-sides"]
+    },
+    {
+      "id": "sys-special",
+      "title": "Systems with No or Infinitely Many Solutions",
+      "description": "Classify a linear system as having one, zero, or infinitely many solutions from its equations or graph.",
+      "topic": "systems",
+      "prerequisites": ["sys-elimination", "line-parallel-perpendicular"]
+    },
+    {
+      "id": "sys-word-problems",
+      "title": "Systems of Equations Word Problems",
+      "description": "Translate a two-variable situation into a system, solve it, and interpret both values in context.",
+      "topic": "systems",
+      "prerequisites": ["sys-elimination", "lin-word-problems"]
+    },
+    {
+      "id": "sys-inequalities",
+      "title": "Graphing Systems of Linear Inequalities",
+      "description": "Graph the solution region of a system of two linear inequalities and test a point to verify the shaded region.",
+      "topic": "systems",
+      "prerequisites": ["sys-graphing", "ineq-multi-step"]
+    },
+    {
+      "id": "poly-classify",
+      "title": "Classifying Polynomials",
+      "description": "Identify monomials, binomials, trinomials, and polynomials; state degree, leading coefficient, and number of terms.",
+      "topic": "polynomials",
+      "prerequisites": ["alg-exp-product", "alg-combine-like"]
+    },
+    {
+      "id": "poly-add-sub",
+      "title": "Adding and Subtracting Polynomials",
+      "description": "Add and subtract polynomials by combining like terms, including vertical and horizontal formats.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-classify"]
+    },
+    {
+      "id": "poly-mul-monomial",
+      "title": "Multiplying Polynomials by Monomials",
+      "description": "Multiply monomials by polynomials using the distributive property and exponent rules.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-add-sub", "alg-distribute"]
+    },
+    {
+      "id": "poly-mul-binomials",
+      "title": "Multiplying Binomials",
+      "description": "Multiply two binomials using the distributive property or FOIL and simplify the result.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-mul-monomial", "alg-simplify"]
+    },
+    {
+      "id": "poly-special-products",
+      "title": "Special Products of Binomials",
+      "description": "Recognize and expand perfect-square binomials and difference-of-squares products without full FOIL.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-mul-binomials"]
+    },
+    {
+      "id": "poly-div-monomial",
+      "title": "Dividing a Polynomial by a Monomial",
+      "description": "Divide each term of a polynomial by a monomial using the quotient rule for exponents.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-add-sub", "alg-exp-quotient"]
+    },
+    {
+      "id": "factor-gcf",
+      "title": "Factoring Out the Greatest Common Factor",
+      "description": "Factor the greatest common factor from a polynomial, including factoring out a negative leading coefficient.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-classify", "num-factors-multiples"]
+    },
+    {
+      "id": "factor-grouping",
+      "title": "Factoring by Grouping",
+      "description": "Factor four-term polynomials by grouping pairs of terms and extracting a common binomial factor.",
+      "topic": "polynomials",
+      "prerequisites": ["factor-gcf", "poly-mul-binomials"]
+    },
+    {
+      "id": "factor-trinomial-a1",
+      "title": "Factoring Trinomials with Leading Coefficient 1",
+      "description": "Factor quadratic trinomials of the form x^2 + bx + c by finding a factor pair with the required sum and product.",
+      "topic": "polynomials",
+      "prerequisites": ["factor-gcf", "poly-mul-binomials"]
+    },
+    {
+      "id": "factor-trinomial-general",
+      "title": "Factoring Trinomials with Leading Coefficient Not 1",
+      "description": "Factor trinomials of the form ax^2 + bx + c using grouping, the ac method, or trial and error.",
+      "topic": "polynomials",
+      "prerequisites": ["factor-trinomial-a1", "factor-grouping"]
+    },
+    {
+      "id": "factor-difference-squares",
+      "title": "Factoring a Difference of Squares",
+      "description": "Recognize and factor a difference of two squares, including expressions with common factors.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-special-products", "factor-gcf"]
+    },
+    {
+      "id": "factor-perfect-square",
+      "title": "Factoring Perfect-Square Trinomials",
+      "description": "Recognize and factor perfect-square trinomials and connect the factors to the expanded square of a binomial.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-special-products", "factor-trinomial-a1"]
+    },
+    {
+      "id": "factor-completely",
+      "title": "Factoring Polynomials Completely",
+      "description": "Choose an appropriate factoring strategy and factor a polynomial completely, checking by multiplication.",
+      "topic": "polynomials",
+      "prerequisites": [
+        "factor-trinomial-general",
+        "factor-difference-squares",
+        "factor-perfect-square",
+        "factor-grouping"
+      ]
+    },
+    {
+      "id": "poly-solve-factoring",
+      "title": "Solving Polynomial Equations by Factoring",
+      "description": "Use the zero-product property to solve quadratic and higher-degree polynomial equations that factor.",
+      "topic": "polynomials",
+      "prerequisites": ["factor-completely", "lin-distribute"]
+    },
+    {
+      "id": "poly-factor-word",
+      "title": "Polynomial Application Problems",
+      "description": "Model area, revenue, or projectile situations with a polynomial equation, solve by factoring when possible, and reject unreasonable roots.",
+      "topic": "polynomials",
+      "prerequisites": ["poly-solve-factoring", "lin-word-problems"]
+    },
+    {
+      "id": "quad-graph",
+      "title": "Graphing Quadratic Functions",
+      "description": "Identify the vertex, axis of symmetry, direction of opening, and intercepts of a parabola from its equation or graph.",
+      "topic": "quadratics",
+      "prerequisites": ["func-notation", "poly-classify", "func-linear-nonlinear"]
+    },
+    {
+      "id": "quad-vertex-form",
+      "title": "Vertex Form of a Quadratic",
+      "description": "Rewrite or read a quadratic in vertex form, identify the vertex and axis of symmetry, and graph using transformations of y = x^2.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-graph", "func-transformations-linear"]
+    },
+    {
+      "id": "quad-complete-square",
+      "title": "Completing the Square",
+      "description": "Complete the square for a quadratic expression and use the result to rewrite the quadratic in vertex form.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-vertex-form", "poly-special-products"]
+    },
+    {
+      "id": "quad-square-root-method",
+      "title": "Solving Quadratics by Square Roots",
+      "description": "Solve quadratic equations of the form (x - h)^2 = k using the square-root method, including equations with no real solution.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-complete-square", "num-square-roots"]
+    },
+    {
+      "id": "quad-formula",
+      "title": "The Quadratic Formula",
+      "description": "Use the quadratic formula to solve quadratic equations in standard form, including equations with fractional or negative coefficients.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-complete-square", "lin-fractions"]
+    },
+    {
+      "id": "quad-discriminant",
+      "title": "The Discriminant and Number of Real Solutions",
+      "description": "Compute the discriminant and use its sign to determine whether a quadratic equation has two, one, or no real solutions.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-formula"]
+    },
+    {
+      "id": "quad-solve-strategy",
+      "title": "Choosing a Method for Quadratic Equations",
+      "description": "Select an efficient method to solve a quadratic equation — factoring, square roots, completing the square, or the quadratic formula — and justify the choice.",
+      "topic": "quadratics",
+      "prerequisites": ["poly-solve-factoring", "quad-square-root-method", "quad-formula"]
+    },
+    {
+      "id": "quad-applications",
+      "title": "Quadratic Applications",
+      "description": "Model projectile, area, or optimization problems with a quadratic function, find the relevant maximum or root, and interpret it in context.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-solve-strategy", "quad-vertex-form", "poly-factor-word"]
+    },
+    {
+      "id": "quad-systems",
+      "title": "Systems with a Linear and a Quadratic Equation",
+      "description": "Solve a system consisting of a linear and a quadratic equation using substitution and interpret intersection points graphically.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-solve-strategy", "sys-substitution"]
+    },
+    {
+      "id": "quad-inequalities",
+      "title": "Quadratic Inequalities",
+      "description": "Solve quadratic inequalities in one variable using a parabola or sign analysis and express the solution in interval notation.",
+      "topic": "quadratics",
+      "prerequisites": ["quad-solve-strategy", "ineq-compound"]
+    },
+    {
+      "id": "rat-domain",
+      "title": "Restricted Values of Rational Expressions",
+      "description": "Find values that make a rational expression undefined by setting its denominator equal to zero.",
+      "topic": "rational-expressions",
+      "prerequisites": ["frac-meaning", "lin-one-step"]
+    },
+    {
+      "id": "rat-simplify",
+      "title": "Simplifying Rational Expressions",
+      "description": "Simplify rational expressions by factoring the numerator and denominator and canceling common factors while tracking restrictions.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-domain", "factor-completely"]
+    },
+    {
+      "id": "rat-multiply-divide",
+      "title": "Multiplying and Dividing Rational Expressions",
+      "description": "Multiply and divide rational expressions by factoring and canceling common factors, including division by a rational expression.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-simplify", "frac-divide"]
+    },
+    {
+      "id": "rat-add-sub",
+      "title": "Adding and Subtracting Rational Expressions",
+      "description": "Add and subtract rational expressions with like and unlike denominators by finding the least common denominator.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-simplify", "frac-add-sub-unlike"]
+    },
+    {
+      "id": "rat-complex",
+      "title": "Complex Rational Expressions",
+      "description": "Simplify complex fractions containing rational expressions by combining the numerator and denominator or multiplying by the common denominator.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-add-sub", "rat-multiply-divide"]
+    },
+    {
+      "id": "rat-solve",
+      "title": "Solving Rational Equations",
+      "description": "Solve rational equations by multiplying by the least common denominator and check for extraneous solutions.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-add-sub", "lin-fractions"]
+    },
+    {
+      "id": "rat-extraneous",
+      "title": "Extraneous Solutions",
+      "description": "Explain and test why a candidate solution of a rational equation may fail and identify it as extraneous.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-solve"]
+    },
+    {
+      "id": "rat-word-problems",
+      "title": "Rational Equation Applications",
+      "description": "Model rate, work, and mixture problems with rational equations, solve them, and check that the answer fits the context.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-solve", "lin-age-motion"]
+    },
+    {
+      "id": "rat-graph",
+      "title": "Graphing Simple Rational Functions",
+      "description": "Sketch the graph of y = a/x or y = a/(x - h) + k, identify asymptotes and domain, and describe the transformation.",
+      "topic": "rational-expressions",
+      "prerequisites": ["rat-domain", "func-transformations-linear"]
+    },
+    {
+      "id": "rad-simplify",
+      "title": "Simplifying Radical Expressions",
+      "description": "Simplify square-root expressions by extracting perfect-square factors and multiplying or dividing radicals.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["num-square-roots", "factor-completely"]
+    },
+    {
+      "id": "rad-add-sub",
+      "title": "Adding and Subtracting Radical Expressions",
+      "description": "Add and subtract like radicals and simplify expressions that require simplifying radicals first.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["rad-simplify"]
+    },
+    {
+      "id": "rad-mul",
+      "title": "Multiplying Radical Expressions",
+      "description": "Multiply radical expressions, including binomials containing radicals, and simplify the result.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["rad-simplify", "poly-mul-binomials"]
+    },
+    {
+      "id": "rad-rationalize",
+      "title": "Rationalizing Denominators",
+      "description": "Rationalize a denominator containing a single square root or a binomial with a square root using the conjugate.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["rad-mul", "frac-divide"]
+    },
+    {
+      "id": "rad-solve",
+      "title": "Solving Radical Equations",
+      "description": "Solve radical equations by isolating the radical and squaring both sides, then check for extraneous solutions.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["rad-mul", "lin-distribute"]
+    },
+    {
+      "id": "rad-distance-midpoint",
+      "title": "Distance and Midpoint Formulas",
+      "description": "Use the distance formula and midpoint formula to find lengths and midpoints in the coordinate plane.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["coord-plane", "num-square-roots", "rad-simplify"]
+    },
+    {
+      "id": "seq-patterns",
+      "title": "Patterns and Sequences",
+      "description": "Identify the rule of an arithmetic or geometric sequence from a list, table, or context and generate the next terms.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["func-relations", "alg-variables"]
+    },
+    {
+      "id": "seq-arithmetic-formulas",
+      "title": "Arithmetic Sequences: Recursive and Explicit Forms",
+      "description": "Write arithmetic sequences in recursive and explicit forms, convert between the forms, and find a numbered term.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["seq-patterns", "line-slope-intercept"]
+    },
+    {
+      "id": "seq-arithmetic-sums",
+      "title": "Sums of Arithmetic Sequences",
+      "description": "Compute a finite arithmetic series using the sum formula and solve problems involving totals of evenly spaced terms.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["seq-arithmetic-formulas"]
+    },
+    {
+      "id": "seq-geometric-formulas",
+      "title": "Geometric Sequences: Recursive and Explicit Forms",
+      "description": "Write geometric sequences in recursive and explicit forms, identify the common ratio, and find a numbered term.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["seq-patterns", "alg-exp-zero-negative"]
+    },
+    {
+      "id": "seq-geometric-sums",
+      "title": "Sums of Finite Geometric Sequences",
+      "description": "Compute a finite geometric series using the sum formula and apply it to repeated-growth or savings contexts.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["seq-geometric-formulas", "frac-divide"]
+    },
+    {
+      "id": "seq-applications",
+      "title": "Sequences in Context",
+      "description": "Translate real-world patterns into arithmetic or geometric sequences, choose the appropriate model, and interpret a term or sum.",
+      "topic": "radicals-sequences",
+      "prerequisites": ["seq-arithmetic-formulas", "seq-geometric-formulas", "lin-word-problems"]
+    },
+    {
+      "id": "geo-angle-relations",
+      "title": "Angle Relationships",
+      "description": "Classify angles and apply complementary, supplementary, vertical, and parallel-line angle relationships to find missing measures.",
+      "topic": "geometry-data",
+      "prerequisites": []
+    },
+    {
+      "id": "geo-triangles",
+      "title": "Triangle Properties and the Triangle Sum Theorem",
+      "description": "Classify triangles and use the triangle sum theorem and exterior-angle relationship to find missing angle measures.",
+      "topic": "geometry-data",
+      "prerequisites": ["geo-angle-relations"]
+    },
+    {
+      "id": "geo-pythagorean",
+      "title": "The Pythagorean Theorem",
+      "description": "Apply the Pythagorean theorem to find missing sides of right triangles and determine whether a triangle is a right triangle.",
+      "topic": "geometry-data",
+      "prerequisites": ["geo-triangles", "num-square-roots", "rad-simplify"]
+    },
+    {
+      "id": "geo-similar",
+      "title": "Similar Triangles and Indirect Measurement",
+      "description": "Use similarity criteria and proportions to find missing lengths and solve indirect-measurement problems.",
+      "topic": "geometry-data",
+      "prerequisites": ["geo-triangles", "prop-scale"]
+    },
+    {
+      "id": "geo-perimeter-area",
+      "title": "Perimeter, Area, and Composite Figures",
+      "description": "Compute perimeter and area of rectangles, triangles, parallelograms, trapezoids, and composite figures using appropriate formulas.",
+      "topic": "geometry-data",
+      "prerequisites": ["num-mul-whole", "frac-multiply"]
+    },
+    {
+      "id": "geo-circle",
+      "title": "Circles: Circumference and Area",
+      "description": "Compute circumference and area of circles from radius or diameter and solve inverse problems.",
+      "topic": "geometry-data",
+      "prerequisites": ["geo-perimeter-area", "num-square-roots"]
+    },
+    {
+      "id": "geo-volume",
+      "title": "Surface Area and Volume of Solids",
+      "description": "Compute surface area and volume of rectangular prisms, cylinders, cones, and spheres using formulas and unit reasoning.",
+      "topic": "geometry-data",
+      "prerequisites": ["geo-perimeter-area", "num-exponents"]
+    },
+    {
+      "id": "data-center-spread",
+      "title": "Measures of Center and Spread",
+      "description": "Compute mean, median, mode, range, and mean absolute deviation for a data set and choose a measure that describes the data.",
+      "topic": "geometry-data",
+      "prerequisites": ["frac-divide", "dec-add-sub"]
+    },
+    {
+      "id": "data-displays",
+      "title": "Data Displays and Interpretation",
+      "description": "Read and compare dot plots, histograms, box plots, and two-way tables, and describe center, spread, clusters, and outliers.",
+      "topic": "geometry-data",
+      "prerequisites": ["data-center-spread", "frac-compare"]
+    },
+    {
+      "id": "data-probability",
+      "title": "Basic Probability",
+      "description": "Compute experimental and theoretical probability as fractions or percents and use complements and simple counting to find probabilities.",
+      "topic": "geometry-data",
+      "prerequisites": ["frac-meaning", "pct-meaning"]
+    },
+    {
+      "id": "data-counting",
+      "title": "Counting Principle and Sample Spaces",
+      "description": "List sample spaces and apply the fundamental counting principle to count outcomes in simple probability problems.",
+      "topic": "geometry-data",
+      "prerequisites": ["data-probability"]
+    }
+  ]
+}

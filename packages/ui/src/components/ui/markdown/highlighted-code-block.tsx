@@ -13,6 +13,7 @@ import { memo, useCallback, useContext, useMemo, type ReactNode } from 'react';
 import { ScrollView, View } from 'react-native';
 import { InterfaceText as NativeText } from '../../../theme/fonts';
 import { useLayout } from '../../../environment';
+import { useMessages } from '../../../messages';
 import { FontContext, useFontStyle } from '../../../theme/fonts';
 import { useTheme } from '../../../theme';
 import { metrics, spacing } from '../../../tokens';
@@ -79,6 +80,7 @@ export const HighlightedCodeBlock = memo(function HighlightedCodeBlock({
 }: HighlightedCodeBlockProps) {
   const colors = useTheme();
   const layout = useLayout();
+  const t = useMessages();
   const host = useMarkdownHost();
   const { wrap } = useContext(FontContext);
   const codeFont = useFontStyle('code');
@@ -114,7 +116,7 @@ export const HighlightedCodeBlock = memo(function HighlightedCodeBlock({
   const body = wrap ? (
     codeText
   ) : (
-    <ScrollView horizontal accessible accessibilityLabel="Code block" tabIndex={0}>
+    <ScrollView horizontal accessible accessibilityLabel={t('codeBlock')} tabIndex={0}>
       {codeText}
     </ScrollView>
   );
@@ -135,7 +137,7 @@ export const HighlightedCodeBlock = memo(function HighlightedCodeBlock({
       ]}
     >
       {body}
-      <BlockCopyButton onCopy={copyCode} label="Copy code" testID="markdown-copy-code" />
+      <BlockCopyButton onCopy={copyCode} label={t('copyCode')} testID="markdown-copy-code" />
     </View>
   );
 });

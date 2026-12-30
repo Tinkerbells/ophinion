@@ -23,6 +23,7 @@ import {
   Stack,
   Text,
   type FieldInputHandle,
+  useMessages,
 } from '@ophinion/ui';
 
 import type { LlmProviderCatalogView, LlmSettingsModel } from '../../llm/model';
@@ -54,6 +55,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
   llm,
   view,
 }: ProviderModelsPanelProps) {
+  const t = useMessages();
   const [query, setQuery] = useState('');
   const [pending, setPending] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
@@ -96,7 +98,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
       ...manual.map((model) => model.id),
       ...hidden,
     ];
-    const validation = validateManualModelInput({ id: addId, label: addLabel }, existingIds);
+    const validation = validateManualModelInput({ id: addId, label: addLabel }, existingIds, t);
     if (validation.errors.id !== undefined || validation.errors.label !== undefined) {
       setAddErrors(validation.errors);
       if (validation.errors.id !== undefined) focusLater(addIdRef.current);
@@ -132,7 +134,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
   return (
     <Stack gap={5}>
       <Section
-        title="Models"
+        title={t('models')}
         trailing={
           <Button
             size="sm"
@@ -141,36 +143,32 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
             busy={view.refreshing}
             disabled={!canMutate || view.busy || pending !== null}
           >
-            Refresh
+            {t('refreshAction')}
           </Button>
         }
       >
         <Stack gap={3}>
           {view.models.length > 0 ? (
             <SearchField
-              label="Search provider models"
+              label={t('searchProviderModels')}
               value={query}
               onChangeText={setQuery}
-              placeholder="Search by model or id"
-              clearLabel="Clear provider model search"
+              placeholder={t('searchByModelOrId')}
+              clearLabel={t('clearProviderModelSearch')}
             />
           ) : null}
           {view.models.length === 0 ? (
-            <Text muted>
-              {view.refreshing
-                ? 'Refreshing models. Existing data stays visible when the refresh completes.'
-                : 'No models have been reported for this provider yet. Test or refresh it to discover models.'}
-            </Text>
+            <Text muted>{t(view.refreshing ? 'refreshingModels' : 'noReportedModels')}</Text>
           ) : null}
           {view.models.length > 0 && filtered.length === 0 ? (
-            <Text muted>No models match this search.</Text>
+            <Text muted>{t('noResults')}</Text>
           ) : null}
           {view.models.length > 0 && filtered.length > 0 ? (
             <Stack gap={0}>
               {filtered.map((model) => {
                 const hideId = `hide:${model.id}`;
                 const description = isDefaultProviderModel(view.config, model.id)
-                  ? `${model.id} · Default model`
+                  ? t('defaultModelSuffix', { id: model.id })
                   : model.id;
                 return (
                   <PressRow
@@ -187,7 +185,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
                         busy={pending === hideId}
                         disabled={!canEdit || pending !== null}
                       >
-                        Hide
+                        {t('hideAction')}
                       </Button>
                     }
                   />
@@ -199,7 +197,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
       </Section>
 
       <Section
-        title="Manual models"
+        title={t('manualModels')}
         trailing={
           <Button
             size="sm"
@@ -207,12 +205,12 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
             onPress={openAddModel}
             disabled={!canEdit || pending !== null}
           >
-            Add model
+            {t('addModel')}
           </Button>
         }
       >
         {manual.length === 0 ? (
-          <Text muted>No manual models have been added.</Text>
+          <Text muted>{t('noManualModels')}</Text>
         ) : (
           <Stack gap={0}>
             {manual.map((entry) => {
@@ -224,7 +222,9 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
                     entry.label !== undefined && entry.label.length > 0 ? entry.label : entry.id
                   }
                   identifier
-                  description={`${entry.id}${hidden.includes(entry.id) ? ' · Hidden' : ''}`}
+                  description={
+                    hidden.includes(entry.id) ? t('hiddenSuffix', { id: entry.id }) : entry.id
+                  }
                   wrap
                   trailing={
                     <Button
@@ -236,7 +236,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
                       busy={pending === removeId}
                       disabled={!canEdit || pending !== null}
                     >
-                      Remove
+                      {t('removeAction')}
                     </Button>
                   }
                 />
@@ -247,7 +247,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
       </Section>
 
       {hidden.length > 0 ? (
-        <Section title="Hidden models">
+        <Section title={t('hiddenModels')}>
           <Stack gap={0}>
             {hidden.map((id) => {
               const showId = `show:${id}`;
@@ -264,7 +264,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
                       busy={pending === showId}
                       disabled={!canEdit || pending !== null}
                     >
-                      Show
+                      {t('showAction')}
                     </Button>
                   }
                 />
@@ -276,30 +276,28 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
 
       <AdaptiveModalSheet
         open={addOpen}
-        title="Add manual model"
+        title={t('addManualModel')}
         onClose={() => setAddOpen(false)}
         dismissible={pending === null}
         footer={
           <Inline gap={2}>
             <Button variant="quiet" onPress={() => setAddOpen(false)} disabled={pending !== null}>
-              Cancel
+              {t('cancel')}
             </Button>
             <Button
               onPress={() => void submitAddModel()}
               busy={pending === 'add'}
               disabled={!canEdit || pending !== null}
             >
-              Add model
+              {t('addModel')}
             </Button>
           </Inline>
         }
       >
         <Stack gap={4}>
-          <Text muted>
-            Manual entries appear alongside discovered models in this provider's catalog.
-          </Text>
+          <Text muted>{t('manualModelsHelp')}</Text>
           <Field
-            label="Model id"
+            label={t('modelId')}
             value={addId}
             onChangeText={(value) => {
               setAddId(value);
@@ -316,7 +314,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
             onSubmitEditing={() => focusLater(addLabelRef.current)}
           />
           <Field
-            label="Model label (optional)"
+            label={t('modelLabelOptional')}
             value={addLabel}
             onChangeText={(value) => {
               setAddLabel(value);
@@ -330,7 +328,7 @@ export const ProviderModelsPanel = observer(function ProviderModelsPanel({
             returnKeyType="done"
             onSubmitEditing={() => void submitAddModel()}
           />
-          {addMessage ? <Alert title="Model not added" message={addMessage} /> : null}
+          {addMessage ? <Alert title={t('modelNotAdded')} message={addMessage} /> : null}
         </Stack>
       </AdaptiveModalSheet>
     </Stack>

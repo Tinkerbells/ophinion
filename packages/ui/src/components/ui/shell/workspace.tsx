@@ -20,6 +20,7 @@
  */
 
 import { InterfaceText as NativeText } from '../../../theme/fonts';
+import { useMessages, type MessageId, type Translate } from '../../../messages';
 import {
   memo,
   useCallback,
@@ -54,13 +55,7 @@ import { Composer } from './composer';
 import { answerSubmitEnabled, manualAnswerEnabled } from './composer-answer';
 import type { ComposerAttachment } from './composer-attachments';
 import type { ComposerAnswerIntent, ComposerIntent, ComposerRetryTarget } from './composer';
-import {
-  ASK_QUESTION_LABEL,
-  BACK_TO_ANSWER_LABEL,
-  feedbackDisclosure,
-  SUBMIT_FEEDBACK_LABEL,
-  SUBMIT_MANUALLY_LABEL,
-} from '../study/copy';
+import { feedbackDisclosure } from '../study/copy';
 import { isActiveExerciseStage } from '../study/exercise-logic';
 import { StudyStepCard } from '../study/study-step-card';
 import type {
@@ -88,17 +83,12 @@ import {
 } from './transcript-anchor';
 import type { ShellMessage, ShellMessageRole } from './types';
 
-const ROLE_LABELS: Record<ShellMessageRole, string> = {
-  learner: 'You',
-  assistant: 'Assistant',
-  system: 'System',
-  study: 'Study',
+const ROLE_LABELS: Record<ShellMessageRole, MessageId> = {
+  learner: 'roleYou',
+  assistant: 'roleAssistant',
+  system: 'roleSystem',
+  study: 'roleStudy',
 };
-
-const WORKING_LABEL = 'Assistant is replying';
-
-const DEFAULT_EMPTY_TITLE = 'Start a learning session';
-const DEFAULT_EMPTY_MESSAGE = 'Ask a question or explain what you want to learn.';
 
 const TRANSCRIPT_CONTENT_STYLE = {
   flexGrow: 1,
@@ -226,6 +216,7 @@ export interface ShellTopBarProps {
 
 export function ShellTopBar({ title, sidebarOpen, onToggleSidebar, actions }: ShellTopBarProps) {
   const colors = useTheme();
+  const t = useMessages();
   const openers = useShellOpeners();
   const { compact, controlHeight } = useLayout();
   const { fontScale } = useWindowDimensions();
@@ -244,7 +235,7 @@ export function ShellTopBar({ title, sidebarOpen, onToggleSidebar, actions }: Sh
         <View className="flex-row items-center">
           <IconButton
             ref={openers?.sidebar}
-            label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            label={sidebarOpen ? t('hideSidebar') : t('showSidebar')}
             onPress={onToggleSidebar}
             icon={
               compact ? (
@@ -323,17 +314,23 @@ function currentProgramMessageId(messages: readonly ShellMessage[]): string | un
   return current;
 }
 
-function transcriptAccessibilityLabel(message: ShellMessage, embeddedDocument = false): string {
-  if (message.role === 'study') return `Study: ${message.step?.title ?? message.text}`;
-  if (message.role === 'assistant' && embeddedDocument && message.tutor?.kind === 'present') {
-    return TUTOR_PRESENT_TITLES[message.tutor.mode];
+function transcriptAccessibilityLabel(
+  message: ShellMessage,
+  embeddedDocument: boolean,
+  t: Translate,
+): string {
+  if (message.role === 'study') {
+    return t('studyTranscriptLabel', { text: message.step?.title ?? message.text });
   }
-  const label = ROLE_LABELS[message.role];
+  if (message.role === 'assistant' && embeddedDocument && message.tutor?.kind === 'present') {
+    return t(TUTOR_PRESENT_TITLES[message.tutor.mode]);
+  }
+  const label = t(ROLE_LABELS[message.role]);
   const textLabel = message.text.length > 0 ? `${label}: ${message.text}` : label;
   const attachments = message.attachments ?? [];
   if (attachments.length === 0) return textLabel;
   const names = attachments.map((attachment) => attachment.name).join(', ');
-  return `${textLabel}. Attachments: ${names}`;
+  return t('transcriptAttachments', { label: textLabel, names });
 }
 
 interface MessageBodyProps {
@@ -502,6 +499,7 @@ const TranscriptMessage = memo(function TranscriptMessage({
   onForkMessage,
   onRowLayout,
 }: TranscriptMessageProps) {
+  const t = useMessages();
   const learner = message.role === 'learner';
   const streaming = message.status === 'streaming';
   const revealedText = useRevealedText(message.text, streaming ? 'streaming' : 'complete');
@@ -525,7 +523,7 @@ const TranscriptMessage = memo(function TranscriptMessage({
     <View
       role="article"
       nativeID={`transcript-row-${message.id}`}
-      accessibilityLabel={transcriptAccessibilityLabel(message, embeddedDocument)}
+      accessibilityLabel={transcriptAccessibilityLabel(message, embeddedDocument, t)}
       className={learner ? 'max-w-full items-end gap-1' : 'max-w-full items-start gap-1'}
       onLayout={onRowLayout ? (event) => onRowLayout(message.id, event) : undefined}
     >
@@ -581,11 +579,12 @@ function MessageHistoryHeader({
   readonly error: string | null | undefined;
   readonly onLoad: () => void;
 }) {
+  const t = useMessages();
   if (!visible) return null;
   if (atStart) {
     return (
       <Text variant="caption" muted>
-        Start of conversation
+        {t('start')}
       </Text>
     );
   }
@@ -593,10 +592,10 @@ function MessageHistoryHeader({
     <Stack gap={2}>
       <View className="items-center">
         <Button variant="outline" size="sm" busy={loading} onPress={onLoad}>
-          Load older messages
+          {t('loadOlderMessages')}
         </Button>
       </View>
-      {error ? <Alert title="Older messages unavailable" message={error} /> : null}
+      {error ? <Alert title={t('olderMessagesUnavailable')} message={error} /> : null}
     </Stack>
   );
 }
@@ -627,6 +626,7 @@ function WorkspaceStudyActions({
   readonly answer: ComposerAnswerIntent | null | undefined;
   readonly draft: string;
 }) {
+  const t = useMessages();
   if (!answer) return null;
   const canSubmitManually = manualAnswerEnabled({
     structured: answer.structured === true,
@@ -656,7 +656,7 @@ function WorkspaceStudyActions({
           disabled={!canSubmitStructured}
           testID="study-submit-answer"
         >
-          {feedbackModel ? SUBMIT_FEEDBACK_LABEL : SUBMIT_MANUALLY_LABEL}
+          {feedbackModel ? t('submitFeedback') : t('submitManually')}
         </Button>
       ) : null}
       {feedbackModel && onSubmitManually !== undefined ? (
@@ -667,7 +667,7 @@ function WorkspaceStudyActions({
           disabled={locked || !canSubmitManually}
           testID="study-submit-manually"
         >
-          {SUBMIT_MANUALLY_LABEL}
+          {t('submitManually')}
         </Button>
       ) : null}
       <Button
@@ -677,7 +677,7 @@ function WorkspaceStudyActions({
         disabled={locked || onIntentChange === undefined}
         testID="study-question-toggle"
       >
-        {asking ? BACK_TO_ANSWER_LABEL : ASK_QUESTION_LABEL}
+        {asking ? t('backToAnswer') : t('askQuestion')}
       </Button>
     </View>
   );
@@ -690,11 +690,12 @@ function ReviewDisclosure({
   intent?: ComposerIntent;
   modelId?: string | null;
 }) {
+  const t = useMessages();
   if (intent !== 'answer' || !modelId) return null;
   return (
     <View className="pb-2">
       <Text variant="caption" muted numberOfLines={2}>
-        {feedbackDisclosure(modelId)}
+        {feedbackDisclosure(modelId, t)}
       </Text>
     </View>
   );
@@ -703,11 +704,13 @@ function ReviewDisclosure({
 function WorkingIndicator() {
   const colors = useTheme();
   const reduced = useReducedMotion();
+  const t = useMessages();
+  const label = t('assistantReplying');
   return (
     <View
       accessible
       role="status"
-      aria-label={WORKING_LABEL}
+      aria-label={label}
       aria-busy
       aria-live="polite"
       className="max-w-full flex-row items-center gap-2"
@@ -720,7 +723,7 @@ function WorkingIndicator() {
         )}
       </View>
       <Text variant="caption" muted>
-        {WORKING_LABEL}
+        {label}
       </Text>
     </View>
   );
@@ -882,8 +885,8 @@ export function SessionWorkspace({
   disabledReason,
   onConfigure,
   failureMessage,
-  emptyTitle = DEFAULT_EMPTY_TITLE,
-  emptyMessage = DEFAULT_EMPTY_MESSAGE,
+  emptyTitle,
+  emptyMessage,
   emptyActions,
   studyActions,
   studyNotice,
@@ -898,6 +901,9 @@ export function SessionWorkspace({
   reviewModelId,
   onSubmitManually,
 }: SessionWorkspaceProps) {
+  const t = useMessages();
+  const resolvedEmptyTitle = emptyTitle ?? t('emptySessionTitle');
+  const resolvedEmptyMessage = emptyMessage ?? t('emptySessionMessage');
   const layout = useLayout();
   const shellColumnWidth = useShellConversationWidth();
   const columnWidth = shellColumnWidth ?? resolveConversationColumnWidth(layout.width);
@@ -1287,8 +1293,8 @@ export function SessionWorkspace({
         >
           {empty ? (
             <EmptyState
-              title={emptyTitle}
-              message={emptyMessage}
+              title={resolvedEmptyTitle}
+              message={resolvedEmptyMessage}
               action={emptyStateActions(emptyActions)}
             />
           ) : (

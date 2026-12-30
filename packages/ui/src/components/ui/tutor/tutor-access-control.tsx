@@ -1,6 +1,8 @@
 // New file (not derived from Paseo): explicit local tutor consent control for Model Settings.
 
 import { View } from 'react-native';
+import { useMessages } from '../../../messages';
+import { accessReason } from './access-reason';
 
 import { Button, Switch } from '../controls';
 import { Alert, LoadingState, StatusBadge } from '../feedback';
@@ -19,10 +21,11 @@ function AccessStatusBadges({
   loading,
   busy,
 }: Pick<TutorAccessControlProps, 'access' | 'loading' | 'busy'>) {
+  const t = useMessages();
   if (loading === true) {
     return (
       <Inline gap={2}>
-        <StatusBadge label="Checking tutor access" tone="warning" />
+        <StatusBadge label={t('tutorAccessChecking')} tone="warning" />
       </Inline>
     );
   }
@@ -31,13 +34,13 @@ function AccessStatusBadges({
     <Inline gap={2}>
       {access.available ? (
         <StatusBadge
-          label={access.enabled ? 'Tutor on' : 'Tutor off'}
+          label={t(access.enabled ? 'tutorOn' : 'tutorOff')}
           tone={access.enabled ? 'success' : undefined}
         />
       ) : (
-        <StatusBadge label="Tutor unavailable" tone="warning" />
+        <StatusBadge label={t('tutorUnavailable')} tone="warning" />
       )}
-      {busy === true ? <StatusBadge label="Saving" tone="warning" /> : null}
+      {busy === true ? <StatusBadge label={t('saving')} tone="warning" /> : null}
     </Inline>
   );
 }
@@ -47,15 +50,16 @@ function AccessNotice({
   error,
   onRetry,
 }: Pick<TutorAccessControlProps, 'access' | 'error' | 'onRetry'>) {
-  const reason = access?.reason?.trim();
+  const t = useMessages();
+  const reason = accessReason(access?.reason, t);
   if (error) {
     return (
       <Stack gap={2}>
-        <Alert title={TUTOR_ACCESS_UNAVAILABLE_TITLE} message={error} />
+        <Alert title={t(TUTOR_ACCESS_UNAVAILABLE_TITLE)} message={error} />
         {onRetry ? (
           <Inline gap={2}>
             <Button variant="outline" onPress={onRetry}>
-              Retry
+              {t('retry')}
             </Button>
           </Inline>
         ) : null}
@@ -66,16 +70,14 @@ function AccessNotice({
   if (!access.available) {
     return (
       <Text variant="caption" muted>
-        {reason && reason.length > 0
-          ? reason
-          : 'This model cannot use tutor tools yet. Choose another model or configure a compatible one.'}
+        {reason && reason.length > 0 ? reason : t('tutorIncompatibleReason')}
       </Text>
     );
   }
   return (
     <>
       <Text variant="caption" muted>
-        {TUTOR_ACCESS_LOCAL_NOTE}
+        {t(TUTOR_ACCESS_LOCAL_NOTE)}
       </Text>
       {reason && reason.length > 0 ? (
         <Text variant="caption" muted>
@@ -96,16 +98,23 @@ export function TutorAccessControl({
   onRetry,
   testID,
 }: TutorAccessControlProps) {
-  const label = tutorSwitchLabel(modelLabel);
+  const t = useMessages();
+  const label = modelLabel?.trim()
+    ? t('tutorEnable', { name: modelLabel.trim() })
+    : tutorSwitchLabel(modelLabel, t);
   const checked = access?.enabled === true;
   const switchDisabled = loading || busy || access === null || !access.available || Boolean(error);
   if (access === null && loading && !error) {
     return (
       <View className="w-full min-w-0 gap-3">
-        <Text variant="sectionTitle">AI tutor</Text>
-        {modelLabel ? <Text variant="caption" muted>{`Model: ${modelLabel}`}</Text> : null}
+        <Text variant="sectionTitle">{t('tutor')}</Text>
+        {modelLabel ? (
+          <Text variant="caption" muted>
+            {t('modelName', { name: modelLabel })}
+          </Text>
+        ) : null}
         <View style={{ minHeight: 96 }}>
-          <LoadingState label={TUTOR_ACCESS_CHECKING_LABEL} />
+          <LoadingState label={t(TUTOR_ACCESS_CHECKING_LABEL)} />
         </View>
       </View>
     );
@@ -113,8 +122,12 @@ export function TutorAccessControl({
   return (
     <View className="w-full min-w-0 gap-3">
       <Stack gap={1}>
-        <Text variant="sectionTitle">AI tutor</Text>
-        {modelLabel ? <Text variant="caption" muted>{`Model: ${modelLabel}`}</Text> : null}
+        <Text variant="sectionTitle">{t('tutor')}</Text>
+        {modelLabel ? (
+          <Text variant="caption" muted>
+            {t('modelName', { name: modelLabel })}
+          </Text>
+        ) : null}
       </Stack>
       <AccessStatusBadges access={access} loading={loading} busy={busy} />
       {access === null ? null : (
@@ -125,7 +138,7 @@ export function TutorAccessControl({
           }}
           disabled={switchDisabled}
           label={label}
-          description={TUTOR_ACCESS_DESCRIPTION}
+          description={t(TUTOR_ACCESS_DESCRIPTION)}
           testID={testID}
         />
       )}

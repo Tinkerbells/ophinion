@@ -14,10 +14,11 @@ import {
   StudyEmptyNotice,
   StudyHomePanel,
   StudyPlacementPicker,
-  STUDY_ACTIONS_LABEL,
+  useMessages,
   type ShellMessage,
   type StudyWorkspaceActions,
   type StudyStartAction,
+  type Translate,
 } from '@ophinion/ui';
 import { useLearningConnection } from '../learning/connection-provider';
 import { useLlmModel } from '../llm/provider';
@@ -156,43 +157,38 @@ const StudyUnavailable = observer(function StudyUnavailable() {
   const { study } = useShellModel();
   const llm = useLlmModel();
   const router = useRouter();
-  if (learning.status === 'connecting') return <LoadingState label="Loading study plan" />;
+  const t = useMessages();
+  if (learning.status === 'connecting') {
+    return <LoadingState label={t('loadingStudyPlan')} />;
+  }
   if (learning.status === 'reconnecting') {
-    return (
-      <Alert
-        title="Reconnecting"
-        message="Showing the last confirmed state. Study will resume when the daemon reconnects."
-      />
-    );
+    return <Alert title={t('reconnecting')} message={t('reconnectingStudyMessage')} />;
   }
   if (learning.status === 'error') {
     return (
       <Stack gap={2}>
         <Alert
-          title="Study unavailable"
-          message={learning.error ?? 'Could not load the study plan.'}
+          title={t('studyUnavailable')}
+          message={learning.error ?? t('couldNotLoadStudyPlan')}
         />
         <Inline>
           {llm.connected ? (
             <Button busy={study.refreshing} onPress={() => void study.refreshLearning()}>
-              Retry refresh
+              {t('retryRefresh')}
             </Button>
           ) : null}
-          <Button onPress={() => router.push('/settings/models')}>Check connection</Button>
+          <Button onPress={() => router.push('/settings/models')}>{t('checkConnection')}</Button>
         </Inline>
       </Stack>
     );
   }
   if (learning.isDesktop)
     return (
-      <Alert
-        title="Daemon unavailable"
-        message={learning.error ?? 'Waiting for the local daemon.'}
-      />
+      <Alert title={t('daemonUnavailable')} message={learning.error ?? t('waitingLocalDaemon')} />
     );
   return (
     <Button variant="outline" onPress={() => router.push('/settings/models')}>
-      Connect to daemon
+      {t('connectToDaemon')}
     </Button>
   );
 });
@@ -221,14 +217,14 @@ function resumeDetails(study: StudyController) {
   };
 }
 
-function refreshFailure(study: StudyController, refresh: () => void) {
+function refreshFailure(study: StudyController, refresh: () => void, t: Translate) {
   if (!study.refreshError || study.firstConceptSaved || study.firstConceptUncertain) return null;
   return (
     <Stack gap={2}>
-      <Alert title="Plan unavailable" message={study.refreshError} />
+      <Alert title={t('planUnavailable')} message={study.refreshError} />
       <Inline>
         <Button onPress={refresh} busy={study.refreshing}>
-          Retry refresh
+          {t('retryRefresh')}
         </Button>
       </Inline>
     </Stack>
@@ -236,6 +232,7 @@ function refreshFailure(study: StudyController, refresh: () => void) {
 }
 
 export const StudySessionActions = observer(function StudySessionActions({ id }: { id: string }) {
+  const t = useMessages();
   const model = useShellModel();
   const learning = useLearningConnection();
   const { study } = model;
@@ -258,30 +255,32 @@ export const StudySessionActions = observer(function StudySessionActions({ id }:
             onPress={() => setOpen(true)}
             disabled={busy}
             testID="study-session-actions"
+            hint={t('studyHint')}
           >
-            {STUDY_ACTIONS_LABEL}
+            {t('study')}
           </Button>
           <AdaptiveModalSheet
             open={open}
-            title={STUDY_ACTIONS_LABEL}
+            title={t('study')}
+            subtitle={t('studyHint')}
             onClose={() => setOpen(false)}
           >
             <Stack gap={1}>
               <PressRow
-                label="Next"
-                description="Start the next eligible study item."
+                label={t('next')}
+                description={t('nextHint')}
                 disabled={locked}
                 onPress={() => run(() => void model.startStudy('next', { sessionId: id }))}
               />
               <PressRow
-                label="Review"
-                description="Start a due review."
+                label={t('review')}
+                description={t('reviewHint')}
                 disabled={locked}
                 onPress={() => run(() => void model.startStudy('review', { sessionId: id }))}
               />
               <PressRow
-                label="Check my level"
-                description="Choose a concept for a diagnostic."
+                label={t('level')}
+                description={t('levelHint')}
                 disabled={locked}
                 onPress={() => run(() => model.openPlacement(id))}
               />
@@ -321,7 +320,8 @@ export const StudySessionNotice = observer(function StudySessionNotice({ id }: {
       />
     );
   }
-  const retry = refreshFailure(study, refresh);
+  const t = useMessages();
+  const retry = refreshFailure(study, refresh, t);
   const error = state.error && !state.errorStepId ? state.error : null;
   const empty = state.activeStep ? null : state.empty;
   if (!retry && !error && !empty) return null;
@@ -345,6 +345,7 @@ export const StudySessionNotice = observer(function StudySessionNotice({ id }: {
 export const StudyPanel = observer(function StudyPanel() {
   const router = useRouter();
   const model = useShellModel();
+  const t = useMessages();
   const { study } = model;
   const learning = useLearningConnection();
   const { graph, plan } = learning;
@@ -390,7 +391,7 @@ export const StudyPanel = observer(function StudyPanel() {
   };
   return (
     <Stack gap={3}>
-      {refreshFailure(study, refresh)}
+      {refreshFailure(study, refresh, t)}
       <StudyHomePanel
         {...details}
         graphEmpty={first || (!graph.length && !resume)}

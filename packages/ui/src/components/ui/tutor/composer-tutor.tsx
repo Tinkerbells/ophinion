@@ -1,6 +1,8 @@
 // Tutor availability belongs in the scrollable conversation, not the input toolbar.
 
 import { View } from 'react-native';
+import { useMessages } from '../../../messages';
+import { accessReason } from './access-reason';
 
 import { Button } from '../controls/button';
 import { Alert, StatusBadge } from '../feedback';
@@ -13,16 +15,17 @@ import {
 import type { ComposerTutorProps } from './types';
 
 export function TutorAccessNotice({ tutor }: { readonly tutor: ComposerTutorProps }) {
+  const t = useMessages();
   const error = tutor.error?.trim();
   if (error) {
     return (
       <View testID="tutor-access-notice">
         <Stack gap={2}>
-          <Alert title={TUTOR_ACCESS_UNAVAILABLE_TITLE} message={error} />
+          <Alert title={t(TUTOR_ACCESS_UNAVAILABLE_TITLE)} message={error} />
           {tutor.onRetry ? (
             <Inline gap={2}>
               <Button variant="outline" onPress={tutor.onRetry} disabled={tutor.busy}>
-                Retry
+                {t('retry')}
               </Button>
             </Inline>
           ) : null}
@@ -35,17 +38,17 @@ export function TutorAccessNotice({ tutor }: { readonly tutor: ComposerTutorProp
     if (tutor.loading === true) {
       return (
         <Text variant="caption" muted>
-          {TUTOR_ACCESS_CHECKING_LABEL}
+          {t(TUTOR_ACCESS_CHECKING_LABEL)}
         </Text>
       );
     }
     return null;
   }
   if (!access.available) {
-    const reason = access.reason?.trim();
+    const reason = accessReason(access.reason, t);
     return (
       <View className="min-w-0 flex-wrap items-center gap-2" testID="tutor-access-notice">
-        <StatusBadge label="Tutor unavailable" tone="warning" />
+        <StatusBadge label={t('tutorUnavailable')} tone="warning" />
         {reason && reason.length > 0 ? (
           <Text variant="caption" muted>
             {reason}
@@ -53,7 +56,7 @@ export function TutorAccessNotice({ tutor }: { readonly tutor: ComposerTutorProp
         ) : null}
         {tutor.onConfigure ? (
           <Button variant="outline" onPress={tutor.onConfigure}>
-            Tutor settings
+            {t('tutorSettings')}
           </Button>
         ) : null}
       </View>
@@ -62,13 +65,13 @@ export function TutorAccessNotice({ tutor }: { readonly tutor: ComposerTutorProp
   if (!access.enabled) {
     return (
       <View className="min-w-0 flex-wrap items-center gap-2" testID="tutor-access-notice">
-        <StatusBadge label="Tutor off" />
+        <StatusBadge label={t('tutorOff')} />
         <Text variant="caption" muted>
-          {TUTOR_ACCESS_OFF_MESSAGE}
+          {t(TUTOR_ACCESS_OFF_MESSAGE)}
         </Text>
         {tutor.onConfigure ? (
           <Button variant="outline" onPress={tutor.onConfigure}>
-            Tutor settings
+            {t('tutorSettings')}
           </Button>
         ) : null}
       </View>

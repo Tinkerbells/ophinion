@@ -33,6 +33,7 @@ export function matchesModelSearch(
 export function groupModelOptions(
   models: readonly ModelOption[],
   query = '',
+  otherLabel = 'Other models',
 ): readonly ModelProviderGroup[] {
   const groups: Array<{ providerLabel: string; models: ModelOption[] }> = [];
   for (const model of models) {
@@ -40,7 +41,7 @@ export function groupModelOptions(
     const providerLabel =
       model.providerLabel?.trim() && model.providerLabel.trim().length > 0
         ? model.providerLabel.trim()
-        : 'Other models';
+        : otherLabel;
     const existing = groups.find((group) => group.providerLabel === providerLabel);
     if (existing) existing.models.push(model);
     else groups.push({ providerLabel, models: [model] });

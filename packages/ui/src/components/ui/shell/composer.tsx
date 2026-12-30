@@ -16,19 +16,13 @@ import Send from 'lucide-react-native/icons/send';
 import Square from 'lucide-react-native/icons/square';
 
 import { useLayout } from '../../../environment';
+import { useMessages, type Translate } from '../../../messages';
 import { ThemeSurface, useTheme } from '../../../theme';
 import { metrics, spacing, type Colors } from '../../../tokens';
 import { mixHexColors, relativeLuminance } from '../../../tokens/contrast';
 import { Button, PressHighlight } from '../controls/button';
 import { Text } from '../layout';
-import {
-  ANSWER_INPUT_LABEL,
-  feedbackDisclosure,
-  MESSAGE_INPUT_LABEL,
-  SEND_CHAT_LABEL,
-  SUBMIT_FEEDBACK_LABEL,
-  SUBMIT_MANUALLY_LABEL,
-} from '../study/copy';
+import { feedbackDisclosure } from '../study/copy';
 import type { StudyMode } from '../study/types';
 import { AttachmentButton, AttachmentList, type ComposerAttachment } from './composer-attachments';
 import { ComposerConfigurationContext } from './composer-config';
@@ -73,17 +67,13 @@ export interface ComposerAnswerIntent {
   readonly submitReason?: string | null;
 }
 
-const RETRY_ACTION_LABELS: Record<ComposerRetryTarget, string> = {
-  draft: 'Send edited draft',
-  previous: 'Try sending again',
-};
+const RETRY_ACTION_LABELS = {
+  draft: 'retryDraft',
+  previous: 'retryPrevious',
+} as const satisfies Record<ComposerRetryTarget, string>;
 
 const EMPTY_ATTACHMENTS: readonly ComposerAttachment[] = [];
 const NO_COMMANDS: readonly SlashCommandDefinition[] = [];
-const ANSWER_PLACEHOLDER_RECALL = 'Explain it in your own words…';
-const ANSWER_PLACEHOLDER_DIAGNOSTIC = 'Explain if you like, then rate below…';
-const ANSWER_COMPACT_PLACEHOLDER_RECALL = 'Write your answer…';
-const ANSWER_COMPACT_PLACEHOLDER_DIAGNOSTIC = 'Explain (optional)…';
 
 export interface ComposerProps {
   draft: string;
@@ -179,13 +169,14 @@ function ComposerFailureNotice({
   busy,
 }: ComposerFailureNoticeProps) {
   const colors = useTheme();
+  const t = useMessages();
   return (
     <View accessibilityRole="alert" className="min-w-0 flex-row flex-wrap items-center gap-2">
       <View accessible={false}>
         <AlertCircle size={metrics.iconSize.sm} color={colors.statusDanger} />
       </View>
       <View className="min-w-0 flex-1">
-        <Text variant="label">Message not sent</Text>
+        <Text variant="label">{t('messageNotSent')}</Text>
         <Text variant="caption" muted>
           {message}
         </Text>
@@ -236,6 +227,7 @@ function ComposerToolbar({
   trailingDiscMargin,
   action,
 }: ComposerToolbarProps) {
+  const t = useMessages();
   const hasAttachments = onAttachmentsChange !== undefined;
   const iconSize = touch ? metrics.iconSize.md : metrics.iconSize.sm;
   return (
@@ -261,7 +253,7 @@ function ComposerToolbar({
       <View className="shrink-0 flex-row items-center" style={{ gap: toolbarGap }}>
         <PressHighlight
           disabled
-          accessibilityLabel="Dictation unavailable"
+          accessibilityLabel={t('dictationUnavailable')}
           className="items-center justify-center rounded-full border border-transparent"
           style={{ width: controlHeight, height: controlHeight }}
         >
@@ -319,6 +311,7 @@ function ExpandedComposer({
   onSlashCommandKey,
 }: ExpandedComposerProps) {
   const layout = useLayout();
+  const t = useMessages();
   return (
     <Modal visible transparent={false} animationType="none" onRequestClose={onExit}>
       <ThemeSurface className="flex-1 bg-composer">
@@ -362,7 +355,7 @@ function ExpandedComposer({
           ) : null}
           {reviewModelId ? (
             <Text variant="caption" muted>
-              {feedbackDisclosure(reviewModelId)}
+              {feedbackDisclosure(reviewModelId, t)}
             </Text>
           ) : null}
           <View className="flex-row items-center justify-end">{action}</View>
@@ -396,6 +389,7 @@ interface ComposerPrimaryActionProps {
   readonly busy: boolean;
   readonly sendDisabled: boolean;
   readonly sendLabel: string;
+  readonly sendIsIcon: boolean;
   readonly sending: boolean;
   readonly colors: Colors;
   readonly onSend: () => void;
@@ -406,15 +400,17 @@ function ComposerPrimaryAction({
   busy,
   sendDisabled,
   sendLabel,
+  sendIsIcon,
   sending,
   colors,
   onSend,
   onStop,
 }: ComposerPrimaryActionProps) {
+  const t = useMessages();
   if (busy) {
     return (
       <ComposerActionButton
-        label="Stop"
+        label={t('stop')}
         tone="danger"
         onPress={onStop}
         icon={
@@ -423,7 +419,7 @@ function ComposerPrimaryAction({
       />
     );
   }
-  if (sendLabel !== SEND_CHAT_LABEL) {
+  if (!sendIsIcon) {
     return (
       <Button variant="accent" size="sm" disabled={sendDisabled} busy={sending} onPress={onSend}>
         {sendLabel}
@@ -485,26 +481,27 @@ function resolveDraftChrome(
   answer: ComposerAnswerIntent | null,
   answering: boolean,
   feedbackModelId: string | null,
+  t: Translate,
 ): Pick<
   ComposerRuntimeState,
-  'inputLabel' | 'inputPlaceholder' | 'compactPlaceholder' | 'sendLabel'
+  'inputLabel' | 'inputPlaceholder' | 'compactPlaceholder' | 'sendLabel' | 'sendIsIcon'
 > {
   if (!answering || answer === null) {
     return {
-      inputLabel: MESSAGE_INPUT_LABEL,
+      inputLabel: t('messageInput'),
       inputPlaceholder: COMPOSER_PLACEHOLDER,
-      compactPlaceholder: 'Ask a question…',
-      sendLabel: SEND_CHAT_LABEL,
+      compactPlaceholder: t('askShort'),
+      sendLabel: t('sendButton'),
+      sendIsIcon: true,
     };
   }
   const diagnostic = answer.mode === 'diagnostic' && !answer.required;
   return {
-    inputLabel: safeText(answer.label) ?? ANSWER_INPUT_LABEL,
-    inputPlaceholder: diagnostic ? ANSWER_PLACEHOLDER_DIAGNOSTIC : ANSWER_PLACEHOLDER_RECALL,
-    compactPlaceholder: diagnostic
-      ? ANSWER_COMPACT_PLACEHOLDER_DIAGNOSTIC
-      : ANSWER_COMPACT_PLACEHOLDER_RECALL,
-    sendLabel: feedbackModelId !== null ? SUBMIT_FEEDBACK_LABEL : SUBMIT_MANUALLY_LABEL,
+    inputLabel: safeText(answer.label) ?? t('answerInput'),
+    inputPlaceholder: t(diagnostic ? 'answerDiagnostic' : 'answerRecall'),
+    compactPlaceholder: t(diagnostic ? 'answerCompactDiagnostic' : 'answerCompactRecall'),
+    sendLabel: feedbackModelId !== null ? t('submitFeedback') : t('submitManually'),
+    sendIsIcon: false,
   };
 }
 
@@ -563,6 +560,7 @@ interface ComposerRuntimeState {
   readonly inputPlaceholder: string;
   readonly compactPlaceholder: string;
   readonly sendLabel: string;
+  readonly sendIsIcon: boolean;
   readonly standaloneReason: string | null;
   readonly standaloneConfigure?: () => void;
 }
@@ -581,6 +579,7 @@ function resolveComposerState(input: {
   readonly onConfigure: (() => void) | undefined;
   readonly failureMessage: string | null | undefined;
   readonly reviewModelId: string | null;
+  readonly t: Translate;
 }): ComposerRuntimeState {
   const answer = input.answerIntent;
   const answering = answer !== null && input.intent === 'answer';
@@ -615,7 +614,7 @@ function resolveComposerState(input: {
       input.onAttachmentsChange,
       input.modelSelector,
     ),
-    ...resolveDraftChrome(answer, answering, feedbackModelId),
+    ...resolveDraftChrome(answer, answering, feedbackModelId, input.t),
     standaloneReason: standalone.reason,
     standaloneConfigure: standalone.onConfigure,
   };
@@ -675,6 +674,7 @@ function ComposerView({
   reviewModelId = null,
 }: ComposerProps) {
   const colors = useTheme();
+  const t = useMessages();
   const layout = useLayout();
   const [focused, setFocused] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -699,9 +699,10 @@ function ComposerView({
     onConfigure,
     failureMessage,
     reviewModelId,
+    t,
   });
   const retryDisabled = safeText(retryDisabledReason);
-  const retryLabel = RETRY_ACTION_LABELS[retryTarget ?? 'previous'];
+  const retryLabel = t(RETRY_ACTION_LABELS[retryTarget ?? 'previous']);
   const { sizing, padding, cornerRadius, toolbarGap, trailingDiscMargin } = composerChrome(
     layout.touch,
   );
@@ -738,6 +739,7 @@ function ComposerView({
       busy={busy}
       sendDisabled={state.sendDisabled}
       sendLabel={state.sendLabel}
+      sendIsIcon={state.sendIsIcon}
       sending={state.sendingAnswer}
       colors={colors}
       onSend={handleSend}
