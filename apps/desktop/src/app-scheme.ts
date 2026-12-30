@@ -35,12 +35,13 @@ export const APP_PRIVILEGED_SCHEME: CustomScheme = {
 /**
  * Restrictive policy for the bundled export: local assets only, inline styles for React
  * Native Web's injected styles and the Expo reset, and no remote frame or object sources.
- * The daemon connection goes through the preload bridge, so `connect-src 'self'` needs no
- * loopback address.
+ * `'wasm-unsafe-eval'` is required for the inlined md4c Markdown parser; it permits
+ * WebAssembly compilation only, not JavaScript `eval`. The daemon connection goes through
+ * the preload bridge, so `connect-src 'self'` needs no loopback address.
  */
 export const APP_CSP = [
   "default-src 'self'",
-  "script-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",

@@ -115,11 +115,11 @@ describe('app-scheme', () => {
 
   it('keeps the CSP restrictive', () => {
     expect(APP_CSP).toContain("default-src 'self'");
-    expect(APP_CSP).toContain("script-src 'self'");
+    expect(APP_CSP).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(APP_CSP).toContain("connect-src 'self'");
     expect(APP_CSP).toContain("object-src 'none'");
     expect(APP_CSP).toContain("frame-src 'none'");
-    expect(APP_CSP).not.toContain('unsafe-eval');
+    expect(APP_CSP).not.toContain("'unsafe-eval'");
     expect(APP_CSP).not.toContain('http://');
     expect(APP_CSP).not.toContain('https://');
   });
