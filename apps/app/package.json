@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@expo/metro-runtime": "57.0.19",
+    "@expo/metro-runtime": "58.0.19",
     "@formatjs/intl": "6.2.3",
     "@ophinion/client": "workspace:*",
     "@ophinion/protocol": "workspace:*",
